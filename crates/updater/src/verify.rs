@@ -8,9 +8,8 @@ use rand_core::OsRng;
 
 /// Compile-time Ed25519 public key (base64-encoded 32 raw bytes).
 ///
-/// Empty until the maintainer runs `manifest-tool generate-key`; while unconfigured,
-/// verification always fails with `VerifyError::UnconfiguredPublicKey`.
-pub const EMBEDDED_PUBLIC_KEY_B64: &str = "";
+/// Generated via `manifest-tool generate-key` and paired with the CI secret `UPDATER_SIGNING_KEY`.
+pub const EMBEDDED_PUBLIC_KEY_B64: &str = "BrwsVulrb76U+AtNDtE7G/Oqbp+isxrf56AgFzv4wpo=";
 
 /// Failure modes while verifying a manifest signature.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -134,9 +133,15 @@ mod tests {
         ));
         assert!(sign_manifest_bytes(payload, "bad-key").is_err());
         assert!(sign_manifest_bytes(payload, &STANDARD.encode([0u8; 16])).is_err());
-        assert_eq!(EMBEDDED_PUBLIC_KEY_B64, "");
+        let embedded_raw = STANDARD
+            .decode(EMBEDDED_PUBLIC_KEY_B64)
+            .expect("embedded public key must be valid base64");
+        let embedded_bytes: [u8; 32] = embedded_raw
+            .try_into()
+            .expect("embedded public key must be 32 bytes");
+        assert!(VerifyingKey::from_bytes(&embedded_bytes).is_ok());
         if option_env!("GATETERM_UPDATER_PUBLIC_KEY").is_none() {
-            assert_eq!(compiled_public_key_b64(), "");
+            assert_eq!(compiled_public_key_b64(), EMBEDDED_PUBLIC_KEY_B64);
         }
     }
 }
