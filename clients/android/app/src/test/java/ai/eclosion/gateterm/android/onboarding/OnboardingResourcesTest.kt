@@ -48,8 +48,8 @@ class OnboardingResourcesTest {
             "onboarding_step_3_badge",
             "onboarding_step_3_title",
             "onboarding_step_3_body",
-            "onboarding_step_3_window_title",
-            "onboarding_step_3_callout_listen",
+            "onboarding_step_3_browser_badge",
+            "onboarding_step_3_callout_tab",
             "onboarding_step_3_callout_qr",
             "onboarding_step_3_screenshot_desc",
             "onboarding_step_4_badge",
@@ -60,6 +60,8 @@ class OnboardingResourcesTest {
             "servers_empty_body",
             "settings_guide_title",
             "settings_guide_hint",
+            "qr_scan_hint",
+            "qr_scan_invalid",
         )
 
         for (key in requiredKeys) {
@@ -80,19 +82,43 @@ class OnboardingResourcesTest {
         val enEmptyBody = enStrings.getValue("servers_empty_body")
         assertTrue(zhEmptyBody.contains("Gateterm-Desktop-Web") && zhEmptyBody.contains("Gateterm-Server"))
         assertTrue(enEmptyBody.contains("Gateterm-Desktop-Web") && enEmptyBody.contains("Gateterm-Server"))
+
+        val zhStep3Body = zhStrings.getValue("onboarding_step_3_body")
+        val enStep3Body = enStrings.getValue("onboarding_step_3_body")
+        assertTrue(zhStep3Body.contains("打开 Web 客户端") && zhStep3Body.contains("扫码连接"))
+        assertFalse("Step 3 zh copy should not ask users to edit 0.0.0.0", zhStep3Body.contains("0.0.0.0"))
+        assertTrue(enStep3Body.contains("Open web client") && enStep3Body.contains("Mobile QR"))
+        assertFalse("Step 3 en copy should not ask users to edit 0.0.0.0", enStep3Body.contains("0.0.0.0"))
+
+        assertTrue(zhStrings.getValue("qr_scan_hint").contains("扫码连接"))
+        assertTrue(enStrings.getValue("qr_scan_hint").contains("Mobile QR"))
+        assertTrue(zhStrings.getValue("qr_scan_invalid").contains("扫码连接"))
+        assertTrue(enStrings.getValue("qr_scan_invalid").contains("Mobile QR"))
     }
 
     @Test
     fun webpScreenshotsExistWithinSizeBudgetAndMatchExpectedDimensions() {
         val terminal = File(resDir, "drawable-nodpi/tutorial_web_terminal.webp")
-        val settingsZh = File(resDir, "drawable-nodpi/tutorial_desktop_settings.webp")
-        val settingsEn = File(resDir, "drawable-en-nodpi/tutorial_desktop_settings.webp")
+        val webSettingsZh = File(resDir, "drawable-nodpi/tutorial_web_settings_qr.webp")
+        val webSettingsEn = File(resDir, "drawable-en-nodpi/tutorial_web_settings_qr.webp")
+        val obsoleteZh = File(resDir, "drawable-nodpi/tutorial_desktop_settings.webp")
+        val obsoleteEn = File(resDir, "drawable-en-nodpi/tutorial_desktop_settings.webp")
 
         verifyWebpAsset(file = terminal, maxBytes = 40_960, expectedWidth = 800, expectedHeight = 500)
-        verifyWebpAsset(file = settingsZh, maxBytes = 122_880, expectedWidth = 1120, expectedHeight = 880)
-        verifyWebpAsset(file = settingsEn, maxBytes = 122_880, expectedWidth = 1120, expectedHeight = 880)
+        verifyWebpAsset(file = webSettingsZh, maxBytes = 122_880, expectedWidth = 1280, expectedHeight = 880)
+        verifyWebpAsset(file = webSettingsEn, maxBytes = 122_880, expectedWidth = 1280, expectedHeight = 880)
+        assertFalse("Obsolete zh tray settings screenshot should be removed", obsoleteZh.exists())
+        assertFalse("Obsolete en tray settings screenshot should be removed", obsoleteEn.exists())
 
-        assertEquals(1120f / 880f, OnboardingConfig.DESKTOP_SETTINGS_ASPECT_RATIO, 0.0001f)
+        assertEquals(1280f / 880f, OnboardingConfig.WEB_SETTINGS_QR_ASPECT_RATIO, 0.0001f)
+    }
+
+    @Test
+    fun localeLayoutFlagMatchesLocalizedWebSettingsAssets() {
+        val zhBools = parseBoolsXml(File(resDir, "values/bools.xml"))
+        val enBools = parseBoolsXml(File(resDir, "values-en/bools.xml"))
+        assertEquals(false, zhBools["onboarding_web_settings_en_layout"])
+        assertEquals(true, enBools["onboarding_web_settings_en_layout"])
     }
 
     @Test
@@ -179,6 +205,20 @@ class OnboardingResourcesTest {
             val node = nodes.item(i)
             val name = node.attributes?.getNamedItem("name")?.nodeValue ?: continue
             map[name] = node.textContent ?: ""
+        }
+        return map
+    }
+
+    private fun parseBoolsXml(file: File): Map<String, Boolean> {
+        assertTrue("Missing bools file: ${file.path}", file.isFile)
+        val doc = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(file)
+        val nodes = doc.getElementsByTagName("bool")
+        val map = LinkedHashMap<String, Boolean>(nodes.length)
+        for (i in 0 until nodes.length) {
+            val node = nodes.item(i)
+            val name = node.attributes?.getNamedItem("name")?.nodeValue ?: continue
+            map[name] = node.textContent?.trim()?.toBooleanStrict()
+                ?: error("Invalid boolean value for '$name'")
         }
         return map
     }

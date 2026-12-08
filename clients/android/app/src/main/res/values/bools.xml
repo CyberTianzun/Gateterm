@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <bool name="onboarding_web_settings_en_layout">false</bool>
+</resources>

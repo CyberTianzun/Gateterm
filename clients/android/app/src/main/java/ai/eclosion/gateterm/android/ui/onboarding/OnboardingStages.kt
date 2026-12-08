@@ -42,6 +42,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -66,6 +67,7 @@ import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.booleanResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -85,7 +87,6 @@ private data class StagePalette(
     val warmOrange: Color,
     val warmOrangePill: Color,
     val liveGreen: Color,
-    val focusBlue: Color,
     val focusBluePill: Color,
 )
 
@@ -99,7 +100,6 @@ private fun rememberStagePalette(): StagePalette {
             warmOrange = if (isLight) Color(0xFFD94E22) else Color(0xFFF06A38),
             warmOrangePill = if (isLight) Color(0xFFD94E22) else Color(0xFFE45A2B),
             liveGreen = if (isLight) Color(0xFF107C10) else Color(0xFF23D18B),
-            focusBlue = blue,
             focusBluePill = blue,
         )
     }
@@ -117,7 +117,7 @@ fun OnboardingVisualStage(
     when (step) {
         0 -> ArchitectureStage(palette, modifier)
         1 -> InstallHostStage(palette, modifier)
-        2 -> DesktopQrStage(palette, modifier)
+        2 -> WebPairingQrStage(palette, modifier)
         else -> ScanConnectStage(palette, modifier)
     }
 }
@@ -695,14 +695,20 @@ private fun InstallHostStage(
 }
 
 /**
- * Step 3 visual: Framed localized desktop Settings screenshot with normalized focus overlays.
+ * Step 3 visual: Browser-framed localized Web Settings -> Mobile QR screenshot with normalized focus overlays.
  */
 @Composable
-private fun DesktopQrStage(
+private fun WebPairingQrStage(
     palette: StagePalette,
     modifier: Modifier = Modifier,
 ) {
-    val transition = rememberInfiniteTransition(label = "desktop_qr_rings")
+    val isEnglishLayout = booleanResource(R.bool.onboarding_web_settings_en_layout)
+    val anchors = remember(isEnglishLayout) {
+        OnboardingConfig.webSettingsAnchors(isEnglish = isEnglishLayout)
+    }
+    val tabRingColor = Color(0xFFF06A38)
+    val qrRingColor = Color(0xFF3B8EEA)
+    val transition = rememberInfiniteTransition(label = "web_qr_rings")
     val pulseState = transition.animateFloat(
         initialValue = 0f,
         targetValue = 1f,
@@ -723,34 +729,72 @@ private fun DesktopQrStage(
                 .fillMaxWidth()
                 .align(Alignment.Center),
             shape = RoundedCornerShape(14.dp),
-            color = Color(0xFFF7F7F7),
+            color = Color(0xFF1A1B1E),
             border = BorderStroke(
                 1.dp,
-                if (palette.isLight) Color(0xFFD0D5DD) else Color.White.copy(alpha = 0.22f),
+                if (palette.isLight) Color(0xFF2D333B) else Color.White.copy(alpha = 0.16f),
             ),
             shadowElevation = if (palette.isLight) 6.dp else 10.dp,
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
+                // Dark browser chrome bar reinforcing that pairing QR now lives inside the Web client.
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color(0xFFECEEF2))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .background(Color(0xFF1D222B))
+                        .padding(horizontal = 9.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
                     TrafficLightDots(dotSize = 6.dp)
-                    Text(
-                        text = stringResource(R.string.onboarding_step_3_window_title),
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color(0xFF2D333B),
-                        textAlign = TextAlign.Center,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    Row(
                         modifier = Modifier
                             .weight(1f)
-                            .padding(end = 24.dp),
-                    )
+                            .clip(RoundedCornerShape(50))
+                            .background(Color(0xFF12151B))
+                            .padding(horizontal = 8.dp, vertical = 3.5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(5.dp)
+                                .clip(CircleShape)
+                                .background(palette.liveGreen),
+                        )
+                        Text(
+                            text = "192.168.1.10:7683",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp,
+                            color = Color(0xFFC0CAD6),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color(0xFF262D38))
+                            .border(1.dp, qrRingColor.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Settings,
+                            contentDescription = null,
+                            tint = qrRingColor,
+                            modifier = Modifier.size(10.dp),
+                        )
+                        Text(
+                            text = stringResource(R.string.onboarding_step_3_browser_badge),
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFDCE7F7),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
 
                 // Pin screenshot overlay coordinates and callouts to physical LTR to match the raster image and Canvas rings.
@@ -758,13 +802,13 @@ private fun DesktopQrStage(
                     BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(OnboardingConfig.DESKTOP_SETTINGS_ASPECT_RATIO),
+                            .aspectRatio(OnboardingConfig.WEB_SETTINGS_QR_ASPECT_RATIO),
                     ) {
                         val stageWidth = maxWidth
                         val stageHeight = maxHeight
 
                         Image(
-                            painter = painterResource(R.drawable.tutorial_desktop_settings),
+                            painter = painterResource(R.drawable.tutorial_web_settings_qr),
                             contentDescription = stringResource(R.string.onboarding_step_3_screenshot_desc),
                             contentScale = ContentScale.FillBounds,
                             modifier = Modifier.fillMaxSize(),
@@ -773,29 +817,30 @@ private fun DesktopQrStage(
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val pulse = pulseState.value
                             drawFocusRing(
-                                rect = OnboardingConfig.DESKTOP_SETTINGS_LISTEN_RECT,
-                                color = palette.warmOrange,
+                                rect = anchors.tabRect,
+                                color = tabRingColor,
                                 pulse = pulse,
                             )
                             drawFocusRing(
-                                rect = OnboardingConfig.DESKTOP_SETTINGS_QR_RECT,
-                                color = palette.focusBlue,
+                                rect = anchors.qrRect,
+                                color = qrRingColor,
                                 pulse = 1f - pulse,
                             )
                         }
 
-                        // Callout (1) sits right next to DESKTOP_SETTINGS_LISTEN_RECT without touching 0.0.0.0 : 7683.
+                        // Callout (1) sits in the open modal header bar directly above the active Mobile QR tab.
                         Box(
                             modifier = Modifier
-                                .offset(
-                                    x = stageWidth * 0.600f,
-                                    y = stageHeight * 0.052f,
-                                )
-                                .width(stageWidth * 0.392f),
-                            contentAlignment = Alignment.CenterStart,
+                                .align(Alignment.TopEnd)
+                                .padding(
+                                    start = stageWidth * 0.16f,
+                                    end = stageWidth * (if (isEnglishLayout) 0.105f else 0.255f),
+                                    top = stageHeight * 0.018f,
+                                ),
+                            contentAlignment = Alignment.CenterEnd,
                         ) {
                             CalloutPill(
-                                text = stringResource(R.string.onboarding_step_3_callout_listen),
+                                text = stringResource(R.string.onboarding_step_3_callout_tab),
                                 backgroundColor = palette.warmOrangePill,
                                 contentColor = Color.White,
                                 compact = true,
@@ -803,14 +848,14 @@ private fun DesktopQrStage(
                             )
                         }
 
-                        // Callout (2) sits in the blank bottom-right zone and grows upward without clipping at high fontScale.
+                        // Callout (2) sits in the open pocket under the QR card and grows upward without clipping at high fontScale.
                         Box(
                             modifier = Modifier
                                 .align(Alignment.BottomStart)
                                 .padding(
-                                    start = stageWidth * 0.405f,
-                                    end = stageWidth * 0.02f,
-                                    bottom = stageHeight * 0.045f,
+                                    start = stageWidth * 0.038f,
+                                    end = stageWidth * 0.610f,
+                                    bottom = stageHeight * 0.068f,
                                 ),
                             contentAlignment = Alignment.CenterStart,
                         ) {

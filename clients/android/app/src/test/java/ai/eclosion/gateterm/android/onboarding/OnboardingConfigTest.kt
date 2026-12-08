@@ -17,13 +17,21 @@ class OnboardingConfigTest {
     }
 
     @Test
-    fun desktopSettingsHighlightAnchorsAreValidAndNonOverlapping() {
-        val listen = OnboardingConfig.DESKTOP_SETTINGS_LISTEN_RECT
-        val qr = OnboardingConfig.DESKTOP_SETTINGS_QR_RECT
-        assertTrue("listen rect out of bounds: $listen", listen.isValid())
-        assertTrue("qr rect out of bounds: $qr", qr.isValid())
-        assertFalse("highlight rects must not overlap", listen.overlaps(qr))
-        assertTrue(OnboardingConfig.DESKTOP_SETTINGS_ASPECT_RATIO > 1f)
+    fun webSettingsHighlightAnchorsAreValidAndNonOverlappingForBothLocales() {
+        val locales = listOf(
+            "zh" to OnboardingConfig.webSettingsAnchors(isEnglish = false),
+            "en" to OnboardingConfig.webSettingsAnchors(isEnglish = true),
+        )
+        for ((locale, anchors) in locales) {
+            assertTrue("$locale tab rect out of bounds: ${anchors.tabRect}", anchors.tabRect.isValid())
+            assertTrue("$locale qr rect out of bounds: ${anchors.qrRect}", anchors.qrRect.isValid())
+            assertFalse("$locale highlight rects must not overlap", anchors.tabRect.overlaps(anchors.qrRect))
+            assertTrue(
+                "$locale tab rect should sit above qr rect",
+                anchors.tabRect.bottom <= anchors.qrRect.top,
+            )
+        }
+        assertTrue(OnboardingConfig.WEB_SETTINGS_QR_ASPECT_RATIO > 1f)
         assertEquals(4, OnboardingConfig.STEP_COUNT)
     }
 }

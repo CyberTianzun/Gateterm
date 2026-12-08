@@ -119,7 +119,10 @@ private val EMPHASIZED_BODY_TOKENS = listOf(
     "Gateterm-Server",
     "gateterm-desktop-web",
     "gateterm-server",
-    "0.0.0.0",
+    "打开 Web 客户端",
+    "Open web client",
+    "设置 → 扫码连接",
+    "Settings → Mobile QR",
 )
 
 /**
