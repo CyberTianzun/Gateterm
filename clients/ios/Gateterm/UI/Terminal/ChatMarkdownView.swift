@@ -81,7 +81,7 @@ private struct MarkdownFileContext {
     let baseFile: String?
     let imageScope: String
     let refreshNonce: Int
-    let onOpenFile: ((FileViewerRequest) -> Void)?
+    let onOpenFile: (@MainActor (FileViewerRequest) -> Void)?
     let loadLocalImage: (@Sendable (String) async -> Data?)?
 
     var enableLocalFileLinks: Bool { onOpenFile != nil }
@@ -142,7 +142,7 @@ struct ChatMarkdownView: View {
     var baseFile: String? = nil
     var imageScope: String = ""
     var refreshNonce: Int = 0
-    var onOpenFile: ((FileViewerRequest) -> Void)? = nil
+    var onOpenFile: (@MainActor (FileViewerRequest) -> Void)? = nil
     var loadLocalImage: (@Sendable (String) async -> Data?)? = nil
 
     var body: some View {
@@ -155,6 +155,9 @@ struct ChatMarkdownView: View {
             onOpenFile: onOpenFile,
             loadLocalImage: loadLocalImage
         )
+        let openFile = onOpenFile
+        let cwd = baseCwd
+        let file = baseFile
         if !doc.root.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 MarkdownBlockListView(
@@ -170,21 +173,20 @@ struct ChatMarkdownView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .environment(\.openURL, OpenURLAction { url in
                 if let rawTarget = MarkdownLocalLinkURL.decode(url) {
-                    if let onOpenFile, let safe = sanitizeLocalFileTarget(rawTarget) {
-                        onOpenFile(
-                            FileViewerRequest.fromTarget(
-                                rawLink: safe,
-                                baseCwd: baseCwd,
-                                baseFile: baseFile
-                            )
+                    if let openFile, let safe = sanitizeLocalFileTarget(rawTarget) {
+                        let req = FileViewerRequest.fromTarget(
+                            rawLink: safe,
+                            baseCwd: cwd,
+                            baseFile: file
                         )
+                        Task { @MainActor in openFile(req) }
                     }
                     return .handled
                 }
                 if let safeExternal = sanitizeMarkdownLinkUrl(url.absoluteString) {
-                    UIApplication.shared.open(safeExternal)
+                    return .systemAction(safeExternal)
                 }
-                return .handled
+                return .discarded
             })
         }
     }
@@ -436,7 +438,7 @@ private struct MarkdownLocalImageView: View {
         }()
         let isLoadingNow = (loadedKey == cacheKey) && loading
         let canOpen = safeTarget != nil && fileContext.onOpenFile != nil
-        let openAction: () -> Void = {
+        let openAction: @MainActor () -> Void = {
             guard let safeTarget, let onOpenFile = fileContext.onOpenFile else { return }
             onOpenFile(
                 FileViewerRequest.fromTarget(
@@ -460,7 +462,9 @@ private struct MarkdownLocalImageView: View {
                             .stroke(Color(rgb: palette.line), lineWidth: 1)
                     )
                 if canOpen {
-                    Button(action: openAction) {
+                    Button {
+                        openAction()
+                    } label: {
                         imageCard
                     }
                     .buttonStyle(.plain)
@@ -484,7 +488,9 @@ private struct MarkdownLocalImageView: View {
                             .stroke(Color(rgb: palette.line), lineWidth: 1)
                     )
                 if canOpen {
-                    Button(action: openAction) {
+                    Button {
+                        openAction()
+                    } label: {
                         chip
                     }
                     .buttonStyle(.plain)

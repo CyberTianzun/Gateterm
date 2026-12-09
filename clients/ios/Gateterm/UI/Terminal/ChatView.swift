@@ -11,7 +11,7 @@ struct ChatView: View {
     var imageScope: String
     var onOpenTerminal: () -> Void
     var onLoadOlder: () -> Void
-    var onOpenFile: ((FileViewerRequest) -> Void)?
+    var onOpenFile: (@MainActor (FileViewerRequest) -> Void)?
     var loadLocalImage: (@Sendable (String) async -> Data?)?
 
     @State private var followBottom = true
@@ -29,7 +29,7 @@ struct ChatView: View {
         imageScope: String = "",
         onOpenTerminal: @escaping () -> Void,
         onLoadOlder: @escaping () -> Void = {},
-        onOpenFile: ((FileViewerRequest) -> Void)? = nil,
+        onOpenFile: (@MainActor (FileViewerRequest) -> Void)? = nil,
         loadLocalImage: (@Sendable (String) async -> Data?)? = nil
     ) {
         self.chat = chat
@@ -363,7 +363,7 @@ private struct MessageRow: View {
     let highlighted: Bool
     let baseCwd: String?
     let imageScope: String
-    let onOpenFile: ((FileViewerRequest) -> Void)?
+    let onOpenFile: (@MainActor (FileViewerRequest) -> Void)?
     let loadLocalImage: (@Sendable (String) async -> Data?)?
 
     var body: some View {
@@ -417,7 +417,7 @@ private struct BlockView: View {
     let palette: UiPalette
     let baseCwd: String?
     let imageScope: String
-    let onOpenFile: ((FileViewerRequest) -> Void)?
+    let onOpenFile: (@MainActor (FileViewerRequest) -> Void)?
     let loadLocalImage: (@Sendable (String) async -> Data?)?
     @State private var expanded = false
 

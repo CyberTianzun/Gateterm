@@ -49,7 +49,7 @@ final class TerminalHostView: UIView, UIGestureRecognizerDelegate, UIEditMenuInt
     var onHideTopBar: () -> Void = {}
     var onRevealTopBar: () -> Void = {}
     var onFontSize: (Double) -> Void = { _ in }
-    var onOpenFileHyperlink: ((String) -> Void)?
+    var onOpenFileHyperlink: (@MainActor (String) -> Void)?
 
     // MARK: State
 
@@ -916,7 +916,7 @@ final class TerminalHostView: UIView, UIGestureRecognizerDelegate, UIEditMenuInt
         }
     }
 
-    static func classifyTerminalHyperlink(_ url: String?) -> TerminalHyperlinkAction {
+    nonisolated static func classifyTerminalHyperlink(_ url: String?) -> TerminalHyperlinkAction {
         guard let url else { return .none }
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .none }
@@ -937,7 +937,7 @@ final class TerminalHostView: UIView, UIGestureRecognizerDelegate, UIEditMenuInt
         term: AlacrittyTerm,
         col: Int,
         row: Int,
-        onOpenFile: ((String) -> Void)? = nil
+        onOpenFile: (@MainActor (String) -> Void)? = nil
     ) -> Bool {
         guard let urlStr = term.hyperlinkAt(col: col, row: row) else { return false }
         switch classifyTerminalHyperlink(urlStr) {

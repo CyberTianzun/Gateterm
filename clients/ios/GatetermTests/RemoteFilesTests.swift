@@ -6,7 +6,7 @@ import XCTest
 @testable import Gateterm
 
 private final class MockRemoteFilesURLProtocol: URLProtocol {
-    typealias Handler = (URLRequest) -> (status: Int, headers: [String: String], data: Data)
+    typealias Handler = @Sendable (URLRequest) -> (status: Int, headers: [String: String], data: Data)
 
     private static let lock = NSLock()
     private static var handler: Handler?
@@ -441,6 +441,8 @@ final class RemoteFilesTests: XCTestCase {
 
         XCTAssertEqual(RemoteFiles.splitTextLines(""), [""])
         XCTAssertEqual(RemoteFiles.splitTextLines("a\r\nb\tc\n"), ["a", "b    c"])
+        XCTAssertEqual(RemoteFiles.visualLineWidth("abc"), 3)
+        XCTAssertEqual(RemoteFiles.visualLineWidth("a中b"), 4)
 
         XCTAssertTrue(RemoteFiles.looksLikeSvgData(Data("\u{FEFF}\r\n  <svg viewBox=\"0 0 10 10\"></svg>".utf8)))
         XCTAssertTrue(RemoteFiles.looksLikeSvgData(Data("<?xml version=\"1.0\"?><svg></svg>".utf8)))

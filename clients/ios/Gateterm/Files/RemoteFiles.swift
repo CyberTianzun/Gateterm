@@ -526,6 +526,14 @@ enum RemoteFiles {
         return rawLines.map { $0.replacingOccurrences(of: "\t", with: "    ") }
     }
 
+    static func visualLineWidth(_ line: String) -> Int {
+        var width = 0
+        for scalar in line.unicodeScalars {
+            width += scalar.value > 0x7F ? 2 : 1
+        }
+        return width
+    }
+
     static func headerValue(_ name: String, in headers: [AnyHashable: Any]) -> String? {
         for (key, value) in headers {
             if let keyStr = key as? String, keyStr.caseInsensitiveCompare(name) == .orderedSame {

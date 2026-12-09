@@ -19,7 +19,7 @@ struct TerminalSurface: UIViewRepresentable {
     let onModifiersConsumed: () -> Void
     var onHideTopBar: () -> Void = {}
     var onRevealTopBar: () -> Void = {}
-    var onOpenFileHyperlink: ((String) -> Void)? = nil
+    var onOpenFileHyperlink: (@MainActor (String) -> Void)? = nil
 
     func makeUIView(context: Context) -> TerminalHostView {
         let view = TerminalHostView(frame: .zero)

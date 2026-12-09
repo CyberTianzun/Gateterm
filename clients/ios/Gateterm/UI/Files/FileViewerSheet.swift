@@ -15,7 +15,7 @@ private enum ViewerLoadState {
     case unsupportedImageFormat(meta: RemoteFileMeta)
     case svgImage(meta: RemoteFileMeta, data: Data)
     case markdown(meta: RemoteFileMeta, text: String)
-    case textCode(meta: RemoteFileMeta, lines: [String], lineStart: Int?, lineEnd: Int?)
+    case textCode(meta: RemoteFileMeta, lines: [String], widestCols: Int, lineStart: Int?, lineEnd: Int?)
     case html(meta: RemoteFileMeta, ticket: RemoteFilePreviewTicket, fullUrl: URL)
     case unsupported(meta: RemoteFileMeta)
     case error(error: RemoteFileError, request: FileViewerRequest)
@@ -26,7 +26,7 @@ private enum ViewerLoadState {
              let .unsupportedImageFormat(meta),
              let .svgImage(meta, _),
              let .markdown(meta, _),
-             let .textCode(meta, _, _, _),
+             let .textCode(meta, _, _, _, _),
              let .html(meta, _, _),
              let .unsupported(meta):
             return meta
@@ -46,7 +46,7 @@ struct FileViewerSheet: View {
     let origin: String
     let token: String
     let palette: UiPalette
-    let onDismiss: () -> Void
+    let onDismiss: @MainActor () -> Void
     var client: RemoteFilesClient = .shared
 
     @State private var history: FileHistoryStack
@@ -60,7 +60,7 @@ struct FileViewerSheet: View {
         origin: String,
         token: String,
         palette: UiPalette,
-        onDismiss: @escaping () -> Void,
+        onDismiss: @escaping @MainActor () -> Void,
         client: RemoteFilesClient = .shared
     ) {
         self.request = request
@@ -271,10 +271,11 @@ struct FileViewerSheet: View {
                 }
             )
             .id("\(meta.path)|\(refreshNonce)")
-        case let .textCode(meta, lines, lineStart, lineEnd):
+        case let .textCode(meta, lines, widestCols, lineStart, lineEnd):
             TextCodeViewerBody(
                 path: meta.path,
                 lines: lines,
+                widestCols: widestCols,
                 lineStart: lineStart,
                 lineEnd: lineEnd,
                 palette: palette
@@ -302,11 +303,13 @@ struct FileViewerSheet: View {
         }
     }
 
+    @MainActor
     private func handleClose() {
         history.clear()
         onDismiss()
     }
 
+    @MainActor
     private func handleBack() {
         if history.canGoBack {
             _ = history.pop()
@@ -362,13 +365,16 @@ struct FileViewerSheet: View {
             case .text:
                 let content = try await client.fetchContent(origin: origin, token: token, request: req)
                 guard !Task.isCancelled else { return }
-                let lines = await Task.detached(priority: .userInitiated) {
-                    RemoteFiles.splitTextLines(String(decoding: content.data, as: UTF8.self))
+                let (lines, widestCols) = await Task.detached(priority: .userInitiated) {
+                    let split = RemoteFiles.splitTextLines(String(decoding: content.data, as: UTF8.self))
+                    let maxCols = min(512, split.reduce(0) { max($0, RemoteFiles.visualLineWidth($1)) })
+                    return (split, maxCols)
                 }.value
                 guard !Task.isCancelled else { return }
                 loadState = .textCode(
                     meta: meta,
                     lines: lines,
+                    widestCols: widestCols,
                     lineStart: req.lineStart,
                     lineEnd: req.lineEnd
                 )
@@ -451,6 +457,8 @@ private struct LoadingViewerBody: View {
 private final class ZoomControlHandle {
     weak var scrollView: ZoomableImageScrollView?
 
+    nonisolated init() {}
+
     func zoomIn() {
         scrollView?.stepZoom(factor: 1.4)
     }
@@ -466,7 +474,7 @@ private final class ZoomControlHandle {
 
 private final class ZoomableImageScrollView: UIScrollView, UIScrollViewDelegate {
     let imageView = UIImageView()
-    var onZoomChange: ((CGFloat) -> Void)?
+    var onZoomChange: (@MainActor (CGFloat) -> Void)?
     private var lastBoundsSize: CGSize = .zero
 
     override init(frame: CGRect) {
@@ -545,7 +553,7 @@ private final class ZoomableImageScrollView: UIScrollView, UIScrollViewDelegate 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         centerImageView()
         let nextScale = scrollView.zoomScale
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
             self?.onZoomChange?(nextScale)
         }
     }
@@ -573,7 +581,7 @@ private struct ZoomableImageRepresentable: UIViewRepresentable {
     let image: UIImage
     let backgroundRgb: Int
     let handle: ZoomControlHandle
-    let onZoomChange: (CGFloat) -> Void
+    let onZoomChange: @MainActor (CGFloat) -> Void
 
     func makeUIView(context: Context) -> ZoomableImageScrollView {
         let view = ZoomableImageScrollView(frame: .zero)
@@ -642,8 +650,15 @@ private struct RasterImageViewerBody: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func zoomPill(label: String, accessibilityLabel: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    @MainActor
+    private func zoomPill(
+        label: String,
+        accessibilityLabel: String,
+        action: @escaping @MainActor () -> Void
+    ) -> some View {
+        Button {
+            action()
+        } label: {
             Text(label)
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundStyle(Color(rgb: palette.foreground))
@@ -678,18 +693,14 @@ private struct SvgSandboxWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
 
-        let html = buildSvgSandboxHtml(svgData: svgData, backgroundHex: backgroundHex)
-        context.coordinator.loadInitialHtml(html, into: webView)
+        context.coordinator.loadIfNeeded(svgData: svgData, backgroundHex: backgroundHex, into: webView)
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
         webView.backgroundColor = UIColor(rgb: backgroundRgb)
         webView.scrollView.backgroundColor = UIColor(rgb: backgroundRgb)
-        let html = buildSvgSandboxHtml(svgData: svgData, backgroundHex: backgroundHex)
-        if context.coordinator.loadedHtml != html {
-            context.coordinator.loadInitialHtml(html, into: webView)
-        }
+        context.coordinator.loadIfNeeded(svgData: svgData, backgroundHex: backgroundHex, into: webView)
     }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
@@ -699,12 +710,21 @@ private struct SvgSandboxWebView: UIViewRepresentable {
         webView.loadHTMLString("", baseURL: nil)
     }
 
+    @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        var loadedHtml: String?
+        private var loadedData: Data?
+        private var loadedBackgroundHex: String?
         private var initialLoadPermitted = false
 
-        func loadInitialHtml(_ html: String, into webView: WKWebView) {
-            loadedHtml = html
+        nonisolated override init() {
+            super.init()
+        }
+
+        func loadIfNeeded(svgData: Data, backgroundHex: String, into webView: WKWebView) {
+            guard loadedData != svgData || loadedBackgroundHex != backgroundHex else { return }
+            loadedData = svgData
+            loadedBackgroundHex = backgroundHex
+            let html = buildSvgSandboxHtml(svgData: svgData, backgroundHex: backgroundHex)
             initialLoadPermitted = true
             webView.loadHTMLString(html, baseURL: nil)
         }
@@ -784,14 +804,16 @@ private struct HtmlPreviewWebView: UIViewRepresentable {
         webView.loadHTMLString("", baseURL: nil)
     }
 
+    @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         var origin: String
         var ticket: String
         var loadedUrl: URL?
 
-        init(origin: String, ticket: String) {
+        nonisolated init(origin: String, ticket: String) {
             self.origin = origin
             self.ticket = ticket
+            super.init()
         }
 
         func webView(
@@ -847,7 +869,7 @@ private struct MarkdownViewerBody: View {
     let refreshNonce: Int
     let palette: UiPalette
     let client: RemoteFilesClient
-    let onOpenFile: (FileViewerRequest) -> Void
+    let onOpenFile: @MainActor (FileViewerRequest) -> Void
 
     var body: some View {
         let metaPath = meta.path
@@ -887,25 +909,10 @@ private struct MarkdownViewerBody: View {
 private struct TextCodeViewerBody: View {
     let path: String
     let lines: [String]
+    let widestCols: Int
     let lineStart: Int?
     let lineEnd: Int?
     let palette: UiPalette
-    private let widestCols: Int
-
-    init(
-        path: String,
-        lines: [String],
-        lineStart: Int?,
-        lineEnd: Int?,
-        palette: UiPalette
-    ) {
-        self.path = path
-        self.lines = lines
-        self.lineStart = lineStart
-        self.lineEnd = lineEnd
-        self.palette = palette
-        self.widestCols = min(512, lines.reduce(0) { max($0, Self.visualLineWidth($1)) })
-    }
 
     private static let charWidth: CGFloat = {
         let font = UIFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
@@ -979,14 +986,6 @@ private struct TextCodeViewerBody: View {
             }
         }
     }
-
-    private static func visualLineWidth(_ line: String) -> Int {
-        var width = 0
-        for scalar in line.unicodeScalars {
-            width += scalar.value > 0x7F ? 2 : 1
-        }
-        return width
-    }
 }
 
 private struct UnsupportedMetaBody: View {
@@ -1026,7 +1025,7 @@ private struct ErrorViewerBody: View {
     let error: RemoteFileError
     let path: String
     let palette: UiPalette
-    let onRetry: () -> Void
+    let onRetry: @MainActor () -> Void
 
     var body: some View {
         VStack {
@@ -1041,10 +1040,14 @@ private struct ErrorViewerBody: View {
                         .foregroundStyle(Color(rgb: palette.dim))
                         .textSelection(.enabled)
                 }
-                Button(L.t("file_viewer_retry"), action: onRetry)
-                    .font(.system(size: 13, design: .monospaced))
-                    .buttonStyle(.bordered)
-                    .tint(Color(rgb: palette.accent))
+                Button {
+                    onRetry()
+                } label: {
+                    Text(L.t("file_viewer_retry"))
+                }
+                .font(.system(size: 13, design: .monospaced))
+                .buttonStyle(.bordered)
+                .tint(Color(rgb: palette.accent))
             }
             .padding(20)
             .frame(maxWidth: 520, alignment: .leading)

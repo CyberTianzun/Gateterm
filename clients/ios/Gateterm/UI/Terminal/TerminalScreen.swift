@@ -280,6 +280,7 @@ struct TerminalScreen: View {
         shift = false
     }
 
+    @MainActor
     private func openFileViewer(_ req: FileViewerRequest) {
         guard canFetchRemoteFiles else { return }
         handle.blur()
