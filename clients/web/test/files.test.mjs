@@ -1005,3 +1005,221 @@ test("createFileViewer handles multi-hop Markdown links with baseFile, Back rest
   assert.equal(dialog.find((n) => n.classList.contains("fv-name"))?.textContent, "a.md");
   assert.equal(dialog.find((n) => n.classList.contains("fv-line-badge"))?.textContent, "L5");
 });
+
+test("createFileViewer ignores stale <img> error events after switching files and clears body before revoking Blob URLs", async (t) => {
+  const prevDoc = globalThis.document;
+  const doc = makeViewerMockDom();
+  globalThis.document = doc;
+  t.after(() => {
+    globalThis.document = prevDoc;
+  });
+
+  let blobSeq = 0;
+  const revoked = [];
+  const imgMountedAtRevoke = [];
+  const mockFetch = async (url) => {
+    const parsedUrl = new URL(url, "http://localhost");
+    const reqPath = parsedUrl.searchParams.get("path");
+    if (parsedUrl.pathname === "/api/files/meta") {
+      const isSecond = reqPath.includes("second.png");
+      return makeResponse({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          path: isSecond ? "/repo/second.png" : "/repo/first.png",
+          name: isSecond ? "second.png" : "first.png",
+          kind: "image",
+          mime: "image/png",
+          size: 64,
+          modified_at: 1,
+          previewable: true,
+          reason: null,
+        }),
+      });
+    }
+    if (parsedUrl.pathname === "/api/files/content") {
+      return makeResponse({
+        status: 200,
+        headers: { "content-type": "image/png", "x-gateterm-file-kind": "image" },
+        body: new Uint8Array([1, 2, 3]),
+      });
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+
+  let bodyRef = null;
+  const viewer = createFileViewer({
+    getToken: () => "tok",
+    fetch: mockFetch,
+    createObjectURL: () => `blob:race/${++blobSeq}`,
+    revokeObjectURL: (u) => {
+      revoked.push(u);
+      imgMountedAtRevoke.push(Boolean(bodyRef?.find((n) => n.tagName === "IMG")));
+    },
+  });
+
+  viewer.open({ rawPath: "first.png", baseCwd: "/repo" });
+  await flushMicrotasks();
+
+  const dialog = doc.body.find((n) => n.tagName === "DIALOG");
+  bodyRef = dialog.find((n) => n.classList.contains("fv-body"));
+  const staleImg = bodyRef.find((n) => n.tagName === "IMG");
+  assert.ok(staleImg);
+  assert.equal(staleImg.getAttribute("src"), "blob:race/1");
+
+  // Navigate to second image: body must be cleared BEFORE blob:race/1 is revoked
+  viewer.open({ rawPath: "second.png", baseCwd: "/repo" });
+  await flushMicrotasks();
+  assert.deepEqual(revoked, ["blob:race/1"]);
+  assert.deepEqual(imgMountedAtRevoke, [false]);
+
+  const activeImg = bodyRef.find((n) => n.tagName === "IMG");
+  assert.ok(activeImg);
+  assert.equal(activeImg.getAttribute("src"), "blob:race/2");
+
+  // Fire a stale error event on the detached first <img>: must NOT revoke blob:race/2 or clobber body
+  staleImg.dispatch("error");
+  assert.deepEqual(revoked, ["blob:race/1"]);
+  assert.equal(bodyRef.find((n) => n.tagName === "IMG")?.getAttribute("src"), "blob:race/2");
+  assert.equal(bodyRef.find((n) => n.classList.contains("fv-card")), null);
+
+  // Close modal: body must be cleared BEFORE blob:race/2 is revoked
+  viewer.close();
+  assert.deepEqual(revoked, ["blob:race/1", "blob:race/2"]);
+  assert.deepEqual(imgMountedAtRevoke, [false, false]);
+});
+
+test("createFileViewer zooms from actual fitted scale on oversized images and keeps Fit mode on plain clicks", async (t) => {
+  const prevDoc = globalThis.document;
+  const doc = makeViewerMockDom();
+  globalThis.document = doc;
+  t.after(() => {
+    globalThis.document = prevDoc;
+  });
+
+  const mockFetch = async (url) => {
+    if (url.startsWith("/api/files/meta")) {
+      return makeResponse({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          path: "/repo/large.png",
+          name: "large.png",
+          kind: "image",
+          mime: "image/png",
+          size: 4096,
+          modified_at: 1,
+          previewable: true,
+          reason: null,
+        }),
+      });
+    }
+    return makeResponse({
+      status: 200,
+      headers: { "content-type": "image/png", "x-gateterm-file-kind": "image" },
+      body: new Uint8Array([1, 2, 3]),
+    });
+  };
+
+  const viewer = createFileViewer({
+    getToken: () => "tok",
+    fetch: mockFetch,
+    createObjectURL: () => "blob:zoom/1",
+    revokeObjectURL: () => {},
+  });
+
+  viewer.open({ rawPath: "large.png", baseCwd: "/repo" });
+  await flushMicrotasks();
+
+  const dialog = doc.body.find((n) => n.tagName === "DIALOG");
+  const stage = dialog.find((n) => n.classList.contains("fv-img-stage"));
+  const img = stage.find((n) => n.tagName === "IMG");
+  const toolbar = dialog.find((n) => n.classList.contains("fv-img-toolbar"));
+  const [zoomOutBtn, zoomLabel, zoomInBtn, fitBtn] = toolbar.childNodes;
+
+  // Simulate an oversized 2000px image fitted down to 500px (25% effective scale)
+  img.naturalWidth = 2000;
+  img.clientWidth = 500;
+
+  // Plain click (pointerdown + pointerup without movement) must keep Fit mode intact
+  stage.dispatch("pointerdown", { button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+  stage.dispatch("pointerup", { button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+  assert.equal(fitBtn.classList.contains("is-active"), true);
+  assert.equal(img.classList.contains("is-zoomed"), false);
+
+  // Zoom Out from fitted 25% MUST zoom out to 20% (0.25 / 1.25), NOT jump up to 80%
+  zoomOutBtn.click();
+  assert.equal(img.classList.contains("is-zoomed"), true);
+  assert.equal(zoomLabel.textContent, "20%");
+  assert.equal(img.style.transform, "translate(0px, 0px) scale(0.2)");
+
+  // Reset to Fit, then Zoom In from fitted 25% -> 31% (0.25 * 1.25)
+  fitBtn.click();
+  assert.equal(fitBtn.classList.contains("is-active"), true);
+  zoomInBtn.click();
+  assert.equal(zoomLabel.textContent, "31%");
+
+  // Reset to Fit, then drag past threshold -> exits Fit at fitted 25% scale without jumping to 100%
+  fitBtn.click();
+  stage.dispatch("pointerdown", { button: 0, pointerId: 2, clientX: 100, clientY: 100 });
+  stage.dispatch("pointermove", { button: 0, pointerId: 2, clientX: 112, clientY: 108 });
+  stage.dispatch("pointerup", { button: 0, pointerId: 2, clientX: 112, clientY: 108 });
+  assert.equal(img.classList.contains("is-zoomed"), true);
+  assert.equal(zoomLabel.textContent, "25%");
+  assert.equal(img.style.transform, "translate(12px, 8px) scale(0.25)");
+
+  viewer.close();
+});
+
+test("createFileViewer ignores backdrop click when pointerdown originated in shell, while direct backdrop click closes", async (t) => {
+  const prevDoc = globalThis.document;
+  const doc = makeViewerMockDom();
+  globalThis.document = doc;
+  t.after(() => {
+    globalThis.document = prevDoc;
+  });
+
+  const mockFetch = async (url) => {
+    if (url.startsWith("/api/files/meta")) {
+      return makeResponse({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          path: "/repo/notes.txt",
+          name: "notes.txt",
+          kind: "text",
+          mime: "text/plain; charset=utf-8",
+          size: 16,
+          modified_at: 1,
+          previewable: true,
+          reason: null,
+        }),
+      });
+    }
+    return makeResponse({
+      status: 200,
+      headers: { "content-type": "text/plain; charset=utf-8", "x-gateterm-file-kind": "text" },
+      body: "hello world\n",
+    });
+  };
+
+  const viewer = createFileViewer({ getToken: () => "tok", fetch: mockFetch });
+  viewer.open({ rawPath: "notes.txt", baseCwd: "/repo" });
+  await flushMicrotasks();
+
+  const dialog = doc.body.find((n) => n.tagName === "DIALOG");
+  const shell = dialog.find((n) => n.classList.contains("fv-shell"));
+  assert.equal(dialog.open, true);
+
+  // Dragging text selection from inside shell and releasing on backdrop must NOT close
+  shell.dispatch("pointerdown", { target: shell });
+  dialog.dispatch("pointerup", { target: dialog });
+  dialog.dispatch("click", { target: dialog });
+  assert.equal(dialog.open, true);
+
+  // Direct backdrop click (pointerdown on dialog -> pointerup -> click on dialog) MUST close
+  dialog.dispatch("pointerdown", { target: dialog });
+  dialog.dispatch("pointerup", { target: dialog });
+  dialog.dispatch("click", { target: dialog });
+  assert.equal(dialog.open, false);
+});

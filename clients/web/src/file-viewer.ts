@@ -140,7 +140,8 @@ export function createFileViewer(opts: CreateFileViewerOptions): FileViewerContr
   let previousFocus: HTMLElement | null = null;
   let currentMeta: FileMeta | null = null;
   let currentDisplayPath = "";
-  let suppressBackdropClick = false;
+  let pointerStartedInShell = false;
+  let pointerResetTimer: ReturnType<typeof setTimeout> | undefined;
   let pathCopiedState = false;
 
   // Build modal DOM once using safe DOM APIs only.
@@ -346,7 +347,7 @@ export function createFileViewer(opts: CreateFileViewerOptions): FileViewerContr
     body.appendChild(wrap);
   }
 
-  function renderImageView(blobUrl: string, meta: FileMeta): void {
+  function renderImageView(blobUrl: string, meta: FileMeta, epoch: number): void {
     clearNode(body);
     const wrap = document.createElement("div");
     wrap.className = "fv-image-view";
@@ -393,13 +394,14 @@ export function createFileViewer(opts: CreateFileViewerOptions): FileViewerContr
     img.alt = meta.name;
     img.setAttribute("draggable", "false");
     img.addEventListener("error", () => {
-      revokeActiveBlobUrls();
+      if (epoch !== loadEpoch || !dialog.open) return;
       renderStatusCard({
         message: t("fv.error.imageDecode"),
         path: meta.path,
         metaSummary: t("fv.metaSummary", { size: formatBytes(meta.size), mime: meta.mime }),
         isError: true,
       });
+      revokeActiveBlobUrls();
     });
 
     let fitMode = true;
@@ -407,11 +409,19 @@ export function createFileViewer(opts: CreateFileViewerOptions): FileViewerContr
     let tx = 0;
     let ty = 0;
     let dragging = false;
+    let dragMoved = false;
     let dragStartX = 0;
     let dragStartY = 0;
     let startTx = 0;
     let startTy = 0;
     let activePointerId: number | null = null;
+
+    const effectiveScale = (): number => {
+      if (!fitMode) return scale;
+      return img.naturalWidth > 0 && img.clientWidth > 0
+        ? img.clientWidth / img.naturalWidth
+        : 1;
+    };
 
     const applyTransform = () => {
       if (fitMode) {
@@ -435,8 +445,8 @@ export function createFileViewer(opts: CreateFileViewerOptions): FileViewerContr
       applyTransform();
     };
 
-    zoomInBtn.addEventListener("click", () => setScale(fitMode ? ZOOM_STEP : scale * ZOOM_STEP));
-    zoomOutBtn.addEventListener("click", () => setScale(fitMode ? 1 / ZOOM_STEP : scale / ZOOM_STEP));
+    zoomInBtn.addEventListener("click", () => setScale(effectiveScale() * ZOOM_STEP));
+    zoomOutBtn.addEventListener("click", () => setScale(effectiveScale() / ZOOM_STEP));
     fitBtn.addEventListener("click", () => {
       fitMode = true;
       scale = 1;
@@ -455,7 +465,7 @@ export function createFileViewer(opts: CreateFileViewerOptions): FileViewerContr
       (ev: WheelEvent) => {
         ev.preventDefault();
         const factor = ev.deltaY < 0 ? ZOOM_STEP : 1 / ZOOM_STEP;
-        setScale((fitMode ? 1 : scale) * factor);
+        setScale(effectiveScale() * factor);
       },
       { passive: false },
     );
@@ -463,37 +473,39 @@ export function createFileViewer(opts: CreateFileViewerOptions): FileViewerContr
     stage.addEventListener("pointerdown", (ev: PointerEvent) => {
       if (ev.button !== 0) return;
       dragging = true;
+      dragMoved = false;
       activePointerId = ev.pointerId;
       dragStartX = ev.clientX;
       dragStartY = ev.clientY;
       startTx = tx;
       startTy = ty;
-      if (fitMode) {
-        fitMode = false;
-        scale = 1;
-      }
-      stage.classList.add("is-dragging");
       stage.setPointerCapture?.(ev.pointerId);
     });
 
     stage.addEventListener("pointermove", (ev: PointerEvent) => {
       if (!dragging || ev.pointerId !== activePointerId) return;
-      tx = startTx + (ev.clientX - dragStartX);
-      ty = startTy + (ev.clientY - dragStartY);
+      const dx = ev.clientX - dragStartX;
+      const dy = ev.clientY - dragStartY;
+      if (!dragMoved) {
+        if (Math.abs(dx) <= 2 && Math.abs(dy) <= 2) return;
+        dragMoved = true;
+        if (fitMode) {
+          scale = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, effectiveScale()));
+          fitMode = false;
+        }
+        stage.classList.add("is-dragging");
+      }
+      tx = startTx + dx;
+      ty = startTy + dy;
       applyTransform();
     });
 
     const endDrag = (ev: PointerEvent) => {
       if (!dragging || ev.pointerId !== activePointerId) return;
       dragging = false;
+      dragMoved = false;
       activePointerId = null;
       stage.classList.remove("is-dragging");
-      if (Math.abs(tx - startTx) > 2 || Math.abs(ty - startTy) > 2) {
-        suppressBackdropClick = true;
-        setTimeout(() => {
-          suppressBackdropClick = false;
-        }, 0);
-      }
     };
     stage.addEventListener("pointerup", endDrag);
     stage.addEventListener("pointercancel", endDrag);
@@ -635,12 +647,12 @@ export function createFileViewer(opts: CreateFileViewerOptions): FileViewerContr
   async function loadEntry(entry: FileHistoryEntry): Promise<void> {
     const epoch = ++loadEpoch;
     abortInFlight();
-    revokeActiveBlobUrls();
     const abort = new AbortController();
     activeAbort = abort;
 
     syncHeader(entry, null);
     renderLoading();
+    revokeActiveBlobUrls();
 
     const apiOpts: FileApiOptions = {
       fetch: opts.fetch,
@@ -695,7 +707,7 @@ export function createFileViewer(opts: CreateFileViewerOptions): FileViewerContr
           return;
         }
         activeBlobUrls.add(blobUrl);
-        renderImageView(blobUrl, meta);
+        renderImageView(blobUrl, meta, epoch);
         return;
       }
 
@@ -738,11 +750,13 @@ export function createFileViewer(opts: CreateFileViewerOptions): FileViewerContr
   function cleanupOnClose(): void {
     loadEpoch++;
     abortInFlight();
+    clearNode(body);
     revokeActiveBlobUrls();
     clearTimeout(copyResetTimer);
+    clearTimeout(pointerResetTimer);
+    pointerStartedInShell = false;
     pathCopiedState = false;
     currentMeta = null;
-    clearNode(body);
     history.clear();
 
     const toRestore = previousFocus;
@@ -815,9 +829,36 @@ export function createFileViewer(opts: CreateFileViewerOptions): FileViewerContr
     });
   });
 
-  // Allow clicking the ::backdrop directly to dismiss the viewer ("glance and close").
+  // Ignore backdrop clicks when the pointer gesture started inside shell (e.g., dragging a
+  // text selection or image pan past the modal edge) while still allowing direct backdrop clicks.
+  shell.addEventListener("pointerdown", () => {
+    clearTimeout(pointerResetTimer);
+    pointerStartedInShell = true;
+  });
+
+  dialog.addEventListener("pointerdown", (ev) => {
+    clearTimeout(pointerResetTimer);
+    pointerStartedInShell = ev.target !== dialog;
+  });
+
+  dialog.addEventListener("pointerup", () => {
+    if (!pointerStartedInShell) return;
+    clearTimeout(pointerResetTimer);
+    pointerResetTimer = setTimeout(() => {
+      pointerStartedInShell = false;
+    }, 0);
+  });
+
+  dialog.addEventListener("pointercancel", () => {
+    clearTimeout(pointerResetTimer);
+    pointerStartedInShell = false;
+  });
+
   dialog.addEventListener("click", (ev) => {
-    if (suppressBackdropClick) return;
+    clearTimeout(pointerResetTimer);
+    const startedInShell = pointerStartedInShell;
+    pointerStartedInShell = false;
+    if (startedInShell) return;
     if (ev.target === dialog) {
       dialog.close();
     }
