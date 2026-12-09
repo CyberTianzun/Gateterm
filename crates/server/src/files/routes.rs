@@ -635,7 +635,7 @@ pub async fn serve_preview(
                 header::ACCESS_CONTROL_ALLOW_ORIGIN,
                 HeaderValue::from_static("*"),
             );
-            if mime.starts_with("text/html") {
+            if mime.starts_with("text/html") || mime.starts_with("application/xhtml+xml") {
                 h.insert(
                     header::CONTENT_SECURITY_POLICY,
                     HeaderValue::from_static(HTML_FRAME_ANCESTORS_CSP),

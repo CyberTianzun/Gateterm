@@ -1149,3 +1149,50 @@ async fn single_file_guarded_ticket_blocks_existing_and_nonexistent_probes_unifo
         assert_preview_error_headers(&resp, probe);
     }
 }
+
+#[tokio::test]
+async fn preview_ticket_sets_frame_ancestors_csp_for_xhtml_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry_html = dir.path().join("index.html");
+    let xht_doc = dir.path().join("doc.xht");
+    std::fs::write(&entry_html, "<!doctype html><html><body>ok</body></html>").unwrap();
+    let xht_body = r#"<?xml version="1.0" encoding="UTF-8"?><html xmlns="http://www.w3.org/1999/xhtml"><body><p>xhtml</p></body></html>"#;
+    std::fs::write(&xht_doc, xht_body).unwrap();
+
+    let addr = common::start_test_server_with_files("tok", FilesConfig::default()).await;
+    let http = client();
+
+    let r_ticket = http
+        .post(format!("http://{addr}/api/files/preview"))
+        .bearer_auth("tok")
+        .json(&json!({
+            "path": entry_html.to_str().unwrap(),
+            "cwd": dir.path().to_str().unwrap(),
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ticket.status(), 200);
+    let ticket = r_ticket.json::<Value>().await.unwrap()["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let r_xht = http
+        .get(format!("http://{addr}/preview/{ticket}/doc.xht"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_xht.status(), 200);
+    let ct = header_str(&r_xht, "content-type").unwrap_or("");
+    assert!(
+        ct.starts_with("application/xhtml+xml"),
+        "expected application/xhtml+xml content-type for .xht, got {ct:?}"
+    );
+    assert_eq!(
+        header_str(&r_xht, "content-security-policy"),
+        Some("frame-ancestors 'self'"),
+        "XHTML documents served via /preview must carry frame-ancestors 'self' CSP"
+    );
+    assert_eq!(r_xht.text().await.unwrap(), xht_body);
+}

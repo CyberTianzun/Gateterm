@@ -124,7 +124,7 @@ pub fn render_chat_view(
                         .icon(IconName::Redo)
                         .label(locale.t("刷新", "Refresh"))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.fetch_chat_messages(srv_refresh.clone(), session_id, false, cx);
+                            this.refresh_chat_messages(srv_refresh.clone(), session_id, cx);
                         })),
                 )
                 .child(

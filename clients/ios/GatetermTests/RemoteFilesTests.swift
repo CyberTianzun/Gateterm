@@ -202,6 +202,14 @@ final class RemoteFilesTests: XCTestCase {
             .forbidden(code: "outside_allowed_roots", message: "blocked")
         )
         XCTAssertEqual(
+            RemoteFileError.classify(
+                status: 403,
+                contentType: "application/json",
+                body: #"{"error":"permission_denied","message":"EACCES"}"#
+            ),
+            .forbidden(code: "permission_denied", message: "EACCES")
+        )
+        XCTAssertEqual(
             RemoteFileError.classify(status: 403, contentType: "text/plain", body: "Forbidden"),
             .forbidden(code: nil, message: nil)
         )
@@ -674,6 +682,7 @@ final class RemoteFilesTests: XCTestCase {
             "file_viewer_error_forbidden",
             "file_viewer_error_disabled",
             "file_viewer_error_outside_roots",
+            "file_viewer_error_permission_denied",
             "file_viewer_error_too_large",
             "file_viewer_error_too_large_limit",
             "file_viewer_error_binary",

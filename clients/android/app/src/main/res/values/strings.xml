@@ -395,6 +395,7 @@
     <string name="file_viewer_error_forbidden">服务端已关闭远程文件查看，或该路径不在允许访问的目录内。</string>
     <string name="file_viewer_error_disabled">服务端已在配置中关闭远程文件查看。</string>
     <string name="file_viewer_error_outside_roots">该路径不在服务端允许访问的目录白名单内。</string>
+    <string name="file_viewer_error_permission_denied">服务端进程无权读取该文件，请检查文件权限。</string>
     <string name="file_viewer_error_too_large">文件超过服务端允许的在线预览大小上限。</string>
     <string name="file_viewer_error_too_large_limit">文件超过服务端上限（%1$s），无法在线预览。</string>
     <string name="file_viewer_error_binary">暂不支持在线预览此二进制文件。</string>

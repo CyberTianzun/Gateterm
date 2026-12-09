@@ -230,7 +230,8 @@ fn resolve_base_dir(cwd: Option<&str>, base_file: Option<&str>) -> Result<PathBu
         } else {
             expand_tilde_str(bf)?
         };
-        if check_windows_prefix(&bf_path).is_ok() && bf_path.is_absolute() {
+        check_windows_prefix(&bf_path)?;
+        if bf_path.is_absolute() {
             if let Ok(canon_bf) = std::fs::canonicalize(&bf_path)
                 && let Some(parent) = canon_bf.parent()
             {
@@ -619,6 +620,59 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved_rel_base, std::fs::canonicalize(&a).unwrap());
+
+        // Remote-host file:// URI in base_file must fail immediately instead of falling back to cwd.
+        assert!(matches!(
+            resolve_file_path(
+                "docs/a.md",
+                Some(root.path().to_str().unwrap()),
+                Some("file://evil.com/share/a.md"),
+                &cfg,
+            ),
+            Err(FileError::RemoteHostRejected)
+        ));
+
+        #[cfg(windows)]
+        {
+            // Raw UNC / device-namespace / drive-relative base_file must return their exact error
+            // instead of being swallowed and falling back to cwd.
+            assert!(matches!(
+                resolve_file_path(
+                    "docs/a.md",
+                    Some(root.path().to_str().unwrap()),
+                    Some(r"\\evil.com\share\a.md"),
+                    &cfg,
+                ),
+                Err(FileError::RemoteHostRejected)
+            ));
+            assert!(matches!(
+                resolve_file_path(
+                    "docs/a.md",
+                    Some(root.path().to_str().unwrap()),
+                    Some("//evil.com/share/a.md"),
+                    &cfg,
+                ),
+                Err(FileError::RemoteHostRejected)
+            ));
+            assert!(matches!(
+                resolve_file_path(
+                    "docs/a.md",
+                    Some(root.path().to_str().unwrap()),
+                    Some(r"\\.\pipe\test"),
+                    &cfg,
+                ),
+                Err(FileError::InvalidPath(_))
+            ));
+            assert!(matches!(
+                resolve_file_path(
+                    "docs/a.md",
+                    Some(root.path().to_str().unwrap()),
+                    Some("C:relative.md"),
+                    &cfg,
+                ),
+                Err(FileError::InvalidPath(_))
+            ));
+        }
 
         assert!(matches!(
             resolve_file_path("docs/a.md", None, None, &cfg),

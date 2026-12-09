@@ -271,10 +271,10 @@ fun buildSvgSandboxHtml(svgBytes: ByteArray, backgroundHex: String = "#111111"):
         append("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0, maximum-scale=8.0, user-scalable=yes\">")
         append("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline';\">")
         append("<style>")
-        append("html,body{margin:0;padding:16px;min-height:100%;box-sizing:border-box;background:")
+        append("html,body{margin:0;padding:0;width:100%;height:100%;min-height:100vh;box-sizing:border-box;background:")
         append(safeBg)
         append(";display:flex;align-items:center;justify-content:center;}")
-        append("img{max-width:100%;max-height:100%;object-fit:contain;display:block;}")
+        append("img{max-width:100%;max-height:100%;padding:16px;box-sizing:border-box;object-fit:contain;display:block;}")
         append("</style></head><body>")
         append("<img alt=\"SVG\" src=\"data:image/svg+xml;base64,")
         append(base64)
@@ -345,6 +345,14 @@ object RemoteFiles {
         val base = origin.trim().trimEnd('/')
         val suffix = entryUrl.trim()
         return if (suffix.startsWith("/")) "$base$suffix" else "$base/$suffix"
+    }
+
+    fun resolveValidatedPreviewEntryUrl(origin: String, entryUrl: String, ticket: String): String {
+        val fullUrl = resolvePreviewEntryUrl(origin, entryUrl)
+        if (!isPreviewNavAllowed(fullUrl, origin, ticket)) {
+            throw FileViewerError.UnsupportedServer
+        }
+        return fullUrl
     }
 
     fun basenameOf(path: String): String {

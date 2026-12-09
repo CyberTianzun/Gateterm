@@ -210,7 +210,11 @@ fun FileViewerSheet(
                     val preview = withContext(Dispatchers.IO) {
                         client.createPreview(origin, token, currentRequest)
                     }
-                    val fullUrl = RemoteFiles.resolvePreviewEntryUrl(origin, preview.entryUrl)
+                    val fullUrl = RemoteFiles.resolveValidatedPreviewEntryUrl(
+                        origin = origin,
+                        entryUrl = preview.entryUrl,
+                        ticket = preview.ticket,
+                    )
                     loadState = ViewerLoadState.Html(meta = meta, ticket = preview, fullUrl = fullUrl)
                 }
                 FileKind.Image -> {
@@ -443,6 +447,7 @@ fun FileViewerSheet(
                                 origin = origin,
                                 token = token,
                                 baseCwd = currentRequest.baseCwd,
+                                refreshNonce = refreshNonce,
                                 palette = palette,
                                 client = client,
                                 onOpenFile = { nextReq ->
@@ -817,13 +822,15 @@ private fun HtmlPreviewWebView(
                         return super.shouldInterceptRequest(view, request)
                     }
                 }
-                loadUrl(url)
-                tag = url
+                if (isPreviewNavAllowed(url, origin, ticket)) {
+                    loadUrl(url)
+                    tag = url
+                }
                 webViewHolder.attach(this)
             }
         },
         update = { view ->
-            if (view.tag != url) {
+            if (view.tag != url && isPreviewNavAllowed(url, origin, ticket)) {
                 view.loadUrl(url)
                 view.tag = url
             }
@@ -842,6 +849,7 @@ private fun MarkdownBody(
     origin: String,
     token: String,
     baseCwd: String?,
+    refreshNonce: Int,
     palette: UiPalette,
     client: RemoteFilesClient,
     onOpenFile: (FileViewerRequest) -> Unit,
@@ -878,7 +886,7 @@ private fun MarkdownBody(
             palette = palette,
             baseCwd = baseCwd,
             baseFile = meta.path,
-            imageScope = origin,
+            imageScope = "$origin#$refreshNonce",
             onOpenFile = onOpenFile,
             loadLocalImage = loadLocalImage,
         )
@@ -1099,6 +1107,7 @@ private fun errorMessageFor(error: FileViewerError): String = when (error) {
     is FileViewerError.Forbidden -> when (error.code) {
         "disabled" -> stringResource(R.string.file_viewer_error_disabled)
         "outside_allowed_roots" -> stringResource(R.string.file_viewer_error_outside_roots)
+        "permission_denied" -> stringResource(R.string.file_viewer_error_permission_denied)
         else -> stringResource(R.string.file_viewer_error_forbidden)
     }
     is FileViewerError.TooLarge -> {

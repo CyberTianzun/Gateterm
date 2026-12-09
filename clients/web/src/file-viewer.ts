@@ -78,6 +78,7 @@ function errorMessageFor(err: FileApiError): string {
     case "forbidden":
       if (err.serverCode === "disabled") return t("fv.error.disabled");
       if (err.serverCode === "outside_allowed_roots") return t("fv.error.outsideRoots");
+      if (err.serverCode === "permission_denied") return t("fv.error.permissionDenied");
       return t("fv.error.forbidden");
     case "too_large":
       return err.limit !== null

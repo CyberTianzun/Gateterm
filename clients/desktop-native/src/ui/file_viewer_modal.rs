@@ -567,6 +567,10 @@ impl FileViewerModalState {
             if webview.is_some() || webview_error.is_some() {
                 return;
             }
+            if !is_preview_nav_allowed(full_url, server_origin, ticket) {
+                *webview_error = Some("invalid preview URL".to_string());
+                return;
+            }
 
             let origin_nav = server_origin.clone();
             let ticket_nav = ticket.clone();
@@ -687,6 +691,20 @@ pub fn resolve_preview_url(base_url: &str, entry_url: &str) -> String {
     } else {
         format!("{clean_base}/{entry_url}")
     }
+}
+
+/// Resolves `entry_url` against `server_origin` and verifies it stays strictly within
+/// `{server_origin}/preview/{ticket}/...` before loading or launching any HTML preview.
+pub fn resolve_validated_preview_url(
+    server_origin: &str,
+    entry_url: &str,
+    ticket: &str,
+) -> std::result::Result<String, FileApiError> {
+    let full_url = resolve_preview_url(server_origin, entry_url);
+    if !is_preview_nav_allowed(&full_url, server_origin, ticket) {
+        return Err(FileApiError::UnsupportedServer);
+    }
+    Ok(full_url)
 }
 
 /// Strictly validates whether an embedded HTML preview WebView may navigate to `url`.
@@ -825,7 +843,8 @@ pub async fn load_file_viewer_payload(
                 )
                 .await?;
             let server_origin = http.base_url().to_string();
-            let full_url = resolve_preview_url(&server_origin, &preview.entry_url);
+            let full_url =
+                resolve_validated_preview_url(&server_origin, &preview.entry_url, &preview.ticket)?;
             Ok(LoadedFilePayload::Html {
                 meta,
                 preview,
@@ -1447,7 +1466,9 @@ pub fn render_file_viewer_modal(
         }
 
         FileViewerBody::Html {
+            ticket,
             full_url,
+            server_origin,
             webview_error,
             ..
         } => {
@@ -1471,6 +1492,8 @@ pub fn render_file_viewer_modal(
             }
 
             let open_url = full_url.clone();
+            let open_origin = server_origin.clone();
+            let open_ticket = ticket.clone();
             let reason_text = if let Some(err) = webview_error {
                 match locale {
                     Locale::ZhCn => format!("内嵌 WebView 初始化失败（{err}），已回退到安全预览选项。"),
@@ -1540,7 +1563,11 @@ pub fn render_file_viewer_modal(
                                         .icon(IconName::ExternalLink)
                                         .label(locale.t("在系统浏览器中打开", "Open in System Browser"))
                                         .on_click(move |_, _, _| {
-                                            if is_safe_external_open_url(&open_url) {
+                                            if is_preview_nav_allowed(
+                                                &open_url,
+                                                &open_origin,
+                                                &open_ticket,
+                                            ) {
                                                 let _ = open::that_detached(&open_url);
                                             }
                                         }),
@@ -1973,6 +2000,97 @@ mod tests {
             classify_preview_navigation("mailto:dev@example.com", origin, ticket),
             PreviewNavDecision::OpenExternal
         );
+    }
+
+    #[test]
+    fn file_viewer_resolve_validated_preview_url_rejects_out_of_scope_entry_urls() {
+        let origin = "http://127.0.0.1:7683";
+        let ticket = "0123456789abcdef0123456789abcdef";
+
+        assert_eq!(
+            resolve_validated_preview_url(
+                origin,
+                &format!("/preview/{ticket}/docs/report.html"),
+                ticket,
+            ),
+            Ok(format!("{origin}/preview/{ticket}/docs/report.html"))
+        );
+        assert_eq!(
+            resolve_validated_preview_url(
+                "https://term.example.com/gateterm",
+                &format!("/preview/{ticket}/report.html"),
+                ticket,
+            ),
+            Ok(format!(
+                "https://term.example.com/gateterm/preview/{ticket}/report.html"
+            ))
+        );
+
+        for bad_entry in [
+            "/api/sessions",
+            "/preview/other-ticket/report.html",
+            &format!("/preview/{ticket}/"),
+            &format!("/preview/{ticket}/../../api/sessions"),
+            &format!("/preview/{ticket}/..%2F..%2Fapi/sessions"),
+            "https://evil.example/phish.html",
+            "//evil.example/phish.html",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert_eq!(
+                resolve_validated_preview_url(origin, bad_entry, ticket),
+                Err(FileApiError::UnsupportedServer),
+                "out-of-scope entry_url must be rejected: {bad_entry:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn file_viewer_load_payload_rejects_out_of_scope_preview_entry_url() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /api/files/meta") {
+                    (
+                        "200 OK",
+                        r#"{"path":"/srv/docs/report.html","name":"report.html","kind":"html","mime":"text/html; charset=utf-8","size":128,"modified_at":1765160000,"previewable":true,"reason":null}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"ticket":"ticket0001","entry_url":"/api/sessions","path":"/srv/docs/report.html","name":"report.html","kind":"html","expires_in_secs":600}"#,
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let http = GateHttpClient::new(format!("http://{addr}"), "secret-tok");
+        let req = FileViewerRequest {
+            server_id: "srv-1".into(),
+            raw_path: "docs/report.html".into(),
+            base_cwd: Some("/srv".into()),
+            base_file: None,
+            line_start: None,
+            line_end: None,
+        };
+        let err = load_file_viewer_payload(&http, &req)
+            .await
+            .expect_err("out-of-scope entry_url must fail with UnsupportedServer");
+        assert_eq!(err, FileApiError::UnsupportedServer);
+        server.await.unwrap();
     }
 
     #[test]

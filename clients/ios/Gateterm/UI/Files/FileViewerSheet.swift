@@ -415,6 +415,7 @@ private func errorMessageFor(_ error: RemoteFileError) -> String {
         switch code {
         case "disabled": return L.t("file_viewer_error_disabled")
         case "outside_allowed_roots": return L.t("file_viewer_error_outside_roots")
+        case "permission_denied": return L.t("file_viewer_error_permission_denied")
         default: return L.t("file_viewer_error_forbidden")
         }
     case let .tooLarge(limit, _):

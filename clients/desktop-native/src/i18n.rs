@@ -81,8 +81,8 @@ impl Locale {
                 .to_string(),
             FileApiError::PermissionDenied { .. } => self
                 .pick(
-                    "服务端已关闭远程文件查看，或进程无权访问该路径。",
-                    "Access denied: remote file viewing is disabled or the server lacks permission for this path.",
+                    "服务端进程无权读取该文件，请检查文件权限。",
+                    "Permission denied: the server process does not have permission to read this file.",
                 )
                 .to_string(),
             FileApiError::TooLarge { limit: Some(limit), .. } => match self {

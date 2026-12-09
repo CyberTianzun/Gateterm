@@ -137,6 +137,14 @@ class RemoteFilesTest {
         assertTrue(outsideRoots is FileViewerError.Forbidden)
         assertEquals("outside_allowed_roots", (outsideRoots as FileViewerError.Forbidden).code)
 
+        val permDenied = RemoteFiles.classifyError(
+            403,
+            "application/json",
+            """{"error":"permission_denied","message":"EACCES"}""",
+        )
+        assertTrue(permDenied is FileViewerError.Forbidden)
+        assertEquals("permission_denied", (permDenied as FileViewerError.Forbidden).code)
+
         val plain403 = RemoteFiles.classifyError(403, "text/plain", "Forbidden")
         assertTrue(plain403 is FileViewerError.Forbidden)
 
@@ -279,6 +287,7 @@ class RemoteFilesTest {
         )
         assertTrue(html.contains("""src="data:image/svg+xml;base64,$expectedB64""""))
         assertTrue(html.contains("<img "))
+        assertTrue(html.contains("width:100%;height:100%;min-height:100vh;"))
         assertFalse("must never inline raw <svg> tag", html.contains("<svg", ignoreCase = true))
         assertFalse("must never inline raw <script> tag", html.contains("<script", ignoreCase = true))
 
@@ -286,6 +295,50 @@ class RemoteFilesTest {
         val injected = buildSvgSandboxHtml(bytes, backgroundHex = "#000;}</style><script>alert(1)</script>")
         assertFalse(injected.contains("<script", ignoreCase = true))
         assertTrue(injected.contains("background:#111111;"))
+    }
+
+    @Test
+    fun resolveValidatedPreviewEntryUrlRejectsOutOfScopeEntryUrls() {
+        val origin = "http://127.0.0.1:7683"
+        val ticket = "0123456789abcdef0123456789abcdef"
+
+        assertEquals(
+            "$origin/preview/$ticket/docs/report.html",
+            RemoteFiles.resolveValidatedPreviewEntryUrl(origin, "/preview/$ticket/docs/report.html", ticket),
+        )
+        assertEquals(
+            "https://term.example.com/gateterm/preview/$ticket/report.html",
+            RemoteFiles.resolveValidatedPreviewEntryUrl(
+                "https://term.example.com/gateterm",
+                "/preview/$ticket/report.html",
+                ticket,
+            ),
+        )
+
+        val invalidEntries = listOf(
+            "/api/sessions",
+            "/preview/other-ticket/report.html",
+            "/preview/$ticket/",
+            "/preview/$ticket/../../api/sessions",
+            "/preview/$ticket/..%2F..%2Fapi/sessions",
+            "https://evil.example/phish.html",
+            "//evil.example/phish.html",
+            "javascript:alert(1)",
+            "",
+        )
+        for (bad in invalidEntries) {
+            val thrown = try {
+                RemoteFiles.resolveValidatedPreviewEntryUrl(origin, bad, ticket)
+                null
+            } catch (e: FileViewerError) {
+                e
+            }
+            assertEquals(
+                "out-of-scope entryUrl must throw UnsupportedServer: $bad",
+                FileViewerError.UnsupportedServer,
+                thrown,
+            )
+        }
     }
 
     @Test

@@ -572,6 +572,16 @@ test("parseFileApiError distinguishes unsupported_server (non-JSON 404 / 200 tex
   assert.equal(forbiddenOutside.code, "forbidden");
   assert.equal(forbiddenOutside.serverCode, "outside_allowed_roots");
 
+  const forbiddenPerm = await parseFileApiError(
+    makeResponse({
+      status: 403,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ error: "permission_denied", message: "EACCES" }),
+    }),
+  );
+  assert.equal(forbiddenPerm.code, "forbidden");
+  assert.equal(forbiddenPerm.serverCode, "permission_denied");
+
   const tooLarge = await parseFileApiError(
     makeResponse({
       status: 413,
@@ -1222,4 +1232,33 @@ test("createFileViewer ignores backdrop click when pointerdown originated in she
   dialog.dispatch("pointerup", { target: dialog });
   dialog.dispatch("click", { target: dialog });
   assert.equal(dialog.open, false);
+});
+
+test("createFileViewer shows dedicated permissionDenied error message for 403 permission_denied", async (t) => {
+  const prevDoc = globalThis.document;
+  const doc = makeViewerMockDom();
+  globalThis.document = doc;
+  t.after(() => {
+    globalThis.document = prevDoc;
+  });
+
+  const viewer = createFileViewer({
+    getToken: () => "tok",
+    fetch: async () =>
+      makeResponse({
+        status: 403,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ error: "permission_denied", message: "EACCES" }),
+      }),
+  });
+
+  viewer.open({ rawPath: "/etc/shadow" });
+  await flushMicrotasks();
+
+  const dialog = doc.body.find((n) => n.tagName === "DIALOG");
+  const title = dialog.find((n) => n.classList.contains("fv-card-title"));
+  assert.ok(title);
+  assert.match(title.textContent, /permission/i);
+  assert.doesNotMatch(title.textContent, /disabled|allowed roots/i);
+  viewer.close();
 });

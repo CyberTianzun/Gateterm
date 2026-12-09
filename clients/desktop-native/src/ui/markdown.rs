@@ -502,6 +502,7 @@ fn render_block(
                                 .font_family(md_ctx.mono_font.clone())
                                 .text_xs()
                                 .text_color(cx.theme().foreground)
+                                .whitespace_nowrap()
                                 .child(code_text),
                         ),
                 )
@@ -1008,14 +1009,52 @@ mod tests {
             InlineImageLookup::Cached(CachedInlineImage::Failed)
         ));
 
-        // Manual refresh clears Failed entries (and entries scoped to refreshed base_file) so they retry
+        // Manual refresh clears Failed entries (and entries scoped to refreshed base_file)
+        // for the target server while retaining healthy entries for other files/servers.
         let mut md_key = key("diagram.png");
         md_key.base_file = Some("/repo/docs/guide.md".into());
+        let mut other_md_key = key("other-diagram.png");
+        other_md_key.base_file = Some("/repo/docs/other.md".into());
+        let mut other_srv_key = key("remote-broken.png");
+        other_srv_key.server_id = "srv-2".into();
+        other_srv_key.base_file = Some("/repo/docs/guide.md".into());
+
         cache.begin_render_pass();
-        cache.invalidate_for_refresh("srv-1", Some("/repo/docs/guide.md"));
-        assert_eq!(cache.len(), DEFAULT_INLINE_IMAGE_CACHE_CAPACITY - 1);
+        // Pin keys[0] (Failed) in this pass, then insert md_key, other_md_key, and other_srv_key
+        // by evicting 3 stale entries from pass 2.
         assert!(matches!(
             cache.get_or_begin(&keys[0]),
+            InlineImageLookup::Cached(CachedInlineImage::Failed)
+        ));
+        assert!(matches!(cache.get_or_begin(&md_key), InlineImageLookup::StartFetch));
+        assert!(matches!(
+            cache.get_or_begin(&other_md_key),
+            InlineImageLookup::StartFetch
+        ));
+        assert!(matches!(
+            cache.get_or_begin(&other_srv_key),
+            InlineImageLookup::StartFetch
+        ));
+        cache.finish(&other_srv_key, None);
+        assert_eq!(cache.len(), DEFAULT_INLINE_IMAGE_CACHE_CAPACITY);
+
+        cache.invalidate_for_refresh("srv-1", Some("/repo/docs/guide.md"));
+        // Only keys[0] (Failed on srv-1) and md_key (matching base_file on srv-1) are cleared.
+        assert_eq!(cache.len(), DEFAULT_INLINE_IMAGE_CACHE_CAPACITY - 2);
+        assert!(matches!(
+            cache.get_or_begin(&other_md_key),
+            InlineImageLookup::Cached(CachedInlineImage::Loading)
+        ));
+        assert!(matches!(
+            cache.get_or_begin(&other_srv_key),
+            InlineImageLookup::Cached(CachedInlineImage::Failed)
+        ));
+        assert!(matches!(
+            cache.get_or_begin(&keys[0]),
+            InlineImageLookup::StartFetch
+        ));
+        assert!(matches!(
+            cache.get_or_begin(&md_key),
             InlineImageLookup::StartFetch
         ));
     }

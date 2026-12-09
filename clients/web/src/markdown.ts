@@ -478,7 +478,11 @@ function appendRuns(parent: Node, runs: MdRun[], opts: ResolvedRenderOptions): v
     const classified = run.link ? classifyLink(run.link) : null;
     const effectiveKind: MdLinkKind = classified ? classified.kind : "none";
     const effectiveHref = classified ? classified.url : null;
-    const nextKey = effectiveHref ? `${effectiveKind}\0${effectiveHref}` : null;
+    const isClickableLocal = effectiveKind === "local-file" && Boolean(opts.onOpenFile);
+    const nextKey =
+      effectiveHref && (effectiveKind === "external" || isClickableLocal)
+        ? `${effectiveKind}\0${effectiveHref}`
+        : null;
 
     if (nextKey !== currentKey) {
       currentKey = nextKey;
@@ -489,7 +493,7 @@ function appendRuns(parent: Node, runs: MdRun[], opts: ResolvedRenderOptions): v
         currentAnchor.setAttribute("target", "_blank");
         currentAnchor.setAttribute("rel", "noopener noreferrer");
         parent.appendChild(currentAnchor);
-      } else if (effectiveHref && effectiveKind === "local-file") {
+      } else if (effectiveHref && isClickableLocal) {
         currentAnchor = document.createElement("a");
         currentAnchor.className = "md-link md-file-link";
         currentAnchor.setAttribute("href", "#");
@@ -539,17 +543,25 @@ function renderImageBlock(block: Extract<MdBlock, { kind: "image" }>, opts: Reso
   const altLabel = block.alt || block.src;
 
   const showFallback = () => {
-    const link = document.createElement("a");
-    link.className = "md-link md-file-link md-img-fallback";
-    link.setAttribute("href", "#");
-    link.setAttribute("data-file-target", block.src);
-    link.title = block.src;
-    link.textContent = `[${altLabel}]`;
-    link.addEventListener("click", (ev) => {
-      ev.preventDefault();
-      opts.onOpenFile?.(target);
-    });
-    setSingleChild(wrap, link);
+    if (opts.onOpenFile) {
+      const link = document.createElement("a");
+      link.className = "md-link md-file-link md-img-fallback";
+      link.setAttribute("href", "#");
+      link.setAttribute("data-file-target", block.src);
+      link.title = block.src;
+      link.textContent = `[${altLabel}]`;
+      link.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        opts.onOpenFile?.(target);
+      });
+      setSingleChild(wrap, link);
+    } else {
+      const span = document.createElement("span");
+      span.className = "md-img-fallback";
+      span.title = block.src;
+      span.textContent = `[${altLabel}]`;
+      setSingleChild(wrap, span);
+    }
   };
 
   showFallback();
@@ -563,15 +575,6 @@ function renderImageBlock(block: Extract<MdBlock, { kind: "image" }>, opts: Reso
         if (!blobUrl || !blobUrl.startsWith("blob:")) {
           return;
         }
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "md-img-btn";
-        btn.title = block.src;
-        btn.setAttribute("aria-label", altLabel);
-        btn.addEventListener("click", () => {
-          opts.onOpenFile?.(target);
-        });
-
         const img = document.createElement("img");
         img.className = "md-img";
         img.src = blobUrl;
@@ -581,8 +584,20 @@ function renderImageBlock(block: Extract<MdBlock, { kind: "image" }>, opts: Reso
           showFallback();
         });
 
-        btn.appendChild(img);
-        setSingleChild(wrap, btn);
+        if (opts.onOpenFile) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "md-img-btn";
+          btn.title = block.src;
+          btn.setAttribute("aria-label", altLabel);
+          btn.addEventListener("click", () => {
+            opts.onOpenFile?.(target);
+          });
+          btn.appendChild(img);
+          setSingleChild(wrap, btn);
+        } else {
+          setSingleChild(wrap, img);
+        }
       })
       .catch(() => {
         wrap.classList.remove("is-loading");

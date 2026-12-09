@@ -2052,6 +2052,19 @@ impl GatetermWorkbench {
         .detach();
     }
 
+    pub fn refresh_chat_messages(
+        &mut self,
+        server_id: String,
+        session_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.inline_image_cache
+            .borrow_mut()
+            .invalidate_for_refresh(&server_id, None);
+        self.fetch_chat_messages(server_id, session_id, false, cx);
+        cx.notify();
+    }
+
     pub fn fetch_chat_messages(
         &mut self,
         server_id: String,
@@ -2063,9 +2076,6 @@ impl GatetermWorkbench {
             self.start_older_chat_loop(server_id, session_id, cx);
             return;
         }
-        self.inline_image_cache
-            .borrow_mut()
-            .invalidate_for_refresh(&server_id, None);
         let Some(conn) = self.servers.get_mut(&server_id) else {
             return;
         };

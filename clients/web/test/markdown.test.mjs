@@ -690,6 +690,37 @@ test("renderMarkdown renders local file links and local images with onOpenFile/l
     assert.ok(brokenFallback);
     brokenFallback.click();
     assert.deepEqual(opened[2], { rawPath: "./broken.png", lineStart: null, lineEnd: null });
+
+    // Without onOpenFile, local file links and local image fallbacks must NOT render dead <a href="#"> elements
+    const noHandlerFrag = renderMarkdown(
+      [
+        "See [`main.rs`](src/main.rs#L10-L20) and [docs](https://example.com).",
+        "",
+        "![broken](./broken.png)",
+      ].join("\n"),
+      {},
+    );
+    const noHandlerNodes = [];
+    const walkNoHandler = (n) => {
+      noHandlerNodes.push(n);
+      for (const c of n.childNodes) walkNoHandler(c);
+    };
+    walkNoHandler(noHandlerFrag);
+
+    const noHandlerLinks = noHandlerNodes.filter((n) => n.tagName === "A");
+    assert.equal(noHandlerLinks.length, 1, "only external link should render as <a> when onOpenFile is omitted");
+    assert.equal(noHandlerLinks[0].getAttribute("href"), "https://example.com");
+    assert.equal(
+      noHandlerNodes.some((n) => n.classList.contains("md-file-link")),
+      false,
+      "local file links must not render as dead .md-file-link anchors without onOpenFile",
+    );
+    assert.ok(
+      noHandlerNodes.some((n) => n.tagName === "CODE" && n.textContent === "main.rs"),
+      "local file link label still preserves inline code formatting as plain text/code",
+    );
+    const fallbackSpan = noHandlerNodes.find((n) => n.tagName === "SPAN" && n.classList.contains("md-img-fallback"));
+    assert.ok(fallbackSpan && fallbackSpan.textContent === "[broken]");
   } finally {
     globalThis.document = prevDoc;
   }

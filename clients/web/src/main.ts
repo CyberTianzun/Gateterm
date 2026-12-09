@@ -162,12 +162,6 @@ applyLocale();
 // Resolve once per page. WebSocket, background refreshes and user actions all
 // share this value, including when the user cancels or browser storage is blocked.
 const authToken = readToken(t("app.tokenPrompt"));
-mountHistory($("open-history"), token, (session) => {
-  if (!sessions.some((s) => s.id === session.id)) sessions.push(session);
-  openTerminal(session.id);
-  client.send({ type: "list-sessions" });
-});
-
 const fileViewer = createFileViewer({
   getToken: token,
   onCopyPath: writeClipboard,
@@ -177,6 +171,21 @@ const fileViewer = createFileViewer({
     }
   },
 });
+
+const historyImageCache = new LocalImageCache();
+mountHistory(
+  $("open-history"),
+  token,
+  (session) => {
+    if (!sessions.some((s) => s.id === session.id)) sessions.push(session);
+    openTerminal(session.id);
+    client.send({ type: "list-sessions" });
+  },
+  {
+    onOpenFile: (req) => fileViewer.open(req),
+    imageCache: historyImageCache,
+  },
+);
 
 function activeCwd(): string | null {
   const agent = attachedAgent();
