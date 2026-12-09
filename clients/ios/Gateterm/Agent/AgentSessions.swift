@@ -32,6 +32,8 @@ struct AgentSession: Equatable, Hashable {
     var pending: String?
     /// 这家 agent 的对话记录能不能读。`agent-event` 不带它,只有 HTTP 快照给 —— 所以可为 nil
     var supportsTranscript: Bool?
+    /// agent 当前工作目录(用于解析相对文件链接)。`agent-event` 不带它,只有 HTTP 快照给 —— 所以可为 nil
+    var cwd: String? = nil
 
     var key: String { "\(agentId) \(agentSessionId)" }
 }
@@ -43,7 +45,7 @@ struct AgentSnapshot {
 }
 
 enum AgentSessions {
-    /// `done` 的直接移除;事件不携带 `supports_transcript`,保留快照已经给出的值。
+    /// `done` 的直接移除;事件不携带 `supports_transcript` 与 `cwd`,保留快照已经给出的值。
     static func applyEvent(_ map: [String: AgentSession], _ ev: AgentSession) -> [String: AgentSession] {
         var next = map
         if ev.state == .done {
@@ -51,6 +53,7 @@ enum AgentSessions {
         } else {
             var merged = ev
             merged.supportsTranscript = ev.supportsTranscript ?? map[ev.key]?.supportsTranscript
+            merged.cwd = ev.cwd ?? map[ev.key]?.cwd
             next[ev.key] = merged
         }
         return next
@@ -83,10 +86,12 @@ enum AgentSessions {
     static func parseSession(_ obj: JSON) -> AgentSession? {
         let agentId = obj.string("agent_id"), agentSessionId = obj.string("agent_session_id")
         guard !agentId.isEmpty, !agentSessionId.isEmpty else { return nil }
+        let cwd = obj.nullableString("cwd").flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
         return AgentSession(
             agentId: agentId, agentSessionId: agentSessionId, session: obj.nullableInt64("session"),
             state: .parse(obj.string("state")), detail: obj.nullableString("detail"), pending: obj.nullableString("pending"),
-            supportsTranscript: obj.has("supports_transcript") ? obj.bool("supports_transcript") : nil
+            supportsTranscript: obj.has("supports_transcript") ? obj.bool("supports_transcript") : nil,
+            cwd: cwd
         )
     }
 

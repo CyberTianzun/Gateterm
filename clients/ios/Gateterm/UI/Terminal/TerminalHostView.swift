@@ -1,6 +1,12 @@
 import CoreText
 import UIKit
 
+enum TerminalHyperlinkAction: Equatable, Sendable {
+    case localFile
+    case external
+    case none
+}
+
 /// Draws a committed `TermFrame` with Core Graphics and turns touches into scrolling,
 /// selection and mouse reports. Keyboard input goes through `TerminalInputProxy`, a hidden
 /// text view, so IME composition (e.g. Chinese pinyin) works like any other text field.
@@ -43,6 +49,7 @@ final class TerminalHostView: UIView, UIGestureRecognizerDelegate, UIEditMenuInt
     var onHideTopBar: () -> Void = {}
     var onRevealTopBar: () -> Void = {}
     var onFontSize: (Double) -> Void = { _ in }
+    var onOpenFileHyperlink: ((String) -> Void)?
 
     // MARK: State
 
@@ -519,12 +526,22 @@ final class TerminalHostView: UIView, UIGestureRecognizerDelegate, UIEditMenuInt
             }
         }
         if let linkCell = longPressCell ?? selection.map({ ($0.normalized.x0, $0.normalized.y0) }),
-           let term, term.hyperlinkAt(col: linkCell.0, row: linkCell.1) != nil {
-            actions.append(UIAction(title: L.t("term_open_link"), image: UIImage(systemName: "link")) { [weak self] _ in
-                _ = Self.openHyperlinkAt(term: term, col: linkCell.0, row: linkCell.1)
-                self?.setSelectionLocal(nil)
-                self?.longPressCell = nil
-            })
+           let term,
+           let hyperlink = term.hyperlinkAt(col: linkCell.0, row: linkCell.1) {
+            let linkAction = Self.classifyTerminalHyperlink(hyperlink)
+            let canOpen = linkAction == .external || (linkAction == .localFile && onOpenFileHyperlink != nil)
+            if canOpen {
+                actions.append(UIAction(title: L.t("term_open_link"), image: UIImage(systemName: "link")) { [weak self] _ in
+                    _ = Self.openHyperlinkAt(
+                        term: term,
+                        col: linkCell.0,
+                        row: linkCell.1,
+                        onOpenFile: self?.onOpenFileHyperlink
+                    )
+                    self?.setSelectionLocal(nil)
+                    self?.longPressCell = nil
+                })
+            }
         }
         return actions.isEmpty ? nil : UIMenu(children: actions)
     }
@@ -899,12 +916,42 @@ final class TerminalHostView: UIView, UIGestureRecognizerDelegate, UIEditMenuInt
         }
     }
 
+    static func classifyTerminalHyperlink(_ url: String?) -> TerminalHyperlinkAction {
+        guard let url else { return .none }
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .none }
+        guard !trimmed.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F }) else {
+            return .none
+        }
+        if trimmed.lowercased().hasPrefix("file://") {
+            return .localFile
+        }
+        if sanitizeMarkdownLinkUrl(trimmed) != nil {
+            return .external
+        }
+        return .none
+    }
+
     @MainActor
-    static func openHyperlinkAt(term: AlacrittyTerm, col: Int, row: Int) -> Bool {
-        guard let urlStr = term.hyperlinkAt(col: col, row: row),
-              let url = URL(string: urlStr) else { return false }
-        UIApplication.shared.open(url)
-        return true
+    static func openHyperlinkAt(
+        term: AlacrittyTerm,
+        col: Int,
+        row: Int,
+        onOpenFile: ((String) -> Void)? = nil
+    ) -> Bool {
+        guard let urlStr = term.hyperlinkAt(col: col, row: row) else { return false }
+        switch classifyTerminalHyperlink(urlStr) {
+        case .localFile:
+            guard let onOpenFile else { return false }
+            onOpenFile(urlStr)
+            return true
+        case .external:
+            guard let url = sanitizeMarkdownLinkUrl(urlStr) else { return false }
+            UIApplication.shared.open(url)
+            return true
+        case .none:
+            return false
+        }
     }
 }
 

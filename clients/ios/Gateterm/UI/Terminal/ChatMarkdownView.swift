@@ -1,9 +1,11 @@
 import Foundation
+import ImageIO
 import SwiftUI
 import UIKit
 
 private let mdMaxDepth = 16
 private let mdCopyFeedbackMs: UInt64 = 1500
+private let mdInlineImageMaxDimPx = 1440
 
 private final class CachedMdDocument: @unchecked Sendable {
     let doc: FfiMdDocument
@@ -28,12 +30,70 @@ private enum MarkdownCache {
     }
 }
 
+private enum InlineMarkdownImageCache {
+    private static let cache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 64
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
+
+    static func get(_ key: String) -> UIImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    static func put(_ key: String, image: UIImage) {
+        let cost: Int
+        if let cg = image.cgImage {
+            cost = max(1, cg.bytesPerRow * cg.height)
+        } else {
+            cost = max(1, Int(image.size.width * image.size.height * image.scale * image.scale * 4))
+        }
+        cache.setObject(image, forKey: key as NSString, cost: cost)
+    }
+}
+
+/// Decodes raster image bytes, downsampling images larger than `maxPixelDimension` via ImageIO
+/// so oversized remote screenshots cannot trigger memory spikes on iOS.
+func decodeDownsampledImage(data: Data, maxPixelDimension: Int) -> UIImage? {
+    guard !data.isEmpty else { return nil }
+    if let source = CGImageSourceCreateWithData(data as CFData, nil),
+       let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+        let width = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let height = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        if width > maxPixelDimension || height > maxPixelDimension {
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelDimension,
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+        }
+    }
+    return UIImage(data: data)
+}
+
+private struct MarkdownFileContext {
+    let baseCwd: String?
+    let baseFile: String?
+    let imageScope: String
+    let refreshNonce: Int
+    let onOpenFile: ((FileViewerRequest) -> Void)?
+    let loadLocalImage: (@Sendable (String) async -> Data?)?
+
+    var enableLocalFileLinks: Bool { onOpenFile != nil }
+}
+
 func buildMarkdownAttributedString(
     runs: [FfiMdRun],
     palette: UiPalette,
     baseSize: CGFloat,
     baseBold: Bool = false,
-    strikeThrough: Bool = false
+    strikeThrough: Bool = false,
+    enableLocalFileLinks: Bool = false
 ) -> AttributedString {
     var result = AttributedString()
     for run in runs {
@@ -44,7 +104,21 @@ func buildMarkdownAttributedString(
         let baseFont = Font.system(size: fontSize, weight: isBold ? .bold : .regular, design: .monospaced)
         segment.swiftUI.font = run.italic ? baseFont.italic() : baseFont
 
-        if let url = sanitizeMarkdownLinkUrl(run.link) {
+        let resolvedUrl: URL?
+        switch run.linkKind {
+        case .external:
+            resolvedUrl = sanitizeMarkdownLinkUrl(run.link)
+        case .localFile:
+            if enableLocalFileLinks, let safeTarget = sanitizeLocalFileTarget(run.link) {
+                resolvedUrl = MarkdownLocalLinkURL.encode(safeTarget)
+            } else {
+                resolvedUrl = nil
+            }
+        case .none:
+            resolvedUrl = nil
+        }
+
+        if let url = resolvedUrl {
             segment.link = url
             segment.swiftUI.foregroundColor = Color(rgb: palette.accent)
             segment.swiftUI.underlineStyle = .single
@@ -64,21 +138,54 @@ func buildMarkdownAttributedString(
 struct ChatMarkdownView: View {
     let text: String
     let palette: UiPalette
+    var baseCwd: String? = nil
+    var baseFile: String? = nil
+    var imageScope: String = ""
+    var refreshNonce: Int = 0
+    var onOpenFile: ((FileViewerRequest) -> Void)? = nil
+    var loadLocalImage: (@Sendable (String) async -> Data?)? = nil
 
     var body: some View {
         let doc = MarkdownCache.parse(text)
+        let fileContext = MarkdownFileContext(
+            baseCwd: baseCwd,
+            baseFile: baseFile,
+            imageScope: imageScope,
+            refreshNonce: refreshNonce,
+            onOpenFile: onOpenFile,
+            loadLocalImage: loadLocalImage
+        )
         if !doc.root.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 MarkdownBlockListView(
                     doc: doc,
                     indices: doc.root,
                     palette: palette,
+                    fileContext: fileContext,
                     depth: 0,
                     listDepth: 0,
                     strikeThrough: false
                 )
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .environment(\.openURL, OpenURLAction { url in
+                if let rawTarget = MarkdownLocalLinkURL.decode(url) {
+                    if let onOpenFile, let safe = sanitizeLocalFileTarget(rawTarget) {
+                        onOpenFile(
+                            FileViewerRequest.fromTarget(
+                                rawLink: safe,
+                                baseCwd: baseCwd,
+                                baseFile: baseFile
+                            )
+                        )
+                    }
+                    return .handled
+                }
+                if let safeExternal = sanitizeMarkdownLinkUrl(url.absoluteString) {
+                    UIApplication.shared.open(safeExternal)
+                }
+                return .handled
+            })
         }
     }
 }
@@ -87,6 +194,7 @@ private struct MarkdownBlockListView: View {
     let doc: FfiMdDocument
     let indices: [UInt32]
     let palette: UiPalette
+    let fileContext: MarkdownFileContext
     let depth: Int
     let listDepth: Int
     let strikeThrough: Bool
@@ -98,6 +206,7 @@ private struct MarkdownBlockListView: View {
                 doc: doc,
                 indices: indices,
                 palette: palette,
+                fileContext: fileContext,
                 strikeThrough: strikeThrough
             )
         } else {
@@ -108,6 +217,7 @@ private struct MarkdownBlockListView: View {
                         doc: doc,
                         block: doc.blocks[blockIndex],
                         palette: palette,
+                        fileContext: fileContext,
                         depth: depth,
                         listDepth: listDepth,
                         strikeThrough: strikeThrough
@@ -122,6 +232,7 @@ private struct MarkdownFlattenedBlockListView: View {
     let doc: FfiMdDocument
     let indices: [UInt32]
     let palette: UiPalette
+    let fileContext: MarkdownFileContext
     let strikeThrough: Bool
 
     var body: some View {
@@ -134,6 +245,7 @@ private struct MarkdownFlattenedBlockListView: View {
             MarkdownLeafBlockView(
                 block: doc.blocks[entry.blockIndex],
                 palette: palette,
+                fileContext: fileContext,
                 strikeThrough: entry.strikeThrough
             )
         }
@@ -143,19 +255,44 @@ private struct MarkdownFlattenedBlockListView: View {
 private struct MarkdownLeafBlockView: View {
     let block: FfiMdBlock
     let palette: UiPalette
+    let fileContext: MarkdownFileContext
     let strikeThrough: Bool
 
     @ViewBuilder
     var body: some View {
         switch block {
         case let .heading(level, runs):
-            MarkdownHeadingView(level: Int(level), runs: runs, palette: palette, strikeThrough: strikeThrough)
+            MarkdownHeadingView(
+                level: Int(level),
+                runs: runs,
+                palette: palette,
+                fileContext: fileContext,
+                strikeThrough: strikeThrough
+            )
         case let .paragraph(runs):
-            MarkdownParagraphView(runs: runs, palette: palette, strikeThrough: strikeThrough)
+            MarkdownParagraphView(
+                runs: runs,
+                palette: palette,
+                fileContext: fileContext,
+                strikeThrough: strikeThrough
+            )
+        case let .image(alt, src):
+            MarkdownLocalImageView(
+                alt: alt,
+                src: src,
+                palette: palette,
+                fileContext: fileContext
+            )
         case let .codeBlock(lang, code):
             MarkdownCodeBlockView(lang: lang, code: code, palette: palette)
         case let .table(alignments, headers, rows):
-            MarkdownTableView(alignments: alignments, headers: headers, rows: rows, palette: palette)
+            MarkdownTableView(
+                alignments: alignments,
+                headers: headers,
+                rows: rows,
+                palette: palette,
+                fileContext: fileContext
+            )
         case .thematicBreak:
             Rectangle()
                 .fill(Color(rgb: palette.line))
@@ -171,6 +308,7 @@ private struct MarkdownBlockView: View {
     let doc: FfiMdDocument
     let block: FfiMdBlock
     let palette: UiPalette
+    let fileContext: MarkdownFileContext
     let depth: Int
     let listDepth: Int
     let strikeThrough: Bool
@@ -178,13 +316,19 @@ private struct MarkdownBlockView: View {
     @ViewBuilder
     var body: some View {
         switch block {
-        case .heading, .paragraph, .codeBlock, .table, .thematicBreak:
-            MarkdownLeafBlockView(block: block, palette: palette, strikeThrough: strikeThrough)
+        case .heading, .paragraph, .image, .codeBlock, .table, .thematicBreak:
+            MarkdownLeafBlockView(
+                block: block,
+                palette: palette,
+                fileContext: fileContext,
+                strikeThrough: strikeThrough
+            )
         case let .blockQuote(children):
             MarkdownBlockQuoteView(
                 doc: doc,
                 children: children,
                 palette: palette,
+                fileContext: fileContext,
                 depth: depth,
                 listDepth: listDepth,
                 strikeThrough: strikeThrough
@@ -196,6 +340,7 @@ private struct MarkdownBlockView: View {
                 start: start,
                 items: items,
                 palette: palette,
+                fileContext: fileContext,
                 depth: depth,
                 listDepth: listDepth,
                 strikeThrough: strikeThrough
@@ -208,6 +353,7 @@ private struct MarkdownHeadingView: View {
     let level: Int
     let runs: [FfiMdRun]
     let palette: UiPalette
+    let fileContext: MarkdownFileContext
     let strikeThrough: Bool
 
     var body: some View {
@@ -223,7 +369,8 @@ private struct MarkdownHeadingView: View {
                     palette: palette,
                     baseSize: size,
                     baseBold: true,
-                    strikeThrough: strikeThrough
+                    strikeThrough: strikeThrough,
+                    enableLocalFileLinks: fileContext.enableLocalFileLinks
                 ))
                 .foregroundStyle(Color(rgb: palette.mdHeading))
                 .tint(Color(rgb: palette.accent))
@@ -243,6 +390,7 @@ private struct MarkdownHeadingView: View {
 private struct MarkdownParagraphView: View {
     let runs: [FfiMdRun]
     let palette: UiPalette
+    let fileContext: MarkdownFileContext
     let strikeThrough: Bool
 
     var body: some View {
@@ -250,7 +398,8 @@ private struct MarkdownParagraphView: View {
             runs: runs,
             palette: palette,
             baseSize: 13.5,
-            strikeThrough: strikeThrough
+            strikeThrough: strikeThrough,
+            enableLocalFileLinks: fileContext.enableLocalFileLinks
         ))
         .foregroundStyle(Color(rgb: palette.foreground))
         .tint(Color(rgb: palette.accent))
@@ -258,6 +407,130 @@ private struct MarkdownParagraphView: View {
         .textSelection(.enabled)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct MarkdownLocalImageView: View {
+    let alt: String
+    let src: String
+    let palette: UiPalette
+    let fileContext: MarkdownFileContext
+
+    @State private var loadedKey: String = ""
+    @State private var decodedImage: UIImage?
+    @State private var failedOrSvg = false
+    @State private var loading = false
+
+    var body: some View {
+        let safeTarget = sanitizeLocalFileTarget(src)
+        let parsed = safeTarget.map { parseFileLinkTarget(raw: $0) }
+        let rawPath = parsed?.rawPath ?? src
+        let trimmedAlt = alt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = trimmedAlt.isEmpty ? RemoteFiles.basename(of: rawPath) : trimmedAlt
+        let isSvg = RemoteFiles.isSvgPath(rawPath)
+        let cacheKey = "\(fileContext.imageScope)|\(fileContext.refreshNonce)|\(fileContext.baseFile ?? "")|\(fileContext.baseCwd ?? "")|\(rawPath)"
+        let activeImage: UIImage? = {
+            if isSvg { return nil }
+            if loadedKey == cacheKey { return failedOrSvg ? nil : decodedImage }
+            return InlineMarkdownImageCache.get(cacheKey)
+        }()
+        let isLoadingNow = (loadedKey == cacheKey) && loading
+        let canOpen = safeTarget != nil && fileContext.onOpenFile != nil
+        let openAction: () -> Void = {
+            guard let safeTarget, let onOpenFile = fileContext.onOpenFile else { return }
+            onOpenFile(
+                FileViewerRequest.fromTarget(
+                    rawLink: safeTarget,
+                    baseCwd: fileContext.baseCwd,
+                    baseFile: fileContext.baseFile
+                )
+            )
+        }
+
+        Group {
+            if let uiImage = activeImage {
+                let imageCard = Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: 240)
+                    .background(Color(rgb: palette.panel))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color(rgb: palette.line), lineWidth: 1)
+                    )
+                if canOpen {
+                    Button(action: openAction) {
+                        imageCard
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(label)
+                } else {
+                    imageCard
+                        .accessibilityLabel(label)
+                }
+            } else {
+                let chipText = isLoadingNow ? "[\(label)] …" : "[\(label)]"
+                let chip = Text(chipText)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(Color(rgb: canOpen ? palette.accent : palette.dim))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color(rgb: palette.panel), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color(rgb: palette.line), lineWidth: 1)
+                    )
+                if canOpen {
+                    Button(action: openAction) {
+                        chip
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    chip
+                }
+            }
+        }
+        .task(id: "\(cacheKey)|\(fileContext.loadLocalImage != nil)") {
+            loadedKey = cacheKey
+            guard !isSvg, let _ = safeTarget, let loader = fileContext.loadLocalImage else {
+                decodedImage = nil
+                failedOrSvg = isSvg
+                loading = false
+                return
+            }
+            if let cached = InlineMarkdownImageCache.get(cacheKey) {
+                decodedImage = cached
+                failedOrSvg = false
+                loading = false
+                return
+            }
+            decodedImage = nil
+            failedOrSvg = false
+            loading = true
+            let data = await loader(rawPath)
+            guard !Task.isCancelled else { return }
+            guard let data, !data.isEmpty, !RemoteFiles.looksLikeSvgData(data) else {
+                failedOrSvg = true
+                loading = false
+                return
+            }
+            let image = await Task.detached(priority: .userInitiated) {
+                decodeDownsampledImage(data: data, maxPixelDimension: mdInlineImageMaxDimPx)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let image {
+                InlineMarkdownImageCache.put(cacheKey, image: image)
+                decodedImage = image
+                failedOrSvg = false
+            } else {
+                decodedImage = nil
+                failedOrSvg = true
+            }
+            loading = false
+        }
     }
 }
 
@@ -342,6 +615,7 @@ private struct MarkdownBlockQuoteView: View {
     let doc: FfiMdDocument
     let children: [UInt32]
     let palette: UiPalette
+    let fileContext: MarkdownFileContext
     let depth: Int
     let listDepth: Int
     let strikeThrough: Bool
@@ -353,6 +627,7 @@ private struct MarkdownBlockQuoteView: View {
                 doc: doc,
                 indices: children,
                 palette: palette,
+                fileContext: fileContext,
                 strikeThrough: strikeThrough
             )
         } else {
@@ -361,6 +636,7 @@ private struct MarkdownBlockQuoteView: View {
                     doc: doc,
                     indices: children,
                     palette: palette,
+                    fileContext: fileContext,
                     depth: depth + 1,
                     listDepth: listDepth,
                     strikeThrough: strikeThrough
@@ -384,6 +660,7 @@ private struct MarkdownListView: View {
     let start: UInt64
     let items: [FfiMdListItem]
     let palette: UiPalette
+    let fileContext: MarkdownFileContext
     let depth: Int
     let listDepth: Int
     let strikeThrough: Bool
@@ -397,6 +674,7 @@ private struct MarkdownListView: View {
                         doc: doc,
                         indices: item.children,
                         palette: palette,
+                        fileContext: fileContext,
                         strikeThrough: strikeThrough || (item.checked == true)
                     )
                 }
@@ -432,6 +710,7 @@ private struct MarkdownListView: View {
                 doc: doc,
                 block: doc.blocks[Int(firstIdx)],
                 palette: palette,
+                fileContext: fileContext,
                 depth: depth + 1,
                 listDepth: listDepth + 1,
                 strikeThrough: strikeThrough || isCheckedTask
@@ -441,6 +720,7 @@ private struct MarkdownListView: View {
                     doc: doc,
                     indices: Array(item.children.dropFirst()),
                     palette: palette,
+                    fileContext: fileContext,
                     depth: depth + 1,
                     listDepth: listDepth + 1,
                     strikeThrough: strikeThrough
@@ -451,6 +731,7 @@ private struct MarkdownListView: View {
                 doc: doc,
                 indices: item.children,
                 palette: palette,
+                fileContext: fileContext,
                 depth: depth + 1,
                 listDepth: listDepth + 1,
                 strikeThrough: strikeThrough || isCheckedTask
@@ -478,6 +759,7 @@ private struct MarkdownTableView: View {
     let headers: [FfiMdTableCell]
     let rows: [[FfiMdTableCell]]
     let palette: UiPalette
+    let fileContext: MarkdownFileContext
 
     private var colCount: Int {
         max(headers.count, rows.map(\.count).max() ?? 0, alignments.count)
@@ -516,7 +798,13 @@ private struct MarkdownTableView: View {
     }
 
     private func tableCell(runs: [FfiMdRun], align: FfiMdAlign, isHeader: Bool) -> some View {
-        let attr = buildMarkdownAttributedString(runs: runs, palette: palette, baseSize: 12.5, baseBold: isHeader)
+        let attr = buildMarkdownAttributedString(
+            runs: runs,
+            palette: palette,
+            baseSize: 12.5,
+            baseBold: isHeader,
+            enableLocalFileLinks: fileContext.enableLocalFileLinks
+        )
         let content = attr.characters.isEmpty ? AttributedString(" ") : attr
         return Text(content)
             .foregroundStyle(Color(rgb: isHeader ? palette.mdHeading : palette.foreground))
