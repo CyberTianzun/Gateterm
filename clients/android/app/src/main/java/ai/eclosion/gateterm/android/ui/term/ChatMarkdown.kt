@@ -30,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -570,14 +571,18 @@ private fun MarkdownLocalImage(
         null
     }
 
+    val hasImageLoader = fileContext.loadLocalImage != null
+    val currentImageLoader by rememberUpdatedState(fileContext.loadLocalImage)
+
     var bitmap by remember(cacheKey) { mutableStateOf(InlineMarkdownImageCache.get(cacheKey)) }
     var failedOrSvg by remember(cacheKey) { mutableStateOf(isSvg) }
     var loading by remember(cacheKey) {
-        mutableStateOf(!isSvg && bitmap == null && safeTarget != null && fileContext.loadLocalImage != null)
+        mutableStateOf(!isSvg && bitmap == null && safeTarget != null && hasImageLoader)
     }
 
-    LaunchedEffect(cacheKey, fileContext.loadLocalImage) {
-        if (isSvg || safeTarget == null || fileContext.loadLocalImage == null) {
+    LaunchedEffect(cacheKey, hasImageLoader) {
+        val loader = currentImageLoader
+        if (isSvg || safeTarget == null || loader == null) {
             loading = false
             return@LaunchedEffect
         }
@@ -590,7 +595,7 @@ private fun MarkdownLocalImage(
         loading = true
         failedOrSvg = false
         try {
-            val bytes = fileContext.loadLocalImage.invoke(rawPath)
+            val bytes = loader(rawPath)
             if (bytes == null || bytes.isEmpty() || RemoteFiles.looksLikeSvgBytes(bytes)) {
                 failedOrSvg = true
             } else {

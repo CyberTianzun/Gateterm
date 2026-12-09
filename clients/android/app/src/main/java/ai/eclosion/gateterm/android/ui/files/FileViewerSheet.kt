@@ -658,6 +658,39 @@ private fun ZoomPill(
     )
 }
 
+/**
+ * Plain non-Compose-state holder that tracks an attached view/resource and guarantees
+ * teardown runs at most once across both `AndroidView.onRelease` and `DisposableEffect.onDispose`,
+ * without triggering recompositions when populated inside `AndroidView.factory`.
+ */
+internal class SingleDestroyRef<T : Any>(
+    private val onDestroy: (T) -> Unit,
+) {
+    private var current: T? = null
+
+    fun attach(value: T) {
+        val prev = current
+        if (prev != null && prev !== value) {
+            current = null
+            onDestroy(prev)
+        }
+        current = value
+    }
+
+    fun release(value: T) {
+        if (current === value) {
+            current = null
+            onDestroy(value)
+        }
+    }
+
+    fun dispose() {
+        val active = current ?: return
+        current = null
+        onDestroy(active)
+    }
+}
+
 @Composable
 private fun SvgSandboxWebView(
     svgBytes: ByteArray,
@@ -665,13 +698,10 @@ private fun SvgSandboxWebView(
 ) {
     val bgHex = remember(palette.background) { "#%06x".format(palette.background and 0xFFFFFF) }
     val html = remember(svgBytes, bgHex) { buildSvgSandboxHtml(svgBytes, bgHex) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    val webViewHolder = remember { SingleDestroyRef<WebView>(::destroyWebViewSafely) }
 
-    DisposableEffect(Unit) {
-        onDispose {
-            webViewRef?.let(::destroyWebViewSafely)
-            webViewRef = null
-        }
+    DisposableEffect(webViewHolder) {
+        onDispose { webViewHolder.dispose() }
     }
 
     AndroidView(
@@ -700,7 +730,7 @@ private fun SvgSandboxWebView(
                 }
                 loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
                 tag = html
-                webViewRef = this
+                webViewHolder.attach(this)
             }
         },
         update = { view ->
@@ -710,8 +740,7 @@ private fun SvgSandboxWebView(
             }
         },
         onRelease = { view ->
-            if (webViewRef === view) webViewRef = null
-            destroyWebViewSafely(view)
+            webViewHolder.release(view)
         },
         modifier = Modifier.fillMaxSize(),
     )
@@ -724,13 +753,10 @@ private fun HtmlPreviewWebView(
     origin: String,
     ticket: String,
 ) {
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    val webViewHolder = remember(ticket) { SingleDestroyRef<WebView>(::destroyWebViewSafely) }
 
-    DisposableEffect(ticket) {
-        onDispose {
-            webViewRef?.let(::destroyWebViewSafely)
-            webViewRef = null
-        }
+    DisposableEffect(webViewHolder) {
+        onDispose { webViewHolder.dispose() }
     }
 
     AndroidView(
@@ -793,7 +819,7 @@ private fun HtmlPreviewWebView(
                 }
                 loadUrl(url)
                 tag = url
-                webViewRef = this
+                webViewHolder.attach(this)
             }
         },
         update = { view ->
@@ -803,8 +829,7 @@ private fun HtmlPreviewWebView(
             }
         },
         onRelease = { view ->
-            if (webViewRef === view) webViewRef = null
-            destroyWebViewSafely(view)
+            webViewHolder.release(view)
         },
         modifier = Modifier.fillMaxSize(),
     )
@@ -825,6 +850,23 @@ private fun MarkdownBody(
     LaunchedEffect(meta.path) {
         scrollState.scrollTo(0)
     }
+    val loadLocalImage: suspend (String) -> ByteArray? = remember(origin, token, baseCwd, meta.path, client) {
+        { rawPath ->
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    client.fetchContent(
+                        origin = origin,
+                        token = token,
+                        request = FileViewerRequest(
+                            rawPath = rawPath,
+                            baseCwd = baseCwd,
+                            baseFile = meta.path,
+                        ),
+                    ).bytes
+                }.getOrNull()
+            }
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -838,21 +880,7 @@ private fun MarkdownBody(
             baseFile = meta.path,
             imageScope = origin,
             onOpenFile = onOpenFile,
-            loadLocalImage = { rawPath ->
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        client.fetchContent(
-                            origin = origin,
-                            token = token,
-                            request = FileViewerRequest(
-                                rawPath = rawPath,
-                                baseCwd = baseCwd,
-                                baseFile = meta.path,
-                            ),
-                        ).bytes
-                    }.getOrNull()
-                }
-            },
+            loadLocalImage = loadLocalImage,
         )
     }
 }
