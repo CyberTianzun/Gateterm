@@ -39,6 +39,29 @@ fn header_str<'a>(resp: &'a reqwest::Response, name: &str) -> Option<&'a str> {
     resp.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
+fn assert_preview_error_headers(resp: &reqwest::Response, context: &str) {
+    assert_eq!(
+        header_str(resp, "cache-control"),
+        Some("no-store"),
+        "{context}: missing Cache-Control: no-store"
+    );
+    assert_eq!(
+        header_str(resp, "referrer-policy"),
+        Some("no-referrer"),
+        "{context}: missing Referrer-Policy: no-referrer"
+    );
+    assert_eq!(
+        header_str(resp, "x-content-type-options"),
+        Some("nosniff"),
+        "{context}: missing X-Content-Type-Options: nosniff"
+    );
+    assert_eq!(
+        header_str(resp, "access-control-allow-origin"),
+        Some("*"),
+        "{context}: missing Access-Control-Allow-Origin: *"
+    );
+}
+
 fn is_64_lower_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -199,6 +222,7 @@ async fn respects_files_disabled_gate() {
         .await
         .unwrap();
     assert_eq!(r_serve.status(), 404);
+    assert_preview_error_headers(&r_serve, "disabled preview 404");
 }
 
 #[tokio::test]
@@ -760,6 +784,7 @@ async fn preview_ticket_serves_html_and_relative_assets_with_security_headers_an
         .await
         .unwrap();
     assert_eq!(drive_attempt.status(), 403, "drive colon segment must return 403");
+    assert_preview_error_headers(&drive_attempt, "drive colon 403");
 
     // 4e-1) Encoded slash traversal (`..%2foutside.txt`) and directory target (`docs`) -> 403
     let raw_encoded_slash =
@@ -771,23 +796,34 @@ async fn preview_ticket_serves_html_and_relative_assets_with_security_headers_an
         .await
         .unwrap();
     assert_eq!(dir_target.status(), 403, "directory inside scope_root must return 403");
+    assert_preview_error_headers(&dir_target, "directory target 403");
 
-    // 4e-2) Trailing slash `/preview/<ticket>/` and bare `/preview/<ticket>` must return 404 (not SPA 200)
-    assert_eq!(
-        http.get(format!("http://{addr}/preview/{ticket}/"))
+    // 4e-2) Entire `/preview` namespace is sealed: `/preview`, `/preview/`, `/preview//foo`,
+    //       `/preview/<ticket>`, and `/preview/<ticket>/` MUST all return 404 with preview
+    //       security + CORS headers and NEVER fall through to SPA `index.html` (200).
+    for sealed_path in [
+        "/preview".to_string(),
+        "/preview/".to_string(),
+        "/preview//foo".to_string(),
+        format!("/preview/{ticket}"),
+        format!("/preview/{ticket}/"),
+    ] {
+        let resp = http
+            .get(format!("http://{addr}{sealed_path}"))
             .send()
             .await
-            .unwrap()
-            .status(),
-        404
-    );
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            404,
+            "sealed preview path {sealed_path} must return 404, never SPA 200"
+        );
+        assert_preview_error_headers(&resp, &sealed_path);
+    }
     assert_eq!(
-        http.get(format!("http://{addr}/preview/{ticket}"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        404
+        send_raw_http_get(addr, "/preview//foo").await,
+        404,
+        "raw GET /preview//foo must return 404"
     );
 
     // 4f) Symlink / junction escape pointing outside <repo>
@@ -1034,13 +1070,82 @@ async fn preview_ticket_serves_html_and_relative_assets_with_security_headers_an
         .as_str()
         .unwrap()
         .to_string();
+    let r_lim_asset = http
+        .get(format!("http://{limit_addr}/preview/{lim_ticket}/assets/oversized.png"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(
-        http.get(format!("http://{limit_addr}/preview/{lim_ticket}/assets/oversized.png"))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        r_lim_asset.status(),
         413,
         "preview subresource exceeding max_file_bytes must return 413"
     );
+    assert_preview_error_headers(&r_lim_asset, "oversized preview asset 413");
+}
+
+#[tokio::test]
+async fn single_file_guarded_ticket_blocks_existing_and_nonexistent_probes_uniformly() {
+    use std::sync::Arc;
+    use gateterm_server::app::{serve, AppState};
+    use gateterm_server::config::WindowSize;
+    use gateterm_server::files::tickets::PreviewTicketStore;
+    use gateterm_server::session::manager::SessionManager;
+
+    let root = tempfile::tempdir().unwrap();
+    let allowed = root.path().join("report.html");
+    let existing = root.path().join("secret.txt");
+    let sub = root.path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let nested_same = sub.join("report.html");
+    std::fs::write(&allowed, "<h1>root report</h1>").unwrap();
+    std::fs::write(&existing, "root secret").unwrap();
+    std::fs::write(&nested_same, "<h1>nested</h1>").unwrap();
+
+    let canonical_root = std::fs::canonicalize(root.path()).unwrap();
+    let canonical_allowed = std::fs::canonicalize(&allowed).unwrap();
+
+    let tickets = Arc::new(PreviewTicketStore::new());
+    let ticket = tickets.issue(canonical_root, Some(canonical_allowed));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = AppState {
+        manager: SessionManager::new(1 << 20, WindowSize::default()),
+        token: "tok".into(),
+        launchers: Arc::new(Vec::new()),
+        listen_port: addr.port(),
+        agents: Default::default(),
+        agent_sessions: Arc::new(gateterm_server::agent::store::AgentSessionStore::new()),
+        cloud: Default::default(),
+        web_title: Default::default(),
+        mcp: Default::default(),
+        files: FilesConfig::default(),
+        preview_tickets: tickets,
+    };
+    tokio::spawn(async move { serve(listener, state).await.unwrap() });
+
+    let http = client();
+    let ok = http
+        .get(format!("http://{addr}/preview/{ticket}/report.html"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200);
+    assert_eq!(ok.text().await.unwrap(), "<h1>root report</h1>");
+
+    // Existing file, non-existing file, and nested same-name file must all uniformly return 403
+    // with preview CORS + security headers (preventing any 403-vs-404 host existence oracle).
+    for probe in ["secret.txt", "does_not_exist.txt", "sub/report.html"] {
+        let resp = http
+            .get(format!("http://{addr}/preview/{ticket}/{probe}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            403,
+            "single_file-guarded ticket must uniformly return 403 for {probe}"
+        );
+        assert_preview_error_headers(&resp, probe);
+    }
 }

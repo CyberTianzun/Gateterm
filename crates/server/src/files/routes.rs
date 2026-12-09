@@ -260,6 +260,23 @@ fn parse_preview_rel_segments(rel_path: &str) -> Result<Vec<String>, ()> {
     Ok(segments)
 }
 
+fn matches_single_file_segment(segments: &[String], only_file: &Path) -> bool {
+    if segments.len() != 1 {
+        return false;
+    }
+    let Some(expected) = only_file.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        segments[0].eq_ignore_ascii_case(expected)
+    }
+    #[cfg(not(windows))]
+    {
+        segments[0] == expected
+    }
+}
+
 fn preview_status(status: StatusCode) -> Response {
     (
         status,
@@ -267,6 +284,7 @@ fn preview_status(status: StatusCode) -> Response {
             (header::CACHE_CONTROL, "no-store"),
             (header::REFERRER_POLICY, "no-referrer"),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
         ],
     )
         .into_response()
@@ -519,6 +537,11 @@ pub async fn serve_preview(
     let Ok(segments) = parse_preview_rel_segments(&rel_path) else {
         return preview_status(StatusCode::FORBIDDEN);
     };
+    if let Some(ref only_file) = scope.single_file
+        && !matches_single_file_segment(&segments, only_file)
+    {
+        return preview_status(StatusCode::FORBIDDEN);
+    }
 
     let cfg = state.files.clone();
     match tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str), StatusCode> {
@@ -550,6 +573,20 @@ pub async fn serve_preview(
         }
         if !is_within_allowed_roots(&canonical_target, &cfg) {
             return Err(StatusCode::FORBIDDEN);
+        }
+
+        // Pre-open metadata check rejects directories and special files (such as Unix FIFOs
+        // that would block indefinitely on `File::open`) before opening the descriptor.
+        let pre_meta = std::fs::metadata(&canonical_target).map_err(|err| match err.kind() {
+            std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+            std::io::ErrorKind::PermissionDenied => StatusCode::FORBIDDEN,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        })?;
+        if pre_meta.is_dir() || !pre_meta.is_file() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if pre_meta.len() > cfg.max_file_bytes {
+            return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
 
         let mut file = File::open(&canonical_target).map_err(|err| match err.kind() {
@@ -666,5 +703,107 @@ mod tests {
             percent_encode_header_path("/srv/设计 #1/a.md"),
             "/srv/%E8%AE%BE%E8%AE%A1%20%231/a.md"
         );
+    }
+
+    #[test]
+    fn single_file_segment_matcher_allows_only_exact_single_segment() {
+        let only = Path::new("/report.html");
+        assert!(matches_single_file_segment(&["report.html".into()], only));
+        assert!(!matches_single_file_segment(&["other.html".into()], only));
+        assert!(!matches_single_file_segment(
+            &["sub".into(), "report.html".into()],
+            only
+        ));
+        assert!(!matches_single_file_segment(&[], only));
+
+        #[cfg(windows)]
+        assert!(matches_single_file_segment(&["REPORT.HTML".into()], only));
+        #[cfg(not(windows))]
+        assert!(!matches_single_file_segment(&["REPORT.HTML".into()], only));
+    }
+
+    #[tokio::test]
+    async fn single_file_guarded_ticket_prevents_existence_oracle_and_sets_cors_headers() {
+        use std::sync::Arc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("allowed.html");
+        let existing_secret = dir.path().join("existing_secret.txt");
+        let sub_dir = dir.path().join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let nested_same_name = sub_dir.join("allowed.html");
+        std::fs::write(&allowed, "<h1>allowed</h1>").unwrap();
+        std::fs::write(&existing_secret, "secret").unwrap();
+        std::fs::write(&nested_same_name, "<h1>nested</h1>").unwrap();
+
+        let canonical_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let canonical_allowed = std::fs::canonicalize(&allowed).unwrap();
+
+        let tickets = Arc::new(crate::files::tickets::PreviewTicketStore::new());
+        let ticket = tickets.issue(canonical_dir, Some(canonical_allowed));
+        let state = AppState {
+            manager: crate::session::manager::SessionManager::new(1 << 20, Default::default()),
+            token: "tok".into(),
+            launchers: Arc::new(Vec::new()),
+            listen_port: 0,
+            agents: Default::default(),
+            agent_sessions: Arc::new(crate::agent::store::AgentSessionStore::new()),
+            cloud: Default::default(),
+            web_title: Default::default(),
+            mcp: Default::default(),
+            files: FilesConfig::default(),
+            preview_tickets: tickets,
+        };
+
+        let ok_resp = serve_preview(
+            State(state.clone()),
+            Ok(AxumPath((ticket.clone(), "allowed.html".into()))),
+        )
+        .await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Both an existing sibling file, a non-existent path, and a nested file with the same
+        // basename must all uniformly return 403 Forbidden (no 403-vs-404 existence oracle)
+        // with full preview security + CORS headers.
+        for probe in [
+            "existing_secret.txt",
+            "definitely_does_not_exist.txt",
+            "sub/allowed.html",
+        ] {
+            let resp = serve_preview(
+                State(state.clone()),
+                Ok(AxumPath((ticket.clone(), probe.into()))),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "single_file guard must uniformly return 403 for {probe}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some("*")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-referrer")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+        }
     }
 }

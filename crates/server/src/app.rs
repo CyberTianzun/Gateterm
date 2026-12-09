@@ -89,18 +89,12 @@ pub fn router(state: AppState) -> Router {
             post(crate::files::routes::create_preview)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
-        .route("/preview", get(crate::files::routes::preview_not_found))
-        .route(
-            "/preview/{ticket}",
-            get(crate::files::routes::preview_not_found),
-        )
-        .route(
-            "/preview/{ticket}/",
-            get(crate::files::routes::preview_not_found),
-        )
-        .route(
-            "/preview/{ticket}/{*rel_path}",
-            get(crate::files::routes::serve_preview),
+        .route("/preview/", any(crate::files::routes::preview_not_found))
+        .nest(
+            "/preview",
+            Router::new()
+                .route("/{ticket}/{*rel_path}", get(crate::files::routes::serve_preview))
+                .fallback(crate::files::routes::preview_not_found),
         )
         .route(
             "/hook/{agent}/{event}",
