@@ -96,7 +96,7 @@ fn main() {
             app_id: Some("ai.eclosion.gateterm.desktop".into()),
             focus: true,
             show: true,
-            ..Default::default()
+            ..TitleBar::window_options()
         };
 
         let open_task = gpui_kit::open_window(window_options, cx, |window, cx| {
