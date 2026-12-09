@@ -5,4 +5,5 @@ pub mod configfile;
 pub mod logs;
 pub mod pairing;
 pub mod tray;
+pub mod webview;
 pub mod window_ext;
