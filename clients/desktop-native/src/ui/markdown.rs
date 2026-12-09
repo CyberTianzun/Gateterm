@@ -48,7 +48,9 @@ pub fn is_safe_external_open_url(url: &str) -> bool {
     }
     for scheme in ["https://", "http://", "mailto:"] {
         if trimmed.len() > scheme.len()
-            && trimmed[..scheme.len()].eq_ignore_ascii_case(scheme)
+            && trimmed
+                .get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
         {
             return true;
         }
@@ -118,12 +120,26 @@ pub enum CachedInlineImage {
 pub enum InlineImageLookup {
     StartFetch,
     Cached(CachedInlineImage),
+    /// Cache is full of entries active in the current render pass; render a clickable
+    /// `[alt]` chip without evicting active entries or triggering an eviction/re-fetch loop.
+    Overflow,
+}
+
+struct InlineImageEntry {
+    state: CachedInlineImage,
+    last_seen_epoch: u64,
 }
 
 /// Bounded in-memory LRU cache for Markdown `MdBlock::Image` thumbnails.
+///
+/// Tracks `render_epoch` (advanced once per frame via [`Self::begin_render_pass`]) so
+/// rendering more than `capacity` distinct images in a single frame degrades overflow images
+/// to clickable `[alt]` chips instead of evicting active entries and thrashing in an infinite
+/// HTTP re-fetch loop.
 pub struct InlineImageCache {
     capacity: usize,
-    entries: HashMap<InlineImageKey, CachedInlineImage>,
+    render_epoch: u64,
+    entries: HashMap<InlineImageKey, InlineImageEntry>,
     order: VecDeque<InlineImageKey>,
 }
 
@@ -137,6 +153,7 @@ impl InlineImageCache {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
+            render_epoch: 1,
             entries: HashMap::new(),
             order: VecDeque::new(),
         }
@@ -150,6 +167,12 @@ impl InlineImageCache {
         self.entries.is_empty()
     }
 
+    /// Advances the render-pass epoch so entries no longer mounted in the current frame
+    /// become eligible for LRU eviction while entries seen in this frame stay pinned.
+    pub fn begin_render_pass(&mut self) {
+        self.render_epoch = self.render_epoch.wrapping_add(1).max(1);
+    }
+
     fn touch(&mut self, key: &InlineImageKey) {
         if let Some(pos) = self.order.iter().position(|k| k == key) {
             self.order.remove(pos);
@@ -157,31 +180,56 @@ impl InlineImageCache {
         self.order.push_back(key.clone());
     }
 
-    fn evict_if_needed(&mut self) {
-        while self.entries.len() > self.capacity {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.entries.remove(&oldest);
+    /// Evicts one least-recently-used entry that was NOT seen in the current render pass.
+    /// Returns `true` if a stale entry was evicted, or `false` if every cached entry is active
+    /// in the current render pass.
+    fn evict_one_inactive(&mut self) -> bool {
+        let Some(pos) = self.order.iter().position(|k| {
+            self.entries
+                .get(k)
+                .is_none_or(|e| e.last_seen_epoch != self.render_epoch)
+        }) else {
+            return false;
+        };
+        if let Some(evicted) = self.order.remove(pos) {
+            self.entries.remove(&evicted);
+            return true;
         }
+        false
     }
 
-    /// Looks up `key`. If absent, records `Loading` (evicting LRU entries past capacity)
-    /// and returns [`InlineImageLookup::StartFetch`] so callers trigger a single fetch.
+    /// Looks up `key`. If absent and capacity allows (either under cap or by evicting an entry
+    /// from an earlier render pass), records `Loading` and returns [`InlineImageLookup::StartFetch`].
+    /// If the cache is full of entries already active in the current render pass, returns
+    /// [`InlineImageLookup::Overflow`] so callers render a clickable `[alt]` chip without thrashing.
     pub fn get_or_begin(&mut self, key: &InlineImageKey) -> InlineImageLookup {
-        if let Some(entry) = self.entries.get(key).cloned() {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_seen_epoch = self.render_epoch;
+            let state = entry.state.clone();
             self.touch(key);
-            return InlineImageLookup::Cached(entry);
+            return InlineImageLookup::Cached(state);
         }
-        self.entries.insert(key.clone(), CachedInlineImage::Loading);
+        if self.entries.len() >= self.capacity && !self.evict_one_inactive() {
+            return InlineImageLookup::Overflow;
+        }
+        self.entries.insert(
+            key.clone(),
+            InlineImageEntry {
+                state: CachedInlineImage::Loading,
+                last_seen_epoch: self.render_epoch,
+            },
+        );
         self.order.push_back(key.clone());
-        self.evict_if_needed();
         InlineImageLookup::StartFetch
     }
 
-    /// Completes an in-flight inline image load with either decoded image data or failure.
+    /// Completes an in-flight inline image load in-place if `key` is still present in the cache.
+    /// Never re-inserts an already-evicted key (preventing cascading eviction loops).
     pub fn finish(&mut self, key: &InlineImageKey, decoded: Option<(Arc<RenderImage>, f32, f32)>) {
-        let value = match decoded {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        entry.state = match decoded {
             Some((image, natural_width, natural_height)) => CachedInlineImage::Ready {
                 image,
                 natural_width,
@@ -189,14 +237,27 @@ impl InlineImageCache {
             },
             None => CachedInlineImage::Failed,
         };
-        let existed = self.entries.contains_key(key);
-        self.entries.insert(key.clone(), value);
-        if existed {
-            self.touch(key);
-        } else {
-            self.order.push_back(key.clone());
-            self.evict_if_needed();
-        }
+    }
+
+    /// Clears all `Failed` entries (and optionally all entries associated with `base_file`)
+    /// for `server_id` so manual Refresh retries failed or updated inline images.
+    pub fn invalidate_for_refresh(&mut self, server_id: &str, base_file: Option<&str>) {
+        self.entries.retain(|k, v| {
+            if k.server_id != server_id {
+                return true;
+            }
+            if matches!(v.state, CachedInlineImage::Failed) {
+                return false;
+            }
+            if let Some(bf) = base_file
+                && k.base_file.as_deref() == Some(bf)
+            {
+                return false;
+            }
+            true
+        });
+        let entries = &self.entries;
+        self.order.retain(|k| entries.contains_key(k));
     }
 
     pub fn remove_for_server(&mut self, server_id: &str) {
@@ -785,6 +846,7 @@ fn render_image_block(
             CachedInlineImage::Loading
         }
         InlineImageLookup::Cached(cached) => cached,
+        InlineImageLookup::Overflow => CachedInlineImage::Failed,
     };
 
     let on_open = md_ctx.on_open_file.clone();
@@ -866,12 +928,14 @@ mod tests {
     }
 
     #[test]
-    fn inline_image_cache_deduplicates_and_evicts_lru() {
+    fn inline_image_cache_deduplicates_and_evicts_lru_across_render_passes() {
         let mut cache = InlineImageCache::with_capacity(2);
         let k1 = key("a.png");
         let k2 = key("b.png");
         let k3 = key("c.png");
 
+        // Render pass 1: load k1 and k2
+        cache.begin_render_pass();
         assert!(matches!(cache.get_or_begin(&k1), InlineImageLookup::StartFetch));
         assert!(matches!(
             cache.get_or_begin(&k1),
@@ -880,21 +944,80 @@ mod tests {
         assert!(matches!(cache.get_or_begin(&k2), InlineImageLookup::StartFetch));
         assert_eq!(cache.len(), 2);
 
-        // Touch k1 so k2 becomes least-recently-used
+        // Render pass 2: k1 is still mounted while k2 is no longer rendered; adding k3 evicts k2
+        cache.begin_render_pass();
         assert!(matches!(
             cache.get_or_begin(&k1),
             InlineImageLookup::Cached(CachedInlineImage::Loading)
         ));
-
-        // Adding k3 evicts k2 (keeping k1 and k3)
         assert!(matches!(cache.get_or_begin(&k3), InlineImageLookup::StartFetch));
         assert_eq!(cache.len(), 2);
         assert!(matches!(
             cache.get_or_begin(&k1),
             InlineImageLookup::Cached(CachedInlineImage::Loading)
         ));
-        // k2 was evicted so requesting it again starts a fresh fetch
+
+        // Late completion for evicted k2 must NOT re-insert k2 or evict active entries
+        cache.finish(&k2, None);
+        assert_eq!(cache.len(), 2);
+
+        // Render pass 3: only k2 is requested (k1 and k3 are now stale), so k2 fetches again
+        cache.begin_render_pass();
         assert!(matches!(cache.get_or_begin(&k2), InlineImageLookup::StartFetch));
+    }
+
+    #[test]
+    fn inline_image_cache_over_capacity_in_same_pass_degrades_without_thrash_and_clears_failed_on_refresh() {
+        let mut cache = InlineImageCache::default();
+        let total = DEFAULT_INLINE_IMAGE_CACHE_CAPACITY + 12; // 60 > 48
+        let keys: Vec<InlineImageKey> = (0..total).map(|i| key(&format!("img-{i}.png"))).collect();
+
+        // Render pass 1: first 48 start fetch, remaining 12 return Overflow (no eviction!)
+        cache.begin_render_pass();
+        let mut started = 0;
+        let mut overflowed = 0;
+        for k in &keys {
+            match cache.get_or_begin(k) {
+                InlineImageLookup::StartFetch => started += 1,
+                InlineImageLookup::Overflow => overflowed += 1,
+                InlineImageLookup::Cached(_) => panic!("unexpected cache hit on first pass"),
+            }
+        }
+        assert_eq!(started, DEFAULT_INLINE_IMAGE_CACHE_CAPACITY);
+        assert_eq!(overflowed, 12);
+        assert_eq!(cache.len(), DEFAULT_INLINE_IMAGE_CACHE_CAPACITY);
+
+        // Simulate image 0 failing to load
+        cache.finish(&keys[0], None);
+
+        // Render pass 2 with the exact same 60 images: ZERO re-fetches, ZERO evictions!
+        cache.begin_render_pass();
+        let mut refetch_count = 0;
+        let mut pass2_overflow = 0;
+        for k in &keys {
+            match cache.get_or_begin(k) {
+                InlineImageLookup::StartFetch => refetch_count += 1,
+                InlineImageLookup::Overflow => pass2_overflow += 1,
+                InlineImageLookup::Cached(_) => {}
+            }
+        }
+        assert_eq!(refetch_count, 0, "must never thrash/re-fetch when >48 images render concurrently");
+        assert_eq!(pass2_overflow, 12);
+        assert!(matches!(
+            cache.get_or_begin(&keys[0]),
+            InlineImageLookup::Cached(CachedInlineImage::Failed)
+        ));
+
+        // Manual refresh clears Failed entries (and entries scoped to refreshed base_file) so they retry
+        let mut md_key = key("diagram.png");
+        md_key.base_file = Some("/repo/docs/guide.md".into());
+        cache.begin_render_pass();
+        cache.invalidate_for_refresh("srv-1", Some("/repo/docs/guide.md"));
+        assert_eq!(cache.len(), DEFAULT_INLINE_IMAGE_CACHE_CAPACITY - 1);
+        assert!(matches!(
+            cache.get_or_begin(&keys[0]),
+            InlineImageLookup::StartFetch
+        ));
     }
 
     #[test]
@@ -922,7 +1045,7 @@ mod tests {
     }
 
     #[test]
-    fn is_safe_external_open_url_rejects_dangerous_schemes() {
+    fn is_safe_external_open_url_rejects_dangerous_and_non_ascii_inputs_without_panic() {
         assert!(is_safe_external_open_url("https://example.com/a"));
         assert!(is_safe_external_open_url("HTTP://EXAMPLE.COM"));
         assert!(is_safe_external_open_url("mailto:hi@example.com"));
@@ -930,5 +1053,9 @@ mod tests {
         assert!(!is_safe_external_open_url("javascript:alert(1)"));
         assert!(!is_safe_external_open_url("https://"));
         assert!(!is_safe_external_open_url("https://example.com/\nfoo"));
+        // Non-ASCII inputs that cross byte indices 7/8 must never panic
+        assert!(!is_safe_external_open_url("中文:test"));
+        assert!(!is_safe_external_open_url("中文文件名.md"));
+        assert!(!is_safe_external_open_url("🔥https://example.com"));
     }
 }

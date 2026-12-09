@@ -965,6 +965,10 @@ impl GatetermWorkbench {
             TrayAction::OpenSettings => {
                 crate::system::window_ext::show_and_focus_window(window, cx);
                 self.restore_session_after_show(cx);
+                if self.file_viewer_modal.open {
+                    self.file_viewer_modal.hide_and_drop_webview(cx);
+                    self.file_viewer_modal.close();
+                }
                 self.open_settings_modal(window, cx);
             }
             TrayAction::CheckForUpdates => {
@@ -2059,6 +2063,9 @@ impl GatetermWorkbench {
             self.start_older_chat_loop(server_id, session_id, cx);
             return;
         }
+        self.inline_image_cache
+            .borrow_mut()
+            .invalidate_for_refresh(&server_id, None);
         let Some(conn) = self.servers.get_mut(&server_id) else {
             return;
         };
@@ -2317,6 +2324,17 @@ impl GatetermWorkbench {
     }
 
     pub fn refresh_file_viewer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entry) = self.file_viewer_modal.current_entry() {
+            let base_file = self
+                .file_viewer_modal
+                .meta
+                .as_ref()
+                .map(|m| m.path.as_str())
+                .or(entry.canonical_path.as_deref());
+            self.inline_image_cache
+                .borrow_mut()
+                .invalidate_for_refresh(&entry.request.server_id, base_file);
+        }
         self.file_viewer_modal.hide_and_drop_webview(cx);
         if let Some((generation, req)) = self.file_viewer_modal.begin_refresh() {
             self.spawn_file_viewer_load(generation, req, cx);
@@ -4338,6 +4356,8 @@ impl GatetermWorkbench {
 
 impl Render for GatetermWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.inline_image_cache.borrow_mut().begin_render_pass();
+
         if self.pending_focus_terminal
             && !self.settings_modal.open
             && !self.new_session_modal.open
@@ -4492,20 +4512,35 @@ impl Render for GatetermWorkbench {
                 }
             }))
             .on_action(cx.listener(move |this, _: &NewShellSession, _, cx| {
+                if this.file_viewer_modal.open {
+                    return;
+                }
                 this.create_new_session(&srv_action_new, None, None, None, None, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenNewSessionMenu, window, cx| {
+                if this.file_viewer_modal.open {
+                    return;
+                }
                 this.open_new_session_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                if this.file_viewer_modal.open {
+                    return;
+                }
                 this.sidebar_collapsed = !this.sidebar_collapsed;
                 this.pending_focus_terminal = true;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleTerminalSearch, window, cx| {
+                if this.file_viewer_modal.open {
+                    return;
+                }
                 this.toggle_terminal_search(window, cx);
             }))
             .on_action(cx.listener(move |this, _: &SplitHorizontal, _, cx| {
+                if this.file_viewer_modal.open {
+                    return;
+                }
                 this.create_new_session(
                     &srv_action_sh,
                     None,
@@ -4516,6 +4551,9 @@ impl Render for GatetermWorkbench {
                 );
             }))
             .on_action(cx.listener(move |this, _: &SplitVertical, _, cx| {
+                if this.file_viewer_modal.open {
+                    return;
+                }
                 this.create_new_session(
                     &srv_action_sv,
                     None,
@@ -4526,6 +4564,9 @@ impl Render for GatetermWorkbench {
                 );
             }))
             .on_action(cx.listener(|this, _: &ToggleZoomPane, _, cx| {
+                if this.file_viewer_modal.open {
+                    return;
+                }
                 if let Some(tab) = this.tabs.get_mut(this.active_tab_idx) {
                     tab.toggle_zoom();
                     this.pending_focus_terminal = true;
@@ -4533,12 +4574,18 @@ impl Render for GatetermWorkbench {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusNextPane, window, cx| {
+                if this.file_viewer_modal.open {
+                    return;
+                }
                 if let Some(tab) = this.tabs.get_mut(this.active_tab_idx) {
                     tab.focus_next_pane(window, cx);
                     cx.notify();
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleChatView, window, cx| {
+                if this.file_viewer_modal.open {
+                    return;
+                }
                 let next = this
                     .tabs
                     .get(this.active_tab_idx)
@@ -4553,12 +4600,21 @@ impl Render for GatetermWorkbench {
                 this.set_active_tab_view_mode(next, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenHistoryModal, _, cx| {
+                if this.file_viewer_modal.open {
+                    return;
+                }
                 this.open_history_modal(cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSettingsModal, window, cx| {
+                if this.file_viewer_modal.open {
+                    return;
+                }
                 this.open_settings_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseActivePane, _, cx| {
+                if this.file_viewer_modal.open {
+                    return;
+                }
                 let idx = this.active_tab_idx;
                 this.close_pane_or_tab(idx, None, cx);
             }))

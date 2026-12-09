@@ -133,6 +133,7 @@ pub enum FileViewerBody {
     },
     Text {
         lines: Arc<Vec<String>>,
+        widest_line_idx: Option<usize>,
         line_start: Option<u32>,
         line_end: Option<u32>,
         is_html_source: bool,
@@ -481,9 +482,11 @@ impl FileViewerModalState {
                 );
                 let lines = split_text_lines(&text);
                 let line_count = lines.len();
+                let widest_line_idx = widest_line_index(&lines);
                 self.meta = Some(meta);
                 self.body = FileViewerBody::Text {
                     lines: Arc::new(lines),
+                    widest_line_idx,
                     line_start,
                     line_end,
                     is_html_source: false,
@@ -498,9 +501,11 @@ impl FileViewerModalState {
             return;
         }
         let lines = split_text_lines(&text);
+        let widest_line_idx = widest_line_index(&lines);
         self.text_scroll_handle = UniformListScrollHandle::new();
         self.body = FileViewerBody::Text {
             lines: Arc::new(lines),
+            widest_line_idx,
             line_start: None,
             line_end: None,
             is_html_source: true,
@@ -572,18 +577,18 @@ impl FileViewerModalState {
                 .with_url(full_url.as_str())
                 .with_incognito(true)
                 .with_navigation_handler(move |url| {
-                    if is_preview_nav_allowed(&url, &origin_nav, &ticket_nav) {
-                        true
-                    } else {
-                        if is_safe_external_open_url(&url) {
+                    match classify_preview_navigation(&url, &origin_nav, &ticket_nav) {
+                        PreviewNavDecision::AllowInWebView => true,
+                        PreviewNavDecision::OpenExternal => {
                             let _ = open::that_detached(&url);
+                            false
                         }
-                        false
+                        PreviewNavDecision::Reject => false,
                     }
                 })
                 .with_new_window_req_handler(move |url, _features| {
-                    if !is_preview_nav_allowed(&url, &origin_new_win, &ticket_new_win)
-                        && is_safe_external_open_url(&url)
+                    if classify_preview_navigation(&url, &origin_new_win, &ticket_new_win)
+                        == PreviewNavDecision::OpenExternal
                     {
                         let _ = open::that_detached(&url);
                     }
@@ -746,6 +751,52 @@ pub fn is_preview_nav_allowed(url: &str, server_origin: &str, ticket: &str) -> b
     }
 }
 
+/// Decision for handling a navigation or new-window request originating inside an embedded
+/// HTML preview WebView.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewNavDecision {
+    /// Scoped same-origin preview resource (`{server_origin}/preview/{ticket}/...`): allow in WebView.
+    AllowInWebView,
+    /// Safe cross-origin `http(s)://` (without embedded credentials) or `mailto:` URL: open in system browser.
+    OpenExternal,
+    /// Same-origin non-preview URLs (e.g. `/api/*`, `/`, other tickets, traversals), credentialed URLs,
+    /// or disallowed schemes (`file://`, `javascript:`, `data:`): block completely without launching browser.
+    Reject,
+}
+
+/// Classifies how the embedded HTML preview WebView should handle a requested URL.
+pub fn classify_preview_navigation(
+    url: &str,
+    server_origin: &str,
+    ticket: &str,
+) -> PreviewNavDecision {
+    if is_preview_nav_allowed(url, server_origin, ticket) {
+        return PreviewNavDecision::AllowInWebView;
+    }
+    if !is_safe_external_open_url(url) {
+        return PreviewNavDecision::Reject;
+    }
+    let Ok(parsed_url) = Url::parse(url.trim()) else {
+        return PreviewNavDecision::Reject;
+    };
+    if !parsed_url.username().is_empty() || parsed_url.password().is_some() {
+        return PreviewNavDecision::Reject;
+    }
+    match parsed_url.scheme() {
+        "mailto" => PreviewNavDecision::OpenExternal,
+        "http" | "https" => {
+            let Ok(parsed_origin) = Url::parse(server_origin) else {
+                return PreviewNavDecision::Reject;
+            };
+            if parsed_url.origin() == parsed_origin.origin() {
+                return PreviewNavDecision::Reject;
+            }
+            PreviewNavDecision::OpenExternal
+        }
+        _ => PreviewNavDecision::Reject,
+    }
+}
+
 /// Fetches file metadata and then loads the appropriate content or mints a fresh HTML preview ticket.
 pub async fn load_file_viewer_payload(
     http: &GateHttpClient,
@@ -816,6 +867,28 @@ pub fn split_text_lines(text: &str) -> Vec<String> {
         lines.pop();
     }
     lines
+}
+
+/// Returns the index of the widest line so GPUI's `uniform_list` measures horizontal
+/// content width against the widest line rather than defaulting to line 0.
+pub fn widest_line_index(lines: &[String]) -> Option<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, line)| {
+            line.chars()
+                .map(|ch| {
+                    if ch == '\t' {
+                        4
+                    } else if !ch.is_ascii() {
+                        2
+                    } else {
+                        1
+                    }
+                })
+                .sum::<usize>()
+        })
+        .map(|(idx, _)| idx)
 }
 
 fn basename_of_path(raw: &str) -> String {
@@ -1255,6 +1328,7 @@ pub fn render_file_viewer_modal(
 
         FileViewerBody::Text {
             lines,
+            widest_line_idx,
             line_start,
             line_end,
             is_html_source,
@@ -1322,6 +1396,7 @@ pub fn render_file_viewer_modal(
                     .collect()
             })
             .size_full()
+            .with_width_from_item(*widest_line_idx)
             .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
             .track_scroll(&scroll_handle);
 
@@ -1835,6 +1910,91 @@ mod tests {
             origin,
             "../api",
         ));
+    }
+
+    #[test]
+    fn file_viewer_classify_preview_navigation_blocks_same_origin_and_credentials_from_external_browser() {
+        let origin = "http://127.0.0.1:7683";
+        let ticket = "0123456789abcdef0123456789abcdef";
+
+        // Scoped preview resources stay inside WebView
+        assert_eq!(
+            classify_preview_navigation(
+                "http://127.0.0.1:7683/preview/0123456789abcdef0123456789abcdef/sub/page.html",
+                origin,
+                ticket,
+            ),
+            PreviewNavDecision::AllowInWebView
+        );
+
+        // Same-origin non-preview paths MUST be rejected (never opened in system browser)
+        for same_origin_blocked in [
+            "http://127.0.0.1:7683/api/sessions",
+            "http://127.0.0.1:7683/",
+            "http://127.0.0.1:7683/preview/other-ticket/report.html",
+            "http://127.0.0.1:7683/preview/0123456789abcdef0123456789abcdef/",
+            "http://127.0.0.1:7683/preview/0123456789abcdef0123456789abcdef/../../api/sessions",
+            "http://127.0.0.1:7683/preview/0123456789abcdef0123456789abcdef/..%2F..%2Fapi/sessions",
+        ] {
+            assert_eq!(
+                classify_preview_navigation(same_origin_blocked, origin, ticket),
+                PreviewNavDecision::Reject,
+                "same-origin URL must be rejected, not opened externally: {same_origin_blocked}"
+            );
+        }
+
+        // Credentialed URLs (same-origin or cross-origin) and disallowed schemes MUST be rejected
+        for unsafe_url in [
+            "http://user:pass@127.0.0.1:7683/preview/0123456789abcdef0123456789abcdef/report.html",
+            "https://user:pass@example.com/secret",
+            "https://user@example.com/path",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>hi</h1>",
+            "中文:test",
+        ] {
+            assert_eq!(
+                classify_preview_navigation(unsafe_url, origin, ticket),
+                PreviewNavDecision::Reject,
+                "unsafe/credentialed URL must be rejected: {unsafe_url}"
+            );
+        }
+
+        // Safe cross-origin http(s):// and mailto: open externally
+        assert_eq!(
+            classify_preview_navigation("https://example.com/docs?q=1", origin, ticket),
+            PreviewNavDecision::OpenExternal
+        );
+        assert_eq!(
+            classify_preview_navigation("http://example.org/page", origin, ticket),
+            PreviewNavDecision::OpenExternal
+        );
+        assert_eq!(
+            classify_preview_navigation("mailto:dev@example.com", origin, ticket),
+            PreviewNavDecision::OpenExternal
+        );
+    }
+
+    #[test]
+    fn file_viewer_widest_line_index_picks_widest_line_even_when_line_one_is_short() {
+        assert_eq!(widest_line_index(&[]), None);
+        assert_eq!(widest_line_index(&["only".into()]), Some(0));
+
+        let lines: Vec<String> = vec![
+            "use std::io;".into(),
+            "fn main() {".into(),
+            "    println!(\"a very long line that extends far beyond the first line in this source file\");".into(),
+            "}".into(),
+        ];
+        assert_eq!(widest_line_index(&lines), Some(2));
+
+        // Tabs (width 4) and wide non-ASCII chars (width 2) are accounted for
+        let mixed: Vec<String> = vec![
+            "1234567890".into(),          // width 10
+            "\t\t\tabc".into(),           // width 15
+            "这是一段很长的中文日志内容".into(), // 12 CJK chars -> width 24
+        ];
+        assert_eq!(widest_line_index(&mixed), Some(2));
     }
 
     #[tokio::test]

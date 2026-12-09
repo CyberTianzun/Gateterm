@@ -48,7 +48,9 @@ pub fn classify_terminal_hyperlink(url: &str) -> Option<TerminalHyperlinkAction>
     match classify_link(url)? {
         (MdLinkKind::External, ext) => Some(TerminalHyperlinkAction::External(ext)),
         (MdLinkKind::LocalFile, uri)
-            if uri.len() >= 7 && uri[..7].eq_ignore_ascii_case("file://") =>
+            if uri
+                .get(..7)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file://")) =>
         {
             Some(TerminalHyperlinkAction::LocalFile(uri))
         }
@@ -1432,5 +1434,15 @@ mod tests {
         );
         assert_eq!(classify_terminal_hyperlink("file://evil.com/share/a"), None);
         assert_eq!(classify_terminal_hyperlink("javascript:alert(1)"), None);
+        // Non-ASCII inputs must never panic on byte-index slicing
+        assert_eq!(classify_terminal_hyperlink("中文文件名.md"), None);
+        assert_eq!(classify_terminal_hyperlink("中文:test"), None);
+        assert_eq!(classify_terminal_hyperlink("文档/截图.png"), None);
+        assert_eq!(
+            classify_terminal_hyperlink("file:///tmp/%E4%B8%AD%E6%96%87.md"),
+            Some(TerminalHyperlinkAction::LocalFile(
+                "file:///tmp/%E4%B8%AD%E6%96%87.md".into()
+            ))
+        );
     }
 }
