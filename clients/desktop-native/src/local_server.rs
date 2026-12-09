@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use gateterm_server::app::{AppState, serve};
-use gateterm_server::config::{AgentsConfig, Config as ServerConfig, McpConfig};
+use gateterm_server::config::{AgentsConfig, Config as ServerConfig, FilesConfig, McpConfig};
 use gateterm_server::launcher::LauncherProvider;
 use gateterm_server::session::manager::SessionManager;
 use tokio::net::TcpListener;
@@ -53,6 +53,7 @@ pub struct LocalServerSupervisor {
     cloud: gateterm_server::cloud::creds::SharedCreds,
     web_title: gateterm_server::config::SharedWebTitle,
     mcp: McpConfig,
+    files: FilesConfig,
     running: Option<RunningListener>,
 }
 
@@ -84,6 +85,7 @@ impl LocalServerSupervisor {
             cloud,
             web_title: gateterm_server::config::SharedWebTitle::new(cfg.web_title),
             mcp: cfg.mcp,
+            files: cfg.files,
             running: None,
         }
     }
@@ -178,6 +180,8 @@ impl LocalServerSupervisor {
             cloud: self.cloud.clone(),
             web_title: self.web_title.clone(),
             mcp: self.mcp.clone(),
+            files: self.files.clone(),
+            preview_tickets: Arc::new(gateterm_server::files::tickets::PreviewTicketStore::new()),
         };
         gateterm_server::agent::history::start_index(&state, false);
         let join = tokio::spawn(async move {

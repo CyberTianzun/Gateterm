@@ -35,6 +35,10 @@ pub struct AppState {
     pub web_title: crate::config::SharedWebTitle,
     /// `[mcp]` 配置。控制外部 agent MCP server 与相关 HTTP API 是否启用。
     pub mcp: crate::config::McpConfig,
+    /// `[files]` 配置。控制远程只读文件查看与短时预览票据的开关、上限与目录白名单。
+    pub files: crate::config::FilesConfig,
+    /// HTML 预览短时能力票据表（进程内存态）。
+    pub preview_tickets: Arc<crate::files::tickets::PreviewTicketStore>,
 }
 
 pub fn router(state: AppState) -> Router {
@@ -77,6 +81,26 @@ pub fn router(state: AppState) -> Router {
             "/api/paste-image",
             post(paste_image_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
+        .route("/api/files/meta", get(crate::files::routes::meta))
+        .route("/api/files/content", get(crate::files::routes::content))
+        .route(
+            "/api/files/preview",
+            post(crate::files::routes::create_preview)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route("/preview", get(crate::files::routes::preview_not_found))
+        .route(
+            "/preview/{ticket}",
+            get(crate::files::routes::preview_not_found),
+        )
+        .route(
+            "/preview/{ticket}/",
+            get(crate::files::routes::preview_not_found),
+        )
+        .route(
+            "/preview/{ticket}/{*rel_path}",
+            get(crate::files::routes::serve_preview),
         )
         .route(
             "/hook/{agent}/{event}",

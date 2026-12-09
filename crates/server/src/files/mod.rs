@@ -1,10 +1,13 @@
-//! 远程只读文件查看器服务端基础层：路径解析、目录白名单与文件分类。
+//! 远程只读文件查看器服务端：路径解析、目录白名单、文件分类、预览票据与 HTTP 路由。
 
 pub mod classify;
 pub mod path;
+pub mod routes;
+pub mod tickets;
 
 pub use classify::{classify_file, mime_for_preview_path, FileClassification, FileKind};
 pub use path::{resolve_file_path, scope_root_for_preview};
+pub use tickets::{PreviewScope, PreviewTicketStore};
 
 use std::fmt;
 

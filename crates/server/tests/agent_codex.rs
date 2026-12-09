@@ -257,6 +257,8 @@ async fn stale_daemon_session_header_does_not_overwrite_live_terminal_session() 
         cloud: Default::default(),
         web_title: Default::default(),
         mcp: Default::default(),
+        files: Default::default(),
+        preview_tickets: Arc::new(gateterm_server::files::tickets::PreviewTicketStore::new()),
     };
     let server = tokio::spawn(async move { serve(listener, state).await.unwrap() });
     let client = reqwest::Client::new();

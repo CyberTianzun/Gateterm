@@ -109,7 +109,8 @@ fn main() -> Result<()> {
         config.web_title.clone(),
         config.mcp.clone(),
         config.clipboard,
-    );
+    )
+    .with_files(config.files.clone());
     // 系统剪贴板监听跟 SessionManager 同寿命(见 gateterm_server::clipboard)
     if config.clipboard.host_watch {
         gateterm_server::clipboard::start_host_watch(sup.manager().clone());

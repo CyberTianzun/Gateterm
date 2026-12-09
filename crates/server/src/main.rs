@@ -166,7 +166,22 @@ async fn run_server(args: Args) -> anyhow::Result<()> {
     let cloud = gateterm_server::cloud::creds::SharedCreds::new(gateterm_cloud_client::credentials::default_path());
     let web_title = gateterm_server::config::SharedWebTitle::new(resolved_web_title);
     let mcp = config.mcp;
-    let state = AppState { manager, token, launchers, listen_port, agents, agent_sessions, cloud, web_title, mcp };
+    let files = config.files;
+    let preview_tickets =
+        std::sync::Arc::new(gateterm_server::files::tickets::PreviewTicketStore::new());
+    let state = AppState {
+        manager,
+        token,
+        launchers,
+        listen_port,
+        agents,
+        agent_sessions,
+        cloud,
+        web_title,
+        mcp,
+        files,
+        preview_tickets,
+    };
     gateterm_server::cloud::notifier::spawn(state.manager.clone(), state.agent_sessions.clone(), state.cloud.clone());
     gateterm_server::agent::history::start_index(&state, false);
     gateterm_server::update::start_daily_checks(env!("CARGO_PKG_VERSION"), |result| {

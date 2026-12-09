@@ -199,7 +199,7 @@ fn join_relative_to_canonical_base(base: &Path, rel: &Path) -> PathBuf {
     base.join(rel)
 }
 
-fn map_io_err(err: io::Error) -> FileError {
+pub(crate) fn map_io_err(err: io::Error) -> FileError {
     match err.kind() {
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => FileError::NotFound,
         io::ErrorKind::PermissionDenied => FileError::PermissionDenied,
@@ -208,6 +208,18 @@ fn map_io_err(err: io::Error) -> FileError {
         }
         _ => FileError::Io(err.to_string()),
     }
+}
+
+pub(crate) fn is_within_allowed_roots(canonical: &Path, cfg: &FilesConfig) -> bool {
+    if cfg.allowed_roots.is_empty() {
+        return true;
+    }
+    cfg.allowed_roots.iter().any(|root| {
+        let expanded = expand_tilde_path(root);
+        std::fs::canonicalize(expanded)
+            .map(|canonical_root| canonical.starts_with(&canonical_root))
+            .unwrap_or(false)
+    })
 }
 
 fn resolve_base_dir(cwd: Option<&str>, base_file: Option<&str>) -> Result<PathBuf, FileError> {
@@ -285,16 +297,8 @@ pub fn resolve_file_path(
 
     let canonical = std::fs::canonicalize(&target).map_err(map_io_err)?;
 
-    if !cfg.allowed_roots.is_empty() {
-        let allowed = cfg.allowed_roots.iter().any(|root| {
-            let expanded = expand_tilde_path(root);
-            std::fs::canonicalize(expanded)
-                .map(|canonical_root| canonical.starts_with(&canonical_root))
-                .unwrap_or(false)
-        });
-        if !allowed {
-            return Err(FileError::OutsideAllowedRoots);
-        }
+    if !is_within_allowed_roots(&canonical, cfg) {
+        return Err(FileError::OutsideAllowedRoots);
     }
 
     let metadata = std::fs::metadata(&canonical).map_err(map_io_err)?;
