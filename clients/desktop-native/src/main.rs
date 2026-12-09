@@ -3,6 +3,8 @@
     windows_subsystem = "windows"
 )]
 
+extern crate gpui_kit as gpui;
+
 use gateterm_desktop_native::gpui_tokio;
 use gateterm_desktop_native::ui::app::{
     CloseActivePane, GatetermWorkbench, NewShellSession, OpenHistoryModal, OpenNewSessionMenu,
@@ -12,7 +14,7 @@ use gateterm_desktop_native::ui::app::{
 use gpui::{
     AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
-use gpui_component::{Root, TitleBar};
+use gpui_kit::component::TitleBar;
 
 fn main() {
     // Subcommand short-circuit: `gateterm-desktop-native hook <url>`
@@ -49,12 +51,12 @@ fn main() {
         }
     });
 
-    let app = gpui_platform::application()
+    let app = gpui_kit::application()
         .with_assets(gateterm_desktop_native::ui::icons::GatetermAssets);
 
     app.run(move |cx| {
         gpui_tokio::init(cx);
-        gpui_component::init(cx);
+        gpui_kit::init(cx);
 
         // Only bind conflict-free Ctrl+Shift+<Key> (Windows/Linux) and Cmd+<Key> (macOS)
         // workbench shortcuts so bare keys (Tab, Shift+Tab, Escape) and single-modifier
@@ -97,22 +99,20 @@ fn main() {
             ..Default::default()
         };
 
+        let open_task = gpui_kit::open_window(window_options, cx, |window, cx| {
+            window.activate_window();
+            gateterm_desktop_native::system::window_ext::show_and_focus_window(window, cx);
+            cx.new(|cx| GatetermWorkbench::new(window, cx))
+        });
+
         cx.spawn(async move |cx| {
-            let mut workbench_handle = None;
-            cx.open_window(window_options, |window, cx| {
-                window.activate_window();
-                gateterm_desktop_native::system::window_ext::show_and_focus_window(window, cx);
-                let workbench = cx.new(|cx| GatetermWorkbench::new(window, cx));
-                workbench_handle = Some(workbench.clone());
-                cx.new(|cx| Root::new(workbench, window, cx))
-            })
-            .expect("Failed to open Gateterm Desktop window");
+            let (_, workbench) = open_task
+                .await
+                .expect("Failed to open Gateterm Desktop window");
             let _ = cx.update(|cx| {
                 cx.activate(true);
             });
-            if let Some(workbench) = workbench_handle
-                && let Ok(err_msg) = rollback_rx.await
-            {
+            if let Ok(err_msg) = rollback_rx.await {
                 let _ = workbench.update(cx, |this, cx| {
                     this.surface_rollback_notice(err_msg, cx);
                 });

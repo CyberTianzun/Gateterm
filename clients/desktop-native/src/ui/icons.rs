@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use gpui::{AssetSource, Result, SharedString};
-use gpui_component::IconNamed;
+use gpui_kit::component::IconNamed;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GatetermIcon {
@@ -135,11 +135,11 @@ pub fn agent_brand_style(agent_id: &str, cx: &gpui::App) -> (&'static str, gpui:
     } else if lower == "pi" || lower.starts_with("pi-") {
         ("pi", gpui::rgb(0xF472B6).into())
     } else if lower.contains("grok") {
-        ("Grok", gpui_component::ActiveTheme::theme(cx).foreground)
+        ("Grok", gpui_kit::component::ActiveTheme::theme(cx).foreground)
     } else if lower.contains("agy") || lower.contains("antigravity") {
         ("AGY", gpui::rgb(0x3186FF).into())
     } else {
-        ("Agent", gpui_component::ActiveTheme::theme(cx).primary)
+        ("Agent", gpui_kit::component::ActiveTheme::theme(cx).primary)
     }
 }
 
@@ -156,14 +156,14 @@ fn render_multicolor_agent_svg(
         GatetermIcon::AgentCodex => CODEX_IMAGE
             .get_or_init(|| {
                 cx.svg_renderer()
-                    .render_single_frame(AGENT_CODEX_SVG, 2.0, true)
+                    .render_single_frame(AGENT_CODEX_SVG, 2.0)
                     .ok()
             })
             .clone(),
         GatetermIcon::AgentAgy => AGY_IMAGE
             .get_or_init(|| {
                 cx.svg_renderer()
-                    .render_single_frame(AGENT_AGY_SVG, 2.0, true)
+                    .render_single_frame(AGENT_AGY_SVG, 2.0)
                     .ok()
             })
             .clone(),
@@ -174,7 +174,7 @@ fn render_multicolor_agent_svg(
 /// Shared, reusable Agent brand icon component used across the Sidebar and Agent Session History.
 pub fn render_agent_brand_icon(agent_id: &str, cx: &gpui::App) -> gpui::AnyElement {
     use gpui::{ImageSource, IntoElement as _, ParentElement as _, Styled as _, div, img, px};
-    use gpui_component::{Icon, Sizable as _};
+    use gpui_kit::component::{Icon, Sizable as _};
 
     let icon = GatetermIcon::for_agent(agent_id);
     let (_, brand_color) = agent_brand_style(agent_id, cx);
@@ -222,7 +222,7 @@ const ALL_CUSTOM_ICON_PATHS: &[&str] = &[
 ];
 
 /// Composite asset source serving Gateterm's cross-platform icons (`clients/web` & `clients/android`)
-/// alongside `gpui_component_assets::Assets`.
+/// alongside `gpui_kit::assets::Assets`.
 pub struct GatetermAssets;
 
 impl AssetSource for GatetermAssets {
@@ -244,12 +244,12 @@ impl AssetSource for GatetermAssets {
             "gateterm/icons/agent-grok.svg" => Ok(Some(Cow::Borrowed(AGENT_GROK_SVG))),
             "gateterm/icons/agent-agy.svg" => Ok(Some(Cow::Borrowed(AGENT_AGY_SVG))),
             "gateterm/icons/agent-generic.svg" => Ok(Some(Cow::Borrowed(AGENT_GENERIC_SVG))),
-            _ => gpui_component_assets::Assets.load(path),
+            _ => gpui_kit::assets::Assets.load(path),
         }
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        let mut items = gpui_component_assets::Assets.list(path)?;
+        let mut items = gpui_kit::assets::Assets.list(path)?;
         for &custom in ALL_CUSTOM_ICON_PATHS {
             if custom.starts_with(path) {
                 items.push(custom.into());
@@ -292,10 +292,10 @@ mod tests {
             assert!(text.starts_with("<svg") && text.ends_with("</svg>"));
         }
         for builtin in [
-            gpui_component::IconName::Plus,
-            gpui_component::IconName::Search,
-            gpui_component::IconName::Settings,
-            gpui_component::IconName::WindowClose,
+            gpui_kit::component::IconName::Plus,
+            gpui_kit::component::IconName::Search,
+            gpui_kit::component::IconName::Settings,
+            gpui_kit::component::IconName::WindowClose,
         ] {
             let bytes = GatetermAssets
                 .load(builtin.path().as_ref())
@@ -322,7 +322,7 @@ mod tests {
         let renderer = gpui::SvgRenderer::new(std::sync::Arc::new(GatetermAssets));
         for svg in [AGENT_CODEX_SVG, AGENT_AGY_SVG] {
             let img = renderer
-                .render_single_frame(svg, 2.0, true)
+                .render_single_frame(svg, 2.0)
                 .expect("multicolor agent SVG should rasterize without error");
             let size = img.size(0);
             assert!(size.width.0 > 0 && size.height.0 > 0);

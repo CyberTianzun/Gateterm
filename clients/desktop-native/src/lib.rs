@@ -1,3 +1,5 @@
+extern crate gpui_kit as gpui;
+
 pub mod client;
 pub mod config;
 pub mod gpui_tokio;

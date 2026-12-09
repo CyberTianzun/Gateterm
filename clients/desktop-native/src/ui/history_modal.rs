@@ -5,7 +5,7 @@ use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use gpui_component::{
+use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -71,9 +71,9 @@ pub fn render_history_modal(
         Button::new("hist-filter-all")
             .xsmall()
             .with_variant(if current_filter.is_none() {
-                gpui_component::button::ButtonVariant::Primary
+                gpui_kit::component::button::ButtonVariant::Primary
             } else {
-                gpui_component::button::ButtonVariant::Ghost
+                gpui_kit::component::button::ButtonVariant::Ghost
             })
             .label(locale.t("全部", "All"))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -91,9 +91,9 @@ pub fn render_history_modal(
                 .xsmall()
                 .icon(GatetermIcon::for_agent(&agent.id))
                 .with_variant(if active {
-                    gpui_component::button::ButtonVariant::Primary
+                    gpui_kit::component::button::ButtonVariant::Primary
                 } else {
-                    gpui_component::button::ButtonVariant::Ghost
+                    gpui_kit::component::button::ButtonVariant::Ghost
                 })
                 .label(label)
                 .on_click(cx.listener(move |this, _, _, cx| {

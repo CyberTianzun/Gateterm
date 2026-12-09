@@ -15,10 +15,10 @@ use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, EntityInputHandler, FocusHandle,
     Focusable, Image, ImageFormat, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
-    Render, RenderImage, ScrollWheelEvent, SharedString, Styled as _, UTF16Selection, Window, div,
+    Render, RenderImage, ScrollEvent, SharedString, Styled as _, UTF16Selection, Window, div,
     point, px,
 };
-use gpui_component::{
+use gpui_kit::component::{
     ActiveTheme as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex, v_flex,
@@ -764,7 +764,7 @@ impl TerminalView {
         };
 
         if ev.button == MouseButton::Left
-            && (ev.modifiers.secondary() || ev.modifiers.control || ev.modifiers.platform)
+            && (ev.modifiers.secondary(cx) || ev.modifiers.control || ev.modifiers.platform)
             && pt.col >= 0
             && pt.row >= 0
             && let Some(url) = self.term.hyperlink_at(pt.col as usize, pt.row as usize)
@@ -853,7 +853,7 @@ impl TerminalView {
 
     fn on_scroll_wheel(
         &mut self,
-        ev: &ScrollWheelEvent,
+        ev: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -999,7 +999,7 @@ impl Render for TerminalView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
+            .on_scroll(cx.listener(Self::on_scroll_wheel))
             .child(TerminalElement::new(view))
             .children(pending_paste.map(|text| {
                 let line_count = text.lines().count().max(1);

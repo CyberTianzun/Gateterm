@@ -15,7 +15,7 @@ use gpui::{
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, actions, div, px,
 };
-use gpui_component::{
+use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, TitleBar,
     button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex,
@@ -331,8 +331,8 @@ impl GatetermWorkbench {
                         }
                         cx.notify();
                     }
-                    InputEvent::PressEnter { secondary } => {
-                        let forward = !*secondary;
+                    InputEvent::PressEnter { secondary, shift } => {
+                        let forward = !(*secondary || *shift);
                         if let Some(tab) = this.tabs.get(this.active_tab_idx) {
                             let view = tab.active_terminal.clone();
                             view.update(cx, |v, cx| v.step_search_match(forward, cx));
