@@ -367,4 +367,36 @@
     <string name="onboarding_step_4_title">Scan once to connect</string>
     <string name="onboarding_step_4_body">Scan the QR code to fill in your server URL and token automatically. Using CLI gateterm-server? Paste its startup URL from the server list.</string>
     <string name="onboarding_step_4_auto_fill">Auto-fills URL &amp; token</string>
+
+    <string name="file_viewer_title">File viewer</string>
+    <string name="file_viewer_back">Previous file</string>
+    <string name="file_viewer_refresh">Refresh</string>
+    <string name="file_viewer_close">Close</string>
+    <string name="file_viewer_copy_path">Tap to copy remote path</string>
+    <string name="file_viewer_path_copied">Copied</string>
+    <string name="file_viewer_loading">Loading file…</string>
+    <string name="file_viewer_retry">Retry</string>
+    <string name="file_viewer_kind_image">Image</string>
+    <string name="file_viewer_kind_text">Text</string>
+    <string name="file_viewer_kind_binary">Binary</string>
+    <string name="file_viewer_zoom_out">Zoom out</string>
+    <string name="file_viewer_zoom_in">Zoom in</string>
+    <string name="file_viewer_zoom_reset">Fit</string>
+    <string name="file_viewer_meta_summary">%1$s · %2$s</string>
+    <string name="file_viewer_error_unsupported_server">This server version does not support remote file viewing yet. Please upgrade the server.</string>
+    <string name="file_viewer_error_not_found">File not found or has been removed.</string>
+    <string name="file_viewer_error_forbidden">Remote file viewing is disabled on the server, or this path is outside allowed roots.</string>
+    <string name="file_viewer_error_disabled">Remote file viewing is disabled in the server configuration.</string>
+    <string name="file_viewer_error_outside_roots">This path is outside the server\'s allowed roots.</string>
+    <string name="file_viewer_error_too_large">File exceeds the server\'s preview size limit.</string>
+    <string name="file_viewer_error_too_large_limit">File exceeds the server limit (%1$s) and cannot be previewed.</string>
+    <string name="file_viewer_error_binary">Inline preview is not supported for this binary file.</string>
+    <string name="file_viewer_error_is_directory">Target is a directory; only single-file preview is currently supported.</string>
+    <string name="file_viewer_error_not_a_file">Target is not a regular file and cannot be previewed.</string>
+    <string name="file_viewer_error_remote_host">Remote file:// hosts are rejected for security; only local paths are allowed.</string>
+    <string name="file_viewer_error_missing_base_dir">No working directory is available to resolve this relative path.</string>
+    <string name="file_viewer_error_invalid_path">Invalid file path.</string>
+    <string name="file_viewer_error_unauthorized">Authentication failed; please check your access token.</string>
+    <string name="file_viewer_error_image_decode">This device cannot decode this image format.</string>
+    <string name="file_viewer_error_load_failed">Could not load the remote file. Check the connection and try again.</string>
 </resources>

@@ -54,6 +54,7 @@ import ai.eclosion.gateterm.android.ui.components.AgentStateTag
 import ai.eclosion.gateterm.android.ui.components.AgentStatusBadge
 import ai.eclosion.gateterm.android.agent.AgentSession
 import ai.eclosion.gateterm.android.agent.AgentSessions
+import ai.eclosion.gateterm.android.connection.ConnectionUrl
 import ai.eclosion.gateterm.android.connection.ServerConnection
 import ai.eclosion.gateterm.android.launcher.Launcher
 import ai.eclosion.gateterm.android.wire.SessionInfo
@@ -87,11 +88,18 @@ fun ServerHomeScreen(
     onResumeHistory: suspend (HistoryEntry) -> Unit,
 ) {
     var historyOpen by remember { mutableStateOf(false) }
+    val endpoint = remember(connection.url, connection.token) {
+        runCatching { ConnectionUrl.parse(connection.url, connection.token) }.getOrNull()
+    }
     if (historyOpen) {
         HistoryScreen(
             reconnecting = reconnecting,
             onBack = { historyOpen = false },
-            onLoad = onLoadHistory, onPreview = onPreviewHistory, onResume = onResumeHistory,
+            onLoad = onLoadHistory,
+            onPreview = onPreviewHistory,
+            onResume = onResumeHistory,
+            origin = endpoint?.httpOrigin().orEmpty(),
+            token = endpoint?.token.orEmpty(),
         )
         return
     }

@@ -34,7 +34,9 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import ai.eclosion.gateterm.android.agent.AgentSessions
 import ai.eclosion.gateterm.android.cloud.CloudAccountViewModel
+import ai.eclosion.gateterm.android.connection.ConnectionUrl
 import ai.eclosion.gateterm.android.i18n.LocaleStore
 import ai.eclosion.gateterm.android.push.AgentNotifications
 import ai.eclosion.gateterm.android.push.PushRegistrar
@@ -241,40 +243,54 @@ fun GatetermApp(viewModel: ConnectionViewModel) {
                     val term = viewModel.activeTerm()
                     if (activeId == null || term == null) {
                         viewModel.leaveTerminal()
-                    } else TerminalScreen(
-                        title = viewModel.attachedSession()?.name ?: connection.title(),
-                        activeId = activeId,
-                        reconnecting = state.reconnecting,
-                        serverOs = state.serverOs,
-                        win32InputMode = state.win32InputMode,
-                        term = term,
-                        frame = viewModel.painted,
-                        generation = state.termGeneration,
-                        appearance = state.appearance,
-                        extraKeyRows = state.extraKeyRows,
-                        agentId = AgentKeyboardLayouts.agentForTerminal(state.agents, activeId),
-                        agentKeyLayouts = state.agentKeyLayouts,
-                        touchMode = state.touchMode,
-                        selection = state.selection,
-                        scrollOffset = state.scrollOffset,
-                        mouseTracking = state.mouseTracking,
-                        onBack = viewModel::leaveTerminal,
-                        onInput = { bytes -> viewModel.sendInput(activeId, bytes) },
-                        onProposeSize = viewModel::proposeSize,
-                        onScrollAt = viewModel::scrollAt,
-                        onSelection = viewModel::setSelection,
-                        onMouse = viewModel::sendMouse,
-                        onCopy = viewModel::copySelection,
-                        onPaste = viewModel::pasteClipboard,
-                        onJumpToBottom = viewModel::jumpToBottom,
-                        onFontSize = viewModel::setFontSize,
-                        onTouchMode = viewModel::setTouchMode,
-                        chat = state.chat,
-                        chatOpen = state.chatOpen,
-                        chatAvailable = state.chatAvailable,
-                        onToggleChat = viewModel::toggleChat,
-                        onLoadOlderChat = viewModel::loadOlderChat,
-                    )
+                    } else {
+                        val endpoint = remember(connection.url, connection.token) {
+                            runCatching { ConnectionUrl.parse(connection.url, connection.token) }.getOrNull()
+                        }
+                        val attachedSession = viewModel.attachedSession()
+                        val sessionCwd = attachedSession?.cwd
+                            ?: AgentSessions.forSession(state.agents, activeId)?.cwd
+                        val chatCwd = AgentSessions.chatAgentFor(state.agents, activeId)?.cwd
+                            ?: attachedSession?.cwd
+                        TerminalScreen(
+                            title = attachedSession?.name ?: connection.title(),
+                            activeId = activeId,
+                            reconnecting = state.reconnecting,
+                            serverOs = state.serverOs,
+                            win32InputMode = state.win32InputMode,
+                            term = term,
+                            frame = viewModel.painted,
+                            generation = state.termGeneration,
+                            appearance = state.appearance,
+                            extraKeyRows = state.extraKeyRows,
+                            agentId = AgentKeyboardLayouts.agentForTerminal(state.agents, activeId),
+                            agentKeyLayouts = state.agentKeyLayouts,
+                            touchMode = state.touchMode,
+                            selection = state.selection,
+                            scrollOffset = state.scrollOffset,
+                            mouseTracking = state.mouseTracking,
+                            onBack = viewModel::leaveTerminal,
+                            onInput = { bytes -> viewModel.sendInput(activeId, bytes) },
+                            onProposeSize = viewModel::proposeSize,
+                            onScrollAt = viewModel::scrollAt,
+                            onSelection = viewModel::setSelection,
+                            onMouse = viewModel::sendMouse,
+                            onCopy = viewModel::copySelection,
+                            onPaste = viewModel::pasteClipboard,
+                            onJumpToBottom = viewModel::jumpToBottom,
+                            onFontSize = viewModel::setFontSize,
+                            onTouchMode = viewModel::setTouchMode,
+                            chat = state.chat,
+                            chatOpen = state.chatOpen,
+                            chatAvailable = state.chatAvailable,
+                            onToggleChat = viewModel::toggleChat,
+                            onLoadOlderChat = viewModel::loadOlderChat,
+                            origin = endpoint?.httpOrigin().orEmpty(),
+                            token = endpoint?.token.orEmpty(),
+                            sessionCwd = sessionCwd,
+                            chatCwd = chatCwd,
+                        )
+                    }
                 } else {
                     BackHandler(onBack = viewModel::leaveServer)
                     ServerHomeScreen(

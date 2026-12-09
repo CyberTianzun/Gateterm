@@ -28,6 +28,12 @@ import java.nio.ByteBuffer
 import uniffi.gateterm_cloud_ffi.FfiClipboardEvent
 import uniffi.gateterm_cloud_ffi.FfiViewportImage
 
+enum class TerminalHyperlinkAction {
+    LocalFile,
+    External,
+    None,
+}
+
 class TerminalView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null,
@@ -444,15 +450,45 @@ class TerminalView @JvmOverloads constructor(
             }
         }
 
-        fun openHyperlinkAt(context: Context, term: AlacrittyTerm, col: Int, row: Int): Boolean {
+        fun classifyTerminalHyperlink(url: String?): TerminalHyperlinkAction {
+            val trimmed = url?.trim().orEmpty()
+            if (trimmed.isEmpty()) return TerminalHyperlinkAction.None
+            if (trimmed.any { it.code <= 0x1F || it.code == 0x7F }) return TerminalHyperlinkAction.None
+            return when {
+                trimmed.startsWith("file://", ignoreCase = true) -> TerminalHyperlinkAction.LocalFile
+                trimmed.startsWith("https://", ignoreCase = true) ||
+                    trimmed.startsWith("http://", ignoreCase = true) ||
+                    trimmed.startsWith("mailto:", ignoreCase = true) -> TerminalHyperlinkAction.External
+                else -> TerminalHyperlinkAction.None
+            }
+        }
+
+        fun openHyperlinkAt(
+            context: Context,
+            term: AlacrittyTerm,
+            col: Int,
+            row: Int,
+            onOpenFile: ((String) -> Unit)? = null,
+        ): Boolean {
             val url = term.hyperlinkAt(col, row) ?: return false
-            return runCatching {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            return when (classifyTerminalHyperlink(url)) {
+                TerminalHyperlinkAction.LocalFile -> {
+                    if (onOpenFile != null) {
+                        onOpenFile(url)
+                        true
+                    } else {
+                        false
+                    }
                 }
-                context.startActivity(intent)
-                true
-            }.getOrDefault(false)
+                TerminalHyperlinkAction.External -> runCatching {
+                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    context.startActivity(intent)
+                    true
+                }.getOrDefault(false)
+                TerminalHyperlinkAction.None -> false
+            }
         }
     }
 }

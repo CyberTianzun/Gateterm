@@ -128,4 +128,26 @@ class AgentSessionsTest {
         val map = AgentSessions.applyEvent(emptyMap(), s("codex", "a", 2))
         assertFalse(AgentSessions.chatAvailable(map, 2, transcriptEnabled = true))
     }
+
+    @Test
+    fun snapshotParsesCwdAndAgentEventsPreserveIt() {
+        val snap = AgentSessions.parseSnapshot(
+            """{"sessions":[
+                 {"agent_id":"claude-code","agent_session_id":"s1","session":5,"state":"working",
+                  "cwd":"/Users/dev/project","supports_transcript":true}
+               ],"transcript_enabled":true}""",
+        )
+        assertEquals(1, snap.sessions.size)
+        assertEquals("/Users/dev/project", snap.sessions[0].cwd)
+
+        var map = AgentSessions.replaceAll(snap.sessions)
+        val wsEvent = """{"type":"agent-event","agent_id":"claude-code","agent_session_id":"s1","session":5,
+            "state":"idle","pending":null,"detail":null}"""
+        val msg = ControlJson.parse(wsEvent.toByteArray(StandardCharsets.UTF_8)) as ServerMsg.AgentEvent
+        assertNull(msg.session.cwd)
+        map = AgentSessions.applyEvent(map, msg.session)
+        assertEquals(AgentState.Idle, map["claude-code s1"]?.state)
+        assertEquals("/Users/dev/project", map["claude-code s1"]?.cwd)
+        assertEquals(true, map["claude-code s1"]?.supportsTranscript)
+    }
 }

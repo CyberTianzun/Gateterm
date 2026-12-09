@@ -9,6 +9,7 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.sp
 import ai.eclosion.gateterm.android.appearance.AppearanceCodec
 import ai.eclosion.gateterm.android.appearance.uiPalette
+import ai.eclosion.gateterm.android.files.FileViewerRequest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -16,7 +17,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import uniffi.gateterm_cloud_ffi.FfiMdAlign
 import uniffi.gateterm_cloud_ffi.FfiMdBlock
+import uniffi.gateterm_cloud_ffi.FfiMdLinkKind
 import uniffi.gateterm_cloud_ffi.FfiMdRun
+import uniffi.gateterm_cloud_ffi.parseFileLinkTarget
 import uniffi.gateterm_cloud_ffi.parseMarkdown
 
 class ChatMarkdownTest {
@@ -81,17 +84,17 @@ class ChatMarkdownTest {
     fun buildAnnotatedStringStylesInlineRunsAndBlocksUnsafeLinks() {
         val palette = AppearanceCodec.default(true).uiPalette()
         val runs = listOf(
-            FfiMdRun("bold", bold = true, italic = false, strikethrough = false, code = false, link = null),
-            FfiMdRun(" ", bold = false, italic = false, strikethrough = false, code = false, link = null),
-            FfiMdRun("both", bold = true, italic = true, strikethrough = false, code = false, link = null),
-            FfiMdRun(" ", bold = false, italic = false, strikethrough = false, code = false, link = null),
-            FfiMdRun("del", bold = false, italic = false, strikethrough = true, code = false, link = null),
-            FfiMdRun(" ", bold = false, italic = false, strikethrough = false, code = false, link = null),
-            FfiMdRun("code()", bold = false, italic = false, strikethrough = false, code = true, link = null),
-            FfiMdRun(" ", bold = false, italic = false, strikethrough = false, code = false, link = null),
-            FfiMdRun("safe", bold = false, italic = false, strikethrough = false, code = false, link = "https://example.com"),
-            FfiMdRun(" ", bold = false, italic = false, strikethrough = false, code = false, link = null),
-            FfiMdRun("evil", bold = false, italic = false, strikethrough = false, code = false, link = "javascript:alert(1)"),
+            FfiMdRun("bold", bold = true, italic = false, strikethrough = false, code = false, link = null, linkKind = FfiMdLinkKind.NONE),
+            FfiMdRun(" ", bold = false, italic = false, strikethrough = false, code = false, link = null, linkKind = FfiMdLinkKind.NONE),
+            FfiMdRun("both", bold = true, italic = true, strikethrough = false, code = false, link = null, linkKind = FfiMdLinkKind.NONE),
+            FfiMdRun(" ", bold = false, italic = false, strikethrough = false, code = false, link = null, linkKind = FfiMdLinkKind.NONE),
+            FfiMdRun("del", bold = false, italic = false, strikethrough = true, code = false, link = null, linkKind = FfiMdLinkKind.NONE),
+            FfiMdRun(" ", bold = false, italic = false, strikethrough = false, code = false, link = null, linkKind = FfiMdLinkKind.NONE),
+            FfiMdRun("code()", bold = false, italic = false, strikethrough = false, code = true, link = null, linkKind = FfiMdLinkKind.NONE),
+            FfiMdRun(" ", bold = false, italic = false, strikethrough = false, code = false, link = null, linkKind = FfiMdLinkKind.NONE),
+            FfiMdRun("safe", bold = false, italic = false, strikethrough = false, code = false, link = "https://example.com", linkKind = FfiMdLinkKind.EXTERNAL),
+            FfiMdRun(" ", bold = false, italic = false, strikethrough = false, code = false, link = null, linkKind = FfiMdLinkKind.NONE),
+            FfiMdRun("evil", bold = false, italic = false, strikethrough = false, code = false, link = "javascript:alert(1)", linkKind = FfiMdLinkKind.EXTERNAL),
         )
 
         val annotated = buildMarkdownAnnotatedString(runs, palette, 13.sp)
@@ -201,5 +204,117 @@ class ChatMarkdownTest {
         val flatList = flattenDeepBlocks(listDoc.root, listDoc, inheritedStrikeThrough = false)
         assertEquals(40, flatList.size)
         assertEquals("item 39", (listDoc.blocks[flatList[39].first] as FfiMdBlock.Paragraph).runs.joinToString("") { it.text })
+    }
+
+    @Test
+    fun localFileLinksDispatchOnOpenFileWhileExternalLinksUseUrlAnnotation() {
+        val palette = AppearanceCodec.default(true).uiPalette()
+        val md = "[design](./docs/design.md#L10-L20) and [web](https://example.com/docs) and [abs](file:///tmp/app.rs:42)"
+        val doc = parseMarkdown(md)
+        val para = doc.blocks[doc.root.single().toInt()] as FfiMdBlock.Paragraph
+
+        val designRun = para.runs.first { it.text == "design" }
+        assertEquals(FfiMdLinkKind.LOCAL_FILE, designRun.linkKind)
+        assertEquals("./docs/design.md#L10-L20", designRun.link)
+
+        val webRun = para.runs.first { it.text == "web" }
+        assertEquals(FfiMdLinkKind.EXTERNAL, webRun.linkKind)
+        assertEquals("https://example.com/docs", webRun.link)
+
+        val absRun = para.runs.first { it.text == "abs" }
+        assertEquals(FfiMdLinkKind.LOCAL_FILE, absRun.linkKind)
+        assertEquals("file:///tmp/app.rs:42", absRun.link)
+
+        val opened = mutableListOf<FileViewerRequest>()
+        val annotated = buildMarkdownAnnotatedString(
+            runs = para.runs,
+            palette = palette,
+            baseSize = 13.sp,
+            baseCwd = "/repo",
+            baseFile = "/repo/README.md",
+            onOpenFile = { opened.add(it) },
+        )
+
+        val links = annotated.getLinkAnnotations(0, annotated.length)
+        assertEquals(3, links.size)
+
+        // First link: LOCAL_FILE -> LinkAnnotation.Clickable (not LinkAnnotation.Url / UriHandler)
+        val first = links[0].item
+        assertTrue("LOCAL_FILE must use LinkAnnotation.Clickable", first is LinkAnnotation.Clickable)
+        (first as LinkAnnotation.Clickable).linkInteractionListener?.onClick(first)
+        assertEquals(1, opened.size)
+        assertEquals(
+            FileViewerRequest(
+                rawPath = "./docs/design.md",
+                baseCwd = "/repo",
+                baseFile = "/repo/README.md",
+                lineStart = 10,
+                lineEnd = 20,
+            ),
+            opened[0],
+        )
+
+        // Second link: EXTERNAL -> LinkAnnotation.Url (dispatches via UriHandler, not onOpenFile)
+        val second = links[1].item
+        assertTrue("EXTERNAL must use LinkAnnotation.Url", second is LinkAnnotation.Url)
+        assertEquals("https://example.com/docs", (second as LinkAnnotation.Url).url)
+
+        // Third link: file:/// URI with :42 line anchor -> LinkAnnotation.Clickable
+        val third = links[2].item
+        assertTrue(third is LinkAnnotation.Clickable)
+        (third as LinkAnnotation.Clickable).linkInteractionListener?.onClick(third)
+        assertEquals(2, opened.size)
+        assertEquals(
+            FileViewerRequest(
+                rawPath = "file:///tmp/app.rs",
+                baseCwd = "/repo",
+                baseFile = "/repo/README.md",
+                lineStart = 42,
+                lineEnd = null,
+            ),
+            opened[1],
+        )
+    }
+
+    @Test
+    fun standaloneLocalImagesParseAsImageBlocksWhileExternalImagesRemainTextRuns() {
+        val md = """
+            ![Architecture](./assets/arch.png)
+
+            ![RemoteBanner](https://example.com/banner.png)
+
+            Inline ![shot](./inline.png) inside text.
+        """.trimIndent()
+        val doc = parseMarkdown(md)
+        val rootBlocks = doc.root.map { doc.blocks[it.toInt()] }
+
+        assertEquals(3, rootBlocks.size)
+
+        val localImg = rootBlocks[0] as FfiMdBlock.Image
+        assertEquals("Architecture", localImg.alt)
+        assertEquals("./assets/arch.png", localImg.src)
+
+        // External image MUST NOT become FfiMdBlock.Image (never auto-fetched)
+        assertTrue("external image must stay Paragraph run", rootBlocks[1] is FfiMdBlock.Paragraph)
+        val extRuns = (rootBlocks[1] as FfiMdBlock.Paragraph).runs
+        assertTrue(
+            extRuns.any {
+                it.link == "https://example.com/banner.png" && it.linkKind == FfiMdLinkKind.EXTERNAL
+            },
+        )
+
+        // Inline local image in paragraph stays clickable LOCAL_FILE run
+        val inlinePara = rootBlocks[2] as FfiMdBlock.Paragraph
+        assertTrue(
+            inlinePara.runs.any {
+                it.link == "./inline.png" && it.linkKind == FfiMdLinkKind.LOCAL_FILE
+            },
+        )
+
+        // FFI parseFileLinkTarget works cleanly for POSIX and Windows paths
+        val target = parseFileLinkTarget("""C:\proj\src\lib.rs:15-22""")
+        assertEquals("""C:\proj\src\lib.rs""", target.rawPath)
+        assertEquals(15u, target.lineStart)
+        assertEquals(22u, target.lineEnd)
     }
 }

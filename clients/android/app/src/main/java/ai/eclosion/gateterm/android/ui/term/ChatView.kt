@@ -68,6 +68,7 @@ import ai.eclosion.gateterm.android.agent.ChatRole
 import ai.eclosion.gateterm.android.agent.userPromptTextBlocks
 import ai.eclosion.gateterm.android.appearance.UiPalette
 import ai.eclosion.gateterm.android.appearance.uiPalette
+import ai.eclosion.gateterm.android.files.FileViewerRequest
 import ai.eclosion.gateterm.android.ui.connections.ChatNotice
 import ai.eclosion.gateterm.android.ui.connections.ChatUiState
 import ai.eclosion.gateterm.android.ui.theme.LocalTermAppearance
@@ -92,6 +93,10 @@ fun ChatView(
     onLoadOlder: () -> Unit = {},
     userOnly: Boolean = false,
     onUserOnlyChange: (Boolean) -> Unit = {},
+    baseCwd: String? = null,
+    imageScope: String = "",
+    onOpenFile: ((FileViewerRequest) -> Unit)? = null,
+    loadLocalImage: (suspend (String) -> ByteArray?)? = null,
 ) {
     val palette = LocalTermAppearance.current.uiPalette()
     val bg = palette.background.toOpaqueColor()
@@ -123,6 +128,10 @@ fun ChatView(
                         userOnly = userOnly,
                         onUserOnlyChange = onUserOnlyChange,
                         palette = palette,
+                        baseCwd = baseCwd,
+                        imageScope = imageScope,
+                        onOpenFile = onOpenFile,
+                        loadLocalImage = loadLocalImage,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
@@ -138,6 +147,10 @@ private fun Messages(
     userOnly: Boolean,
     onUserOnlyChange: (Boolean) -> Unit,
     palette: UiPalette,
+    baseCwd: String?,
+    imageScope: String,
+    onOpenFile: ((FileViewerRequest) -> Unit)?,
+    loadLocalImage: (suspend (String) -> ByteArray?)?,
     modifier: Modifier,
 ) {
     val messages = chat.messages
@@ -298,6 +311,10 @@ private fun Messages(
                         message = message,
                         palette = palette,
                         highlighted = highlightedId == message.id,
+                        baseCwd = baseCwd,
+                        imageScope = imageScope,
+                        onOpenFile = onOpenFile,
+                        loadLocalImage = loadLocalImage,
                     )
                 }
             }
@@ -460,6 +477,10 @@ private fun MessageRow(
     message: ChatMessage,
     palette: UiPalette,
     highlighted: Boolean,
+    baseCwd: String?,
+    imageScope: String,
+    onOpenFile: ((FileViewerRequest) -> Unit)?,
+    loadLocalImage: (suspend (String) -> ByteArray?)?,
 ) {
     val stripe = when (message.role) {
         ChatRole.User -> UserStripe
@@ -492,7 +513,16 @@ private fun MessageRow(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             message.blocks.forEachIndexed { i, block ->
-                BlockView(block, message.role, "${message.id}#$i", palette)
+                BlockView(
+                    block = block,
+                    role = message.role,
+                    stateKey = "${message.id}#$i",
+                    palette = palette,
+                    baseCwd = baseCwd,
+                    imageScope = imageScope,
+                    onOpenFile = onOpenFile,
+                    loadLocalImage = loadLocalImage,
+                )
             }
         }
     }
@@ -504,11 +534,22 @@ private fun BlockView(
     role: ChatRole,
     stateKey: String,
     palette: UiPalette,
+    baseCwd: String?,
+    imageScope: String,
+    onOpenFile: ((FileViewerRequest) -> Unit)?,
+    loadLocalImage: (suspend (String) -> ByteArray?)?,
 ) {
     when (block) {
         is ChatBlock.Text -> {
             if (role == ChatRole.Assistant) {
-                ChatMarkdown(block.text, palette)
+                ChatMarkdown(
+                    text = block.text,
+                    palette = palette,
+                    baseCwd = baseCwd,
+                    imageScope = imageScope,
+                    onOpenFile = onOpenFile,
+                    loadLocalImage = loadLocalImage,
+                )
             } else {
                 SelectionContainer {
                     Text(

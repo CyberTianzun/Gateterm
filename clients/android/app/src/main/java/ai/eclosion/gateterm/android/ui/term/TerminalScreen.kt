@@ -81,6 +81,9 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import ai.eclosion.gateterm.android.R
 import ai.eclosion.gateterm.android.appearance.TermAppearance
 import ai.eclosion.gateterm.android.appearance.TermFontLoader
+import ai.eclosion.gateterm.android.appearance.uiPalette
+import ai.eclosion.gateterm.android.files.FileViewerRequest
+import ai.eclosion.gateterm.android.files.RemoteFilesClient
 import ai.eclosion.gateterm.android.term.AgentKeyLayout
 import ai.eclosion.gateterm.android.term.AlacrittyTerm
 import ai.eclosion.gateterm.android.term.KeyModifiers
@@ -99,14 +102,17 @@ import ai.eclosion.gateterm.android.term.TwoFingerMode
 import ai.eclosion.gateterm.android.ui.components.AgentBrandIcon
 import ai.eclosion.gateterm.android.ui.components.AppBarTitle
 import ai.eclosion.gateterm.android.ui.connections.ChatUiState
+import ai.eclosion.gateterm.android.ui.files.FileViewerSheet
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal const val TOP_BAR_AUTO_HIDE_MS = 3000L
 private val TOP_BAR_REVEAL_ZONE = 48.dp
@@ -147,6 +153,10 @@ fun TerminalScreen(
     chatAvailable: Boolean,
     onToggleChat: () -> Unit,
     onLoadOlderChat: () -> Unit,
+    origin: String = "",
+    token: String = "",
+    sessionCwd: String? = null,
+    chatCwd: String? = sessionCwd,
 ) {
     var ctrl by remember(activeId) { mutableStateOf(false) }
     var alt by remember(activeId) { mutableStateOf(false) }
@@ -156,6 +166,7 @@ fun TerminalScreen(
     var topBarHeightPx by remember { mutableIntStateOf(0) }
     var topMenuExpanded by remember(activeId) { mutableStateOf(false) }
     var chatUserOnly by remember(activeId, chatOpen) { mutableStateOf(false) }
+    var activeFileRequest by remember(activeId) { mutableStateOf<FileViewerRequest?>(null) }
     var actionMenuOpen by remember(activeId) { mutableStateOf(false) }
     var menuAnchorCell by remember(activeId) { mutableStateOf<Pair<Int, Int>?>(null) }
     var menuSize by remember { mutableStateOf(IntSize.Zero) }
@@ -244,6 +255,34 @@ fun TerminalScreen(
     fun dismissSelectionMenu() {
         actionMenuOpen = false
         menuAnchorCell = null
+    }
+    val canFetchRemoteFiles = origin.isNotBlank() && token.isNotBlank()
+    val chatImageLoader: (suspend (String) -> ByteArray?)? = remember(origin, token, chatCwd, canFetchRemoteFiles) {
+        if (!canFetchRemoteFiles) {
+            null
+        } else {
+            { rawPath ->
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        RemoteFilesClient.shared.fetchContent(
+                            origin = origin,
+                            token = token,
+                            request = FileViewerRequest(rawPath = rawPath, baseCwd = chatCwd),
+                        ).bytes
+                    }.getOrNull()
+                }
+            }
+        }
+    }
+    fun openFileViewer(req: FileViewerRequest) {
+        if (!canFetchRemoteFiles) return
+        stopInertia()
+        dismissSelectionMenu()
+        releaseKeyboard()
+        termView?.windowToken?.let {
+            context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(it, 0)
+        }
+        activeFileRequest = req
     }
     fun toggleChat() {
         if (!chatOpen) {
@@ -391,6 +430,10 @@ fun TerminalScreen(
                         onLoadOlder = onLoadOlderChat,
                         userOnly = chatUserOnly,
                         onUserOnlyChange = { chatUserOnly = it },
+                        baseCwd = chatCwd,
+                        imageScope = origin,
+                        onOpenFile = if (canFetchRemoteFiles) ::openFileViewer else null,
+                        loadLocalImage = chatImageLoader,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
@@ -832,7 +875,22 @@ fun TerminalScreen(
                                         onSelection(TermSelection(b.first, lineRow, b.second, lineRow))
                                     },
                                     onOpenLink = {
-                                        TerminalView.openHyperlinkAt(context, term, linkCell.first, linkCell.second)
+                                        TerminalView.openHyperlinkAt(
+                                            context = context,
+                                            term = term,
+                                            col = linkCell.first,
+                                            row = linkCell.second,
+                                            onOpenFile = if (canFetchRemoteFiles) {
+                                                { fileUrl ->
+                                                    openFileViewer(
+                                                        FileViewerRequest.fromTarget(
+                                                            rawLink = fileUrl,
+                                                            baseCwd = sessionCwd,
+                                                        ),
+                                                    )
+                                                }
+                                            } else null,
+                                        )
                                         dismissSelectionMenu()
                                         onSelection(null)
                                     },
@@ -912,6 +970,17 @@ fun TerminalScreen(
                 )
             }
         }
+    }
+
+    val fileRequest = activeFileRequest
+    if (fileRequest != null && canFetchRemoteFiles) {
+        FileViewerSheet(
+            request = fileRequest,
+            origin = origin,
+            token = token,
+            palette = appearance.uiPalette(),
+            onDismiss = { activeFileRequest = null },
+        )
     }
 }
 
