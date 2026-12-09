@@ -94,19 +94,19 @@ pub(crate) fn parse_file_uri_for_os(uri: &str, is_windows: bool) -> Result<Strin
         return Err(FileError::RemoteHostRejected);
     }
 
-    let bytes = decoded.as_bytes();
-    if bytes.len() >= 4
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes[2] == b':'
-        && (bytes[3] == b'/' || bytes[3] == b'\\')
-    {
-        let stripped = &decoded[1..];
-        return if is_windows {
-            Ok(stripped.replace('/', "\\"))
-        } else {
-            Ok(stripped.to_string())
-        };
+    if is_windows {
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 4
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && (bytes[3] == b'/' || bytes[3] == b'\\')
+        {
+            return Ok(decoded[1..].replace('/', "\\"));
+        }
+        return Err(FileError::InvalidPath(
+            "Windows file:// URI must include a drive prefix".into(),
+        ));
     }
 
     Ok(decoded)
@@ -168,6 +168,11 @@ fn check_windows_prefix(path: &Path) -> Result<(), FileError> {
                 }
             }
         }
+    }
+    if path.has_root() && !path.is_absolute() {
+        return Err(FileError::InvalidPath(
+            "root-relative paths without a drive prefix are not supported".into(),
+        ));
     }
     Ok(())
 }
@@ -258,7 +263,8 @@ pub fn resolve_file_path(
     }
     validate_no_control_chars(raw_path)?;
 
-    let candidate = if is_file_uri(raw_path) {
+    let is_uri = is_file_uri(raw_path);
+    let candidate = if is_uri {
         PathBuf::from(parse_file_uri_for_os(raw_path, cfg!(windows))?)
     } else {
         expand_tilde_str(raw_path)?
@@ -268,6 +274,10 @@ pub fn resolve_file_path(
 
     let target = if candidate.is_absolute() {
         candidate
+    } else if is_uri {
+        return Err(FileError::InvalidPath(
+            "file:// URI must resolve to an absolute path".into(),
+        ));
     } else {
         let base_dir = resolve_base_dir(cwd, base_file)?;
         join_relative_to_canonical_base(&base_dir, &candidate)
@@ -320,6 +330,7 @@ pub fn scope_root_for_preview(
         };
         if let Some(cwd_path) = cwd_path
             && check_windows_prefix(&cwd_path).is_ok()
+            && cwd_path.is_absolute()
             && let Ok(canonical_cwd) = std::fs::canonicalize(&cwd_path)
             && canonical_cwd.is_dir()
             && canonical_cwd.parent().is_some()
@@ -425,6 +436,29 @@ mod tests {
                 resolve_file_path("C:relative.txt", None, None, &cfg),
                 Err(FileError::InvalidPath(_))
             ));
+            // Drive-less file:// URIs and raw root-relative paths must fail with InvalidPath
+            // and never fall back to resolve_base_dir or join onto cwd.
+            let dir_str = dir.path().to_str().unwrap();
+            assert!(matches!(
+                resolve_file_path("file:///etc/passwd", None, None, &cfg),
+                Err(FileError::InvalidPath(_))
+            ));
+            assert!(matches!(
+                resolve_file_path("file:///etc/passwd", Some(dir_str), None, &cfg),
+                Err(FileError::InvalidPath(_))
+            ));
+            assert!(matches!(
+                resolve_file_path("/Windows/win.ini", None, None, &cfg),
+                Err(FileError::InvalidPath(_))
+            ));
+            assert!(matches!(
+                resolve_file_path("/Windows/win.ini", Some(dir_str), None, &cfg),
+                Err(FileError::InvalidPath(_))
+            ));
+            assert!(matches!(
+                resolve_file_path(r"\Windows\win.ini", Some(dir_str), None, &cfg),
+                Err(FileError::InvalidPath(_))
+            ));
         }
 
         // Raw local filesystem path containing `#` must NOT strip `#1/...`.
@@ -500,6 +534,20 @@ mod tests {
             parse_file_uri_for_os("file://LOCALHOST/home/u/a.md", false).unwrap(),
             "/home/u/a.md"
         );
+        // On POSIX, `/C:/...` must retain its leading `/` so it stays an absolute path.
+        assert_eq!(
+            parse_file_uri_for_os("file:///C:/foo/bar", false).unwrap(),
+            "/C:/foo/bar"
+        );
+        // On Windows, a file:// URI without a drive prefix must be rejected as InvalidPath.
+        assert!(matches!(
+            parse_file_uri_for_os("file:///etc/passwd", true),
+            Err(FileError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            parse_file_uri_for_os("file:///C:", true),
+            Err(FileError::InvalidPath(_))
+        ));
         assert!(matches!(
             parse_file_uri_for_os("FILE://evil.com/share/a.md", true),
             Err(FileError::RemoteHostRejected)
@@ -725,5 +773,19 @@ mod tests {
             scope_root_for_preview(&canonical_doc, Some(doc.to_str().unwrap()));
         assert_eq!(scope_file_cwd, canonical_doc.parent().unwrap());
         assert!(guard_file_cwd.is_none());
+
+        // Guardrail 4: relative cwd (e.g. "." or "..") must NOT resolve against the server
+        // process's own working directory to widen scope_root; it must fall back to parent dir.
+        let proc_cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let nested_in_proc_cwd = proc_cwd.join("nested").join("report.html");
+        let (scope_rel_dot, guard_rel_dot) =
+            scope_root_for_preview(&nested_in_proc_cwd, Some("."));
+        assert_eq!(scope_rel_dot, proc_cwd.join("nested"));
+        assert!(guard_rel_dot.is_none());
+
+        let (scope_rel_dotdot, guard_rel_dotdot) =
+            scope_root_for_preview(&nested_in_proc_cwd, Some(".."));
+        assert_eq!(scope_rel_dotdot, proc_cwd.join("nested"));
+        assert!(guard_rel_dotdot.is_none());
     }
 }
