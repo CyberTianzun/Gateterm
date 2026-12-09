@@ -1,12 +1,12 @@
 import { Lexer, type Token, type Tokens } from "marked";
 import { writeClipboard } from "./clipboard";
+import { classifyLink, parseFileLinkTarget, type FileLinkTarget, type MdLinkKind } from "./files";
 
 const MAX_DEPTH = 16;
 const MAX_INLINE_DEPTH = 32;
-const ALLOWED_URL_RE = /^(https?:\/\/|mailto:)/i;
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const COPY_FEEDBACK_MS = 1500;
 
+export type { MdLinkKind };
 export type MdAlign = "none" | "left" | "center" | "right";
 
 export interface MdRun {
@@ -16,6 +16,7 @@ export interface MdRun {
   strikethrough: boolean;
   code: boolean;
   link: string | null;
+  linkKind: MdLinkKind;
 }
 
 export interface MdListItem {
@@ -30,6 +31,7 @@ export interface MdTableCell {
 export type MdBlock =
   | { kind: "heading"; level: number; runs: MdRun[] }
   | { kind: "paragraph"; runs: MdRun[] }
+  | { kind: "image"; alt: string; src: string }
   | { kind: "code"; lang: string | null; code: string }
   | { kind: "blockquote"; children: MdBlock[] }
   | { kind: "list"; ordered: boolean; start: number; items: MdListItem[] }
@@ -40,6 +42,16 @@ export interface RenderMarkdownOptions {
   copyLabel?: string;
   copiedLabel?: string;
   onCopy?: (code: string) => void | boolean | Promise<void | boolean>;
+  onOpenFile?: (target: FileLinkTarget) => void;
+  loadLocalImage?: (src: string) => Promise<string | null>;
+}
+
+interface ResolvedRenderOptions {
+  copyLabel: string;
+  copiedLabel: string;
+  onCopy: (code: string) => void | boolean | Promise<void | boolean>;
+  onOpenFile?: (target: FileLinkTarget) => void;
+  loadLocalImage?: (src: string) => Promise<string | null>;
 }
 
 interface InlineStyle {
@@ -47,6 +59,8 @@ interface InlineStyle {
   italic: boolean;
   strikethrough: boolean;
   link: string | null;
+  linkKind: MdLinkKind;
+  inLink: boolean;
 }
 
 const PLAIN_STYLE: InlineStyle = {
@@ -54,16 +68,14 @@ const PLAIN_STYLE: InlineStyle = {
   italic: false,
   strikethrough: false,
   link: null,
+  linkKind: "none",
+  inLink: false,
 };
 
-/** Allow only http:, https:, and mailto: URLs without ASCII control characters. */
+/** Allow only http:, https:, and mailto: URLs without control characters. */
 export function sanitizeLinkUrl(raw: string | undefined): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return null;
-  const match = ALLOWED_URL_RE.exec(trimmed);
-  if (!match || trimmed.length <= match[0].length) return null;
-  return trimmed;
+  const classified = classifyLink(raw);
+  return classified?.kind === "external" ? classified.url : null;
 }
 
 function pushRun(runs: MdRun[], next: MdRun): void {
@@ -75,7 +87,8 @@ function pushRun(runs: MdRun[], next: MdRun): void {
     prev.italic === next.italic &&
     prev.strikethrough === next.strikethrough &&
     prev.code === next.code &&
-    prev.link === next.link
+    prev.link === next.link &&
+    prev.linkKind === next.linkKind
   ) {
     prev.text += next.text;
   } else {
@@ -99,11 +112,23 @@ function extractPlainText(tokens: Token[] | undefined, fallback: string, depth =
   return out || fallback;
 }
 
+function makeRun(text: string, style: InlineStyle, code: boolean, link = style.link, linkKind = style.linkKind): MdRun {
+  return {
+    text,
+    bold: style.bold,
+    italic: style.italic,
+    strikethrough: style.strikethrough,
+    code,
+    link,
+    linkKind,
+  };
+}
+
 function collectInlineRuns(tokens: Token[], style: InlineStyle, out: MdRun[], depth = 0): void {
   if (depth >= MAX_INLINE_DEPTH) {
     for (const tok of tokens) {
       const fallback = "text" in tok && typeof tok.text === "string" ? tok.text : tok.raw;
-      pushRun(out, { text: fallback, ...style, code: false });
+      pushRun(out, makeRun(fallback, style, false));
     }
     return;
   }
@@ -115,21 +140,21 @@ function collectInlineRuns(tokens: Token[], style: InlineStyle, out: MdRun[], de
         if (t.tokens && t.tokens.length > 0) {
           collectInlineRuns(t.tokens, style, out, depth + 1);
         } else {
-          pushRun(out, { text: t.text, ...style, code: false });
+          pushRun(out, makeRun(t.text, style, false));
         }
         break;
       }
       case "escape":
       case "html": {
-        pushRun(out, { text: (tok as Tokens.Escape | Tokens.HTML).text, ...style, code: false });
+        pushRun(out, makeRun((tok as Tokens.Escape | Tokens.HTML).text, style, false));
         break;
       }
       case "br": {
-        pushRun(out, { text: "\n", ...style, code: false });
+        pushRun(out, makeRun("\n", style, false));
         break;
       }
       case "codespan": {
-        pushRun(out, { text: (tok as Tokens.Codespan).text, ...style, code: true });
+        pushRun(out, makeRun((tok as Tokens.Codespan).text, style, true));
         break;
       }
       case "strong": {
@@ -146,21 +171,25 @@ function collectInlineRuns(tokens: Token[], style: InlineStyle, out: MdRun[], de
       }
       case "link": {
         const l = tok as Tokens.Link;
-        const link = sanitizeLinkUrl(l.href) ?? style.link;
+        const classified = classifyLink(l.href);
+        const link = classified ? classified.url : null;
+        const linkKind: MdLinkKind = classified ? classified.kind : "none";
+        const nextStyle: InlineStyle = { ...style, link, linkKind, inLink: true };
         if (l.tokens && l.tokens.length > 0) {
-          collectInlineRuns(l.tokens, { ...style, link }, out, depth + 1);
+          collectInlineRuns(l.tokens, nextStyle, out, depth + 1);
         } else {
-          pushRun(out, { text: l.text, ...style, code: false, link });
+          pushRun(out, makeRun(l.text, nextStyle, false));
         }
         break;
       }
       case "image": {
         const img = tok as Tokens.Image;
         const alt = extractPlainText(img.tokens, img.text);
-        const safeHref = sanitizeLinkUrl(img.href);
-        const label = alt || safeHref || "image";
-        const link = style.link ?? safeHref;
-        pushRun(out, { text: `[${label}]`, ...style, code: false, link });
+        const classified = classifyLink(img.href);
+        const label = alt || classified?.url || "image";
+        const link = style.inLink ? style.link : (classified?.url ?? null);
+        const linkKind: MdLinkKind = style.inLink ? style.linkKind : (classified?.kind ?? "none");
+        pushRun(out, makeRun(`[${label}]`, style, false, link, linkKind));
         break;
       }
       case "space":
@@ -170,9 +199,9 @@ function collectInlineRuns(tokens: Token[], style: InlineStyle, out: MdRun[], de
         if ("tokens" in tok && Array.isArray(tok.tokens) && tok.tokens.length > 0) {
           collectInlineRuns(tok.tokens, style, out, depth + 1);
         } else if ("text" in tok && typeof tok.text === "string") {
-          pushRun(out, { text: tok.text, ...style, code: false });
+          pushRun(out, makeRun(tok.text, style, false));
         } else if (tok.raw) {
-          pushRun(out, { text: tok.raw, ...style, code: false });
+          pushRun(out, makeRun(tok.raw, style, false));
         }
       }
     }
@@ -184,6 +213,69 @@ function flattenInline(tokens: Token[] | undefined): MdRun[] {
   const runs: MdRun[] = [];
   collectInlineRuns(tokens, PLAIN_STYLE, runs);
   return runs;
+}
+
+/**
+ * Promotes a paragraph containing solely a single local-file image (optionally
+ * surrounded by whitespace) into an independent `MdBlock` of kind `"image"`,
+ * matching `crates/client-core/src/markdown.rs`. External `http(s)://` images
+ * are NEVER promoted so they are never auto-fetched.
+ */
+function findStandaloneLocalImage(tokens: Token[] | undefined): { alt: string; src: string } | null {
+  if (!tokens || tokens.length === 0) return null;
+  let found: { alt: string; src: string } | null = null;
+
+  const visit = (list: Token[], depth: number): boolean => {
+    if (depth >= MAX_INLINE_DEPTH) return false;
+    for (const tok of list) {
+      switch (tok.type) {
+        case "space":
+        case "checkbox":
+          continue;
+        case "text": {
+          const t = tok as Tokens.Text;
+          if (t.tokens && t.tokens.length > 0) {
+            if (!visit(t.tokens, depth + 1)) return false;
+          } else if (t.text.trim().length > 0) {
+            return false;
+          }
+          break;
+        }
+        case "strong":
+        case "em":
+        case "del": {
+          const inner = (tok as Tokens.Strong | Tokens.Em | Tokens.Del).tokens ?? [];
+          if (!visit(inner, depth + 1)) return false;
+          break;
+        }
+        case "image": {
+          if (found !== null) return false;
+          const img = tok as Tokens.Image;
+          const classified = classifyLink(img.href);
+          if (!classified || classified.kind !== "local-file") return false;
+          found = {
+            alt: extractPlainText(img.tokens, img.text),
+            src: classified.url,
+          };
+          break;
+        }
+        default:
+          return false;
+      }
+    }
+    return true;
+  };
+
+  return visit(tokens, 0) ? found : null;
+}
+
+function buildParagraphOrImageBlock(tokens: Token[] | undefined): MdBlock | null {
+  const standalone = findStandaloneLocalImage(tokens);
+  if (standalone) {
+    return { kind: "image", alt: standalone.alt, src: standalone.src };
+  }
+  const runs = flattenInline(tokens);
+  return runs.length > 0 ? { kind: "paragraph", runs } : null;
 }
 
 function mapAlign(align: "left" | "center" | "right" | null): MdAlign {
@@ -207,7 +299,8 @@ function parseLeafBlock(tok: Token, out: MdBlock[]): boolean {
     }
     case "paragraph": {
       const p = tok as Tokens.Paragraph;
-      out.push({ kind: "paragraph", runs: flattenInline(p.tokens) });
+      const block = buildParagraphOrImageBlock(p.tokens);
+      if (block) out.push(block);
       return true;
     }
     case "code": {
@@ -219,7 +312,7 @@ function parseLeafBlock(tok: Token, out: MdBlock[]): boolean {
     case "html": {
       const rawText = (tok as Tokens.HTML).text.replace(/\n+$/, "");
       if (rawText.length > 0) {
-        out.push({ kind: "paragraph", runs: [{ text: rawText, ...PLAIN_STYLE, code: false }] });
+        out.push({ kind: "paragraph", runs: [makeRun(rawText, PLAIN_STYLE, false)] });
       }
       return true;
     }
@@ -275,8 +368,8 @@ function flattenDeepTokens(tokens: Token[], out: MdBlock[]): void {
     }
     if (parseLeafBlock(tok, out)) continue;
     if (isInlineToken(tok)) {
-      const runs = flattenInline([tok]);
-      if (runs.length > 0) out.push({ kind: "paragraph", runs });
+      const block = buildParagraphOrImageBlock([tok]);
+      if (block) out.push(block);
     }
   }
 }
@@ -287,9 +380,9 @@ function parseListItem(item: Tokens.ListItem, depth: number): MdListItem {
 
   const flushInline = () => {
     if (pendingInline.length === 0) return;
-    const runs = flattenInline(pendingInline);
+    const block = buildParagraphOrImageBlock(pendingInline);
     pendingInline = [];
-    if (runs.length > 0) children.push({ kind: "paragraph", runs });
+    if (block) children.push(block);
   };
 
   for (const tok of item.tokens) {
@@ -341,8 +434,8 @@ function parseBlockTokens(tokens: Token[], depth: number, out: MdBlock[]): void 
     }
 
     if (isInlineToken(tok)) {
-      const runs = flattenInline([tok]);
-      if (runs.length > 0) out.push({ kind: "paragraph", runs });
+      const block = buildParagraphOrImageBlock([tok]);
+      if (block) out.push(block);
     }
   }
 }
@@ -368,20 +461,45 @@ function appendTextWithBreaks(parent: Node, text: string): void {
   }
 }
 
-function appendRuns(parent: Node, runs: MdRun[]): void {
-  let currentHref: string | null = null;
+function setSingleChild(container: HTMLElement, child: Node): void {
+  if (typeof container.replaceChildren === "function") {
+    container.replaceChildren(child);
+  } else {
+    container.textContent = "";
+    container.appendChild(child);
+  }
+}
+
+function appendRuns(parent: Node, runs: MdRun[], opts: ResolvedRenderOptions): void {
+  let currentKey: string | null = null;
   let currentAnchor: HTMLAnchorElement | null = null;
 
   for (const run of runs) {
-    const safeHref = run.link ? sanitizeLinkUrl(run.link) : null;
-    if (safeHref !== currentHref) {
-      currentHref = safeHref;
-      if (safeHref) {
+    const classified = run.link ? classifyLink(run.link) : null;
+    const effectiveKind: MdLinkKind = classified ? classified.kind : "none";
+    const effectiveHref = classified ? classified.url : null;
+    const nextKey = effectiveHref ? `${effectiveKind}\0${effectiveHref}` : null;
+
+    if (nextKey !== currentKey) {
+      currentKey = nextKey;
+      if (effectiveHref && effectiveKind === "external") {
         currentAnchor = document.createElement("a");
         currentAnchor.className = "md-link";
-        currentAnchor.setAttribute("href", safeHref);
+        currentAnchor.setAttribute("href", effectiveHref);
         currentAnchor.setAttribute("target", "_blank");
         currentAnchor.setAttribute("rel", "noopener noreferrer");
+        parent.appendChild(currentAnchor);
+      } else if (effectiveHref && effectiveKind === "local-file") {
+        currentAnchor = document.createElement("a");
+        currentAnchor.className = "md-link md-file-link";
+        currentAnchor.setAttribute("href", "#");
+        currentAnchor.setAttribute("data-file-target", effectiveHref);
+        currentAnchor.title = effectiveHref;
+        const targetHref = effectiveHref;
+        currentAnchor.addEventListener("click", (ev) => {
+          ev.preventDefault();
+          opts.onOpenFile?.(parseFileLinkTarget(targetHref));
+        });
         parent.appendChild(currentAnchor);
       } else {
         currentAnchor = null;
@@ -414,7 +532,68 @@ function appendRuns(parent: Node, runs: MdRun[]): void {
   }
 }
 
-function renderCodeBlock(block: Extract<MdBlock, { kind: "code" }>, opts: Required<RenderMarkdownOptions>): HTMLElement {
+function renderImageBlock(block: Extract<MdBlock, { kind: "image" }>, opts: ResolvedRenderOptions): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "md-img-wrap";
+  const target = parseFileLinkTarget(block.src);
+  const altLabel = block.alt || block.src;
+
+  const showFallback = () => {
+    const link = document.createElement("a");
+    link.className = "md-link md-file-link md-img-fallback";
+    link.setAttribute("href", "#");
+    link.setAttribute("data-file-target", block.src);
+    link.title = block.src;
+    link.textContent = `[${altLabel}]`;
+    link.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      opts.onOpenFile?.(target);
+    });
+    setSingleChild(wrap, link);
+  };
+
+  showFallback();
+
+  if (opts.loadLocalImage) {
+    wrap.classList.add("is-loading");
+    void Promise.resolve(opts.loadLocalImage(block.src))
+      .then((blobUrl) => {
+        wrap.classList.remove("is-loading");
+        // Strictly allow only blob: URLs produced by the authenticated local image loader.
+        if (!blobUrl || !blobUrl.startsWith("blob:")) {
+          return;
+        }
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "md-img-btn";
+        btn.title = block.src;
+        btn.setAttribute("aria-label", altLabel);
+        btn.addEventListener("click", () => {
+          opts.onOpenFile?.(target);
+        });
+
+        const img = document.createElement("img");
+        img.className = "md-img";
+        img.src = blobUrl;
+        img.alt = altLabel;
+        img.decoding = "async";
+        img.addEventListener("error", () => {
+          showFallback();
+        });
+
+        btn.appendChild(img);
+        setSingleChild(wrap, btn);
+      })
+      .catch(() => {
+        wrap.classList.remove("is-loading");
+        showFallback();
+      });
+  }
+
+  return wrap;
+}
+
+function renderCodeBlock(block: Extract<MdBlock, { kind: "code" }>, opts: ResolvedRenderOptions): HTMLElement {
   const wrap = document.createElement("div");
   wrap.className = "md-pre";
 
@@ -455,7 +634,7 @@ function renderCodeBlock(block: Extract<MdBlock, { kind: "code" }>, opts: Requir
   return wrap;
 }
 
-function renderTable(block: Extract<MdBlock, { kind: "table" }>): HTMLElement {
+function renderTable(block: Extract<MdBlock, { kind: "table" }>, opts: ResolvedRenderOptions): HTMLElement {
   const wrap = document.createElement("div");
   wrap.className = "md-table-wrap";
   const table = document.createElement("table");
@@ -468,7 +647,7 @@ function renderTable(block: Extract<MdBlock, { kind: "table" }>): HTMLElement {
     th.className = "md-th";
     const align = block.alignments[idx];
     if (align && align !== "none") th.style.textAlign = align;
-    appendRuns(th, cell.runs);
+    appendRuns(th, cell.runs, opts);
     headRow.appendChild(th);
   });
   thead.appendChild(headRow);
@@ -483,7 +662,7 @@ function renderTable(block: Extract<MdBlock, { kind: "table" }>): HTMLElement {
         td.className = "md-td";
         const align = block.alignments[idx];
         if (align && align !== "none") td.style.textAlign = align;
-        appendRuns(td, cell.runs);
+        appendRuns(td, cell.runs, opts);
         tr.appendChild(td);
       });
       tbody.appendChild(tr);
@@ -503,7 +682,7 @@ function renderTaskMarker(checked: boolean): HTMLSpanElement {
   return box;
 }
 
-function renderBlocks(blocks: MdBlock[], parent: Node, opts: Required<RenderMarkdownOptions>, depth = 0): void {
+function renderBlocks(blocks: MdBlock[], parent: Node, opts: ResolvedRenderOptions, depth = 0): void {
   for (const block of blocks) {
     switch (block.kind) {
       case "heading": {
@@ -515,15 +694,19 @@ function renderBlocks(blocks: MdBlock[], parent: Node, opts: Required<RenderMark
         mark.textContent = "#".repeat(level);
         mark.setAttribute("aria-hidden", "true");
         h.appendChild(mark);
-        appendRuns(h, block.runs);
+        appendRuns(h, block.runs, opts);
         parent.appendChild(h);
         break;
       }
       case "paragraph": {
         const p = document.createElement("p");
         p.className = "md-p";
-        appendRuns(p, block.runs);
+        appendRuns(p, block.runs, opts);
         parent.appendChild(p);
+        break;
+      }
+      case "image": {
+        parent.appendChild(renderImageBlock(block, opts));
         break;
       }
       case "code": {
@@ -567,7 +750,7 @@ function renderBlocks(blocks: MdBlock[], parent: Node, opts: Required<RenderMark
               const p = document.createElement("p");
               p.className = "md-p";
               p.appendChild(marker);
-              appendRuns(p, first.runs);
+              appendRuns(p, first.runs, opts);
               li.appendChild(p);
               renderBlocks(rest, li, opts, depth + 1);
             } else {
@@ -583,7 +766,7 @@ function renderBlocks(blocks: MdBlock[], parent: Node, opts: Required<RenderMark
         break;
       }
       case "table": {
-        parent.appendChild(renderTable(block));
+        parent.appendChild(renderTable(block, opts));
         break;
       }
       case "hr": {
@@ -601,10 +784,12 @@ export function renderMarkdown(text: string, options?: RenderMarkdownOptions): D
   const frag = document.createDocumentFragment();
   const blocks = parseMarkdown(text);
   if (blocks.length === 0) return frag;
-  const opts: Required<RenderMarkdownOptions> = {
+  const opts: ResolvedRenderOptions = {
     copyLabel: options?.copyLabel ?? "Copy",
     copiedLabel: options?.copiedLabel ?? "Copied",
     onCopy: options?.onCopy ?? writeClipboard,
+    onOpenFile: options?.onOpenFile,
+    loadLocalImage: options?.loadLocalImage,
   };
   renderBlocks(blocks, frag, opts);
   return frag;

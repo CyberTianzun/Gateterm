@@ -6,6 +6,7 @@ import {
   userPromptTextBlocks,
 } from "./chat";
 import { writeClipboard } from "./clipboard";
+import type { FileLinkTarget } from "./files";
 import { t } from "./i18n";
 import { createIcon } from "./icons";
 import { renderMarkdown } from "./markdown";
@@ -18,6 +19,8 @@ export interface RenderMessagesOptions {
   onToggleUserOnly?: () => void;
   onPickUserMessage?: (messageId: string) => void;
   jumpToId?: string | null;
+  onOpenFile?: (target: FileLinkTarget) => void;
+  loadLocalImage?: (src: string) => Promise<string | null>;
 }
 
 /** 构建聊天与历史预览共用的顶部「加载更早消息 / 已到开头」状态栏。 */
@@ -88,7 +91,11 @@ function excerpt(text: string): string {
   return text.split(/\r?\n/).find((line) => line.trim())?.trim().slice(0, 160) ?? "";
 }
 
-function blockNode(block: Block, role: Role): HTMLElement {
+function blockNode(
+  block: Block,
+  role: Role,
+  fileHandlers?: { onOpenFile?: (target: FileLinkTarget) => void; loadLocalImage?: (src: string) => Promise<string | null> },
+): HTMLElement {
   if (block.kind === "text") {
     const node = document.createElement("div");
     if (role === "assistant") {
@@ -98,6 +105,8 @@ function blockNode(block: Block, role: Role): HTMLElement {
           copyLabel: t("chat.copyCode"),
           copiedLabel: t("chat.copiedCode"),
           onCopy: writeClipboard,
+          onOpenFile: fileHandlers?.onOpenFile,
+          loadLocalImage: fileHandlers?.loadLocalImage,
         }),
       );
     } else {
@@ -251,7 +260,7 @@ export function renderMessages(
       row.className = `cmsg c-${message.role}`;
       row.dataset.messageId = message.id;
       message.blocks.forEach((block, index) => {
-        const node = blockNode(block, message.role);
+        const node = blockNode(block, message.role, options);
         if (node.tagName === "DETAILS") {
           const details = node as HTMLDetailsElement;
           const key = JSON.stringify([message.id, index, block.kind]);

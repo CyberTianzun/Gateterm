@@ -62,6 +62,19 @@ const ICONS = {
   close: [{ tag: "path", attrs: { d: "M18 6 6 18M6 6l12 12" } }],
   filter: [{ tag: "path", attrs: { d: "M3 5h18l-7 8v5l-4 2v-7L3 5z" } }],
   "arrow-up-right": [{ tag: "path", attrs: { d: "M7 17 17 7M7 7h10v10" } }],
+  "arrow-left": [{ tag: "path", attrs: { d: "M19 12H5m7-7-7 7 7 7" } }],
+  refresh: [
+    { tag: "path", attrs: { d: "M21 12a9 9 0 1 1-2.64-6.36L21 8" } },
+    { tag: "path", attrs: { d: "M21 3v5h-5" } },
+  ],
+  "zoom-in": [
+    { tag: "circle", attrs: { cx: "11", cy: "11", r: "7" } },
+    { tag: "path", attrs: { d: "m21 21-4.35-4.35M11 8v6M8 11h6" } },
+  ],
+  "zoom-out": [
+    { tag: "circle", attrs: { cx: "11", cy: "11", r: "7" } },
+    { tag: "path", attrs: { d: "m21 21-4.35-4.35M8 11h6" } },
+  ],
   check: [{ tag: "path", attrs: { d: "M20 6 9 17l-5-5" } }],
   "alert-triangle": [
     { tag: "path", attrs: { d: "m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" } },
