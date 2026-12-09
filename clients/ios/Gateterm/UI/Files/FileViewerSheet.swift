@@ -765,7 +765,7 @@ private struct HtmlPreviewWebView: UIViewRepresentable {
     let backgroundRgb: Int
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(origin: origin, ticket: ticket)
+        Coordinator()
     }
 
     func makeUIView(context: Context) -> WKWebView {
@@ -780,6 +780,8 @@ private struct HtmlPreviewWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
 
+        context.coordinator.origin = origin
+        context.coordinator.ticket = ticket
         context.coordinator.loadedUrl = url
         // Never attach Bearer Authorization headers to preview WebView requests.
         webView.load(URLRequest(url: url))
@@ -806,13 +808,11 @@ private struct HtmlPreviewWebView: UIViewRepresentable {
 
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
-        var origin: String
-        var ticket: String
+        var origin: String = ""
+        var ticket: String = ""
         var loadedUrl: URL?
 
-        nonisolated init(origin: String, ticket: String) {
-            self.origin = origin
-            self.ticket = ticket
+        nonisolated override init() {
             super.init()
         }
 
