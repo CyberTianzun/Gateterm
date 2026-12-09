@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use gateterm_client_core::clipboard::{ClipboardEvent, encode_osc5522_read_reply};
 use gateterm_client_core::graphics::ViewportImage;
+use gateterm_client_core::markdown::{MdLinkKind, classify_link};
 use gateterm_client_core::term::ClientTerm;
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, EntityInputHandler, FocusHandle,
@@ -32,6 +33,28 @@ use crate::gpui_tokio::Tokio;
 
 pub type InputCallback = Rc<dyn Fn(&[u8], &mut App)>;
 pub type ResizeCallback = Rc<dyn Fn(u16, u16, &mut App)>;
+pub type OpenFileLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalHyperlinkAction {
+    LocalFile(String),
+    External(String),
+}
+
+/// Routes a validated terminal OSC 8 hyperlink URI: `file:///` and `file://localhost/`
+/// open inside the remote file viewer modal, while `http://`, `https://`, and `mailto:`
+/// open in the system browser / mail client.
+pub fn classify_terminal_hyperlink(url: &str) -> Option<TerminalHyperlinkAction> {
+    match classify_link(url)? {
+        (MdLinkKind::External, ext) => Some(TerminalHyperlinkAction::External(ext)),
+        (MdLinkKind::LocalFile, uri)
+            if uri.len() >= 7 && uri[..7].eq_ignore_ascii_case("file://") =>
+        {
+            Some(TerminalHyperlinkAction::LocalFile(uri))
+        }
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridPoint {
@@ -80,6 +103,7 @@ pub struct TerminalView {
 
     on_input: Option<InputCallback>,
     on_resize: Option<ResizeCallback>,
+    on_open_file_link: Option<OpenFileLinkCallback>,
     http_client: Option<GateHttpClient>,
 }
 
@@ -127,6 +151,7 @@ impl TerminalView {
             row_shape_cache: Rc::new(RefCell::new(super::element::RowShapeCache::default())),
             on_input: None,
             on_resize: None,
+            on_open_file_link: None,
             http_client: None,
         }
     }
@@ -145,6 +170,11 @@ impl TerminalView {
     ) -> Self {
         self.on_input = Some(on_input);
         self.on_resize = Some(on_resize);
+        self
+    }
+
+    pub fn with_open_file_link(mut self, on_open_file_link: OpenFileLinkCallback) -> Self {
+        self.on_open_file_link = Some(on_open_file_link);
         self
     }
 
@@ -769,7 +799,17 @@ impl TerminalView {
             && pt.row >= 0
             && let Some(url) = self.term.hyperlink_at(pt.col as usize, pt.row as usize)
         {
-            cx.open_url(&url);
+            match classify_terminal_hyperlink(&url) {
+                Some(TerminalHyperlinkAction::LocalFile(file_uri)) => {
+                    if let Some(cb) = self.on_open_file_link.clone() {
+                        cb(file_uri, window, cx);
+                    }
+                }
+                Some(TerminalHyperlinkAction::External(ext_url)) => {
+                    let _ = open::that_detached(&ext_url);
+                }
+                None => {}
+            }
             return;
         }
 
@@ -1362,5 +1402,35 @@ mod tests {
             view.force_send_resize(cx);
         });
         assert_eq!(*requests.borrow(), vec![(80, 24), (80, 24)]);
+    }
+
+    #[test]
+    fn terminal_hyperlink_routing_separates_local_file_uris_from_external_urls() {
+        assert_eq!(
+            classify_terminal_hyperlink("file:///home/dev/report.html"),
+            Some(TerminalHyperlinkAction::LocalFile(
+                "file:///home/dev/report.html".into()
+            ))
+        );
+        assert_eq!(
+            classify_terminal_hyperlink("file://localhost/C:/repo/main.rs#L10-L20"),
+            Some(TerminalHyperlinkAction::LocalFile(
+                "file://localhost/C:/repo/main.rs#L10-L20".into()
+            ))
+        );
+        assert_eq!(
+            classify_terminal_hyperlink("https://example.com/docs"),
+            Some(TerminalHyperlinkAction::External(
+                "https://example.com/docs".into()
+            ))
+        );
+        assert_eq!(
+            classify_terminal_hyperlink("mailto:dev@example.com"),
+            Some(TerminalHyperlinkAction::External(
+                "mailto:dev@example.com".into()
+            ))
+        );
+        assert_eq!(classify_terminal_hyperlink("file://evil.com/share/a"), None);
+        assert_eq!(classify_terminal_hyperlink("javascript:alert(1)"), None);
     }
 }

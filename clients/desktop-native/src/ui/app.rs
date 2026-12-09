@@ -4,16 +4,19 @@
 //! workbench, structured chat view, in-terminal scrollback search (`Ctrl+F`),
 //! `clients/web`-style New Session popup menu, history browser, and settings modal.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
+use gateterm_client_core::markdown::parse_file_link_target;
 use gateterm_protocol::{
     AgentState, AttachMode, ClientMsg, ServerMsg, SessionEventKind, SessionInfo,
 };
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, actions, div, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, actions,
+    div, px,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, TitleBar,
@@ -27,8 +30,13 @@ use gpui_kit::component::{
 use tokio::sync::mpsc;
 
 use super::chat_view::render_chat_view;
+use super::file_viewer_modal::{
+    FileViewerBody, FileViewerModalState, FileViewerRequest, load_file_viewer_payload,
+    render_file_viewer_modal,
+};
 use super::history_modal::{HistoryModalState, render_history_modal};
 use super::icons::GatetermIcon;
+use super::markdown::{InlineImageCache, InlineImageKey, decode_render_image};
 use super::new_session_modal::{NewSessionModalState, filtered_launchers, render_new_session_modal};
 use super::pane::{SplitAxis, TabViewMode, WorkspaceTab};
 use super::pending_banner::render_pending_banners;
@@ -39,7 +47,7 @@ use super::update_modal::{
     format_download_error, render_update_modal,
 };
 use crate::client::api::{
-    AgentSessionInfo, ChatWindow, GateHttpClient, LauncherItem, PendingRequestInfo,
+    AgentSessionInfo, ChatWindow, FileApiError, GateHttpClient, LauncherItem, PendingRequestInfo,
 };
 use crate::client::ws::{WsCommand, WsConnectionState, WsEvent, spawn_ws_worker};
 use crate::client::{
@@ -145,6 +153,8 @@ pub struct GatetermWorkbench {
     pub server_dialog: ServerDialogState,
     pub settings_modal: SettingsModalState,
     pub update_modal: UpdateModalState,
+    pub file_viewer_modal: FileViewerModalState,
+    pub inline_image_cache: RefCell<InlineImageCache>,
     pub update_download_cancel: Option<tokio::sync::watch::Sender<bool>>,
     pub update_daily_task: Option<tokio::task::JoinHandle<()>>,
 
@@ -417,6 +427,8 @@ impl GatetermWorkbench {
             };
             if should_hide {
                 entity.update(cx, |wb, cx| {
+                    wb.file_viewer_modal.hide_and_drop_webview(cx);
+                    wb.file_viewer_modal.close();
                     wb.window_hidden_to_tray = true;
                     wb.detach_all_tabs(cx);
                 });
@@ -424,6 +436,8 @@ impl GatetermWorkbench {
                 false
             } else {
                 entity.update(cx, |wb, cx| {
+                    wb.file_viewer_modal.hide_and_drop_webview(cx);
+                    wb.file_viewer_modal.close();
                     wb.cancel_active_update_download();
                     if let Some(daily) = wb.update_daily_task.take() {
                         daily.abort();
@@ -456,6 +470,8 @@ impl GatetermWorkbench {
             server_dialog: ServerDialogState::default(),
             settings_modal,
             update_modal: UpdateModalState::default(),
+            file_viewer_modal: FileViewerModalState::default().with_focus_handle(cx.focus_handle()),
+            inline_image_cache: RefCell::new(InlineImageCache::default()),
             update_download_cancel: None,
             update_daily_task: None,
             new_session_filter_input,
@@ -1147,6 +1163,18 @@ impl GatetermWorkbench {
                 self.detach_terminal_view(&view, cx);
             }
         }
+        self.inline_image_cache
+            .borrow_mut()
+            .remove_for_server(server_id);
+        if self.file_viewer_modal.open
+            && self
+                .file_viewer_modal
+                .current_entry()
+                .is_some_and(|e| e.request.server_id == server_id)
+        {
+            self.file_viewer_modal.hide_and_drop_webview(cx);
+            self.file_viewer_modal.close();
+        }
         if let Some(conn) = self.servers.get_mut(server_id) {
             if let Some(tx) = conn.cmd_tx.take() {
                 let _ = tx.send(WsCommand::Disconnect);
@@ -1410,6 +1438,7 @@ impl GatetermWorkbench {
                             session,
                             state,
                             detail,
+                            cwd: None,
                             pending,
                             supports_transcript: true,
                         },
@@ -1610,6 +1639,22 @@ impl GatetermWorkbench {
         let line_height = self.config.line_height;
         let max_scrollback = self.config.max_scrollback;
         let srv_id = server_id.to_string();
+        let srv_for_link = srv_id.clone();
+        let weak_for_link = cx.weak_entity();
+        let on_open_file_link: crate::terminal::view::OpenFileLinkCallback =
+            Rc::new(move |raw_uri, window, cx| {
+                if let Some(wb) = weak_for_link.upgrade() {
+                    wb.update(cx, |this, cx| {
+                        this.open_terminal_file_hyperlink(
+                            &srv_for_link,
+                            session_id,
+                            raw_uri,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            });
         let http = conn.http.clone();
         let (init_cols, init_rows) = self.last_viewport_size;
 
@@ -1629,6 +1674,7 @@ impl GatetermWorkbench {
             )
             .with_initial_size(init_cols, init_rows)
             .with_callbacks(on_input, on_resize)
+            .with_open_file_link(on_open_file_link)
             .with_http_client(http)
         });
 
@@ -1697,6 +1743,8 @@ impl GatetermWorkbench {
     }
 
     pub fn shutdown_all_connections(&mut self, cx: &mut Context<Self>) {
+        self.file_viewer_modal.hide_and_drop_webview(cx);
+        self.file_viewer_modal.close();
         self.detach_all_tabs(cx);
         let srv_ids: Vec<String> = self.servers.keys().cloned().collect();
         for srv_id in srv_ids {
@@ -2204,6 +2252,259 @@ impl GatetermWorkbench {
                 v.send_bytes(&payload, cx);
             });
         }
+    }
+
+    pub fn open_terminal_file_hyperlink(
+        &mut self,
+        server_id: &str,
+        session_id: u64,
+        raw_uri: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = parse_file_link_target(&raw_uri);
+        if target.raw_path.is_empty() {
+            return;
+        }
+        let base_cwd = self.servers.get(server_id).and_then(|conn| {
+            conn.sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .and_then(|s| s.cwd.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    chat_agent_for_session(&conn.agent_sessions, session_id)
+                        .and_then(|a| a.cwd)
+                        .filter(|s| !s.is_empty())
+                })
+        });
+        self.open_file_viewer(
+            FileViewerRequest {
+                server_id: server_id.to_string(),
+                raw_path: target.raw_path,
+                base_cwd,
+                base_file: None,
+                line_start: target.line_start,
+                line_end: target.line_end,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn open_file_viewer(
+        &mut self,
+        req: FileViewerRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_viewer_modal.hide_and_drop_webview(cx);
+        let (generation, resolved_req) = self.file_viewer_modal.open_request(req);
+        self.pending_focus_terminal = false;
+        if let Some(fh) = &self.file_viewer_modal.focus_handle {
+            window.focus(fh, cx);
+        }
+        self.spawn_file_viewer_load(generation, resolved_req, cx);
+        cx.notify();
+    }
+
+    pub fn file_viewer_go_back(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.file_viewer_modal.hide_and_drop_webview(cx);
+        if let Some((generation, prev_req)) = self.file_viewer_modal.go_back() {
+            self.spawn_file_viewer_load(generation, prev_req, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn refresh_file_viewer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.file_viewer_modal.hide_and_drop_webview(cx);
+        if let Some((generation, req)) = self.file_viewer_modal.begin_refresh() {
+            self.spawn_file_viewer_load(generation, req, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn view_file_viewer_html_source(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.file_viewer_modal.current_entry().cloned() else {
+            return;
+        };
+        let path = self
+            .file_viewer_modal
+            .meta
+            .as_ref()
+            .map(|m| m.path.clone())
+            .or(entry.canonical_path)
+            .unwrap_or_else(|| entry.request.raw_path.clone());
+        let server_id = entry.request.server_id.clone();
+
+        self.file_viewer_modal.hide_and_drop_webview(cx);
+        self.file_viewer_modal.load_generation =
+            self.file_viewer_modal.load_generation.wrapping_add(1);
+        let generation = self.file_viewer_modal.load_generation;
+        self.file_viewer_modal.body = FileViewerBody::Loading;
+        cx.notify();
+
+        let Some(http) = self.servers.get(&server_id).and_then(|s| s.http.clone()) else {
+            self.file_viewer_modal.apply_error(
+                generation,
+                FileApiError::Network(
+                    self.locale
+                        .t("服务器未连接", "Server is not connected")
+                        .to_string(),
+                ),
+            );
+            cx.notify();
+            return;
+        };
+
+        let task = Tokio::spawn_result(cx, async move {
+            Ok(http.fetch_file_content(&path, None, None).await)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = match task.await {
+                Ok(res) => res,
+                Err(err) => Err(FileApiError::Network(err.to_string())),
+            };
+            let _ = this.update(cx, |this, cx| {
+                match outcome {
+                    Ok(content) => {
+                        let text = String::from_utf8_lossy(&content.bytes).into_owned();
+                        this.file_viewer_modal.apply_html_source(generation, text);
+                    }
+                    Err(err) => {
+                        this.file_viewer_modal.apply_error(generation, err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn close_file_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.file_viewer_modal.open {
+            return;
+        }
+        self.file_viewer_modal.hide_and_drop_webview(cx);
+        self.file_viewer_modal.close();
+
+        let other_modal_open = self.settings_modal.open
+            || self.new_session_modal.open
+            || self.history_modal.open
+            || self.server_dialog.open
+            || self.update_modal.open
+            || self.terminal_search_open;
+        if !other_modal_open {
+            if let Some(tab) = self.tabs.get(self.active_tab_idx) {
+                if tab.view_mode == TabViewMode::Terminal {
+                    tab.focus_active(window, cx);
+                    self.pending_focus_terminal = false;
+                } else {
+                    window.focus(&self.focus_handle, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn mark_file_viewer_path_copied(&mut self, cx: &mut Context<Self>) {
+        self.file_viewer_modal.path_copied = true;
+        let expected_gen = self.file_viewer_modal.load_generation;
+        cx.notify();
+
+        let timer = Tokio::spawn(cx, async {
+            tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+        });
+        cx.spawn(async move |this, cx| {
+            let _ = timer.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.file_viewer_modal.open
+                    && this.file_viewer_modal.load_generation == expected_gen
+                {
+                    this.file_viewer_modal.path_copied = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_file_viewer_load(
+        &mut self,
+        generation: u64,
+        req: FileViewerRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(http) = self.servers.get(&req.server_id).and_then(|s| s.http.clone()) else {
+            self.file_viewer_modal.apply_error(
+                generation,
+                FileApiError::Network(
+                    self.locale
+                        .t("服务器未连接", "Server is not connected")
+                        .to_string(),
+                ),
+            );
+            cx.notify();
+            return;
+        };
+
+        let task = Tokio::spawn_result(cx, async move {
+            Ok(load_file_viewer_payload(&http, &req).await)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = match task.await {
+                Ok(res) => res,
+                Err(err) => Err(FileApiError::Network(err.to_string())),
+            };
+            let _ = this.update(cx, |this, cx| {
+                let locale = this.locale;
+                match outcome {
+                    Ok(payload) => {
+                        this.file_viewer_modal
+                            .apply_loaded_payload(generation, payload, locale, cx);
+                    }
+                    Err(err) => {
+                        this.file_viewer_modal.apply_error(generation, err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn fetch_inline_markdown_image(&mut self, key: InlineImageKey, cx: &mut Context<Self>) {
+        let Some(http) = self.servers.get(&key.server_id).and_then(|s| s.http.clone()) else {
+            self.inline_image_cache.borrow_mut().finish(&key, None);
+            cx.notify();
+            return;
+        };
+
+        let src = key.src.clone();
+        let base_cwd = key.base_cwd.clone();
+        let base_file = key.base_file.clone();
+        let task = Tokio::spawn_result(cx, async move {
+            Ok(http
+                .fetch_file_content(&src, base_cwd.as_deref(), base_file.as_deref())
+                .await)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let outcome = match task.await {
+                Ok(res) => res.ok(),
+                Err(_) => None,
+            };
+            let _ = this.update(cx, |this, cx| {
+                let decoded = outcome.and_then(|resp| {
+                    decode_render_image(&resp.content_type, &key.src, &resp.bytes, cx.svg_renderer())
+                });
+                this.inline_image_cache.borrow_mut().finish(&key, decoded);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn open_history_modal(&mut self, cx: &mut Context<Self>) {
@@ -4043,6 +4344,7 @@ impl Render for GatetermWorkbench {
             && !self.history_modal.open
             && !self.server_dialog.open
             && !self.update_modal.open
+            && !self.file_viewer_modal.open
             && !self.terminal_search_open
         {
             if let Some(tab) = self.tabs.get(self.active_tab_idx) {
@@ -4124,11 +4426,14 @@ impl Render for GatetermWorkbench {
                 .into_any_element()
         };
 
+        self.file_viewer_modal.ensure_html_webview(window, cx);
+
         let new_session_modal = render_new_session_modal(self, cx);
         let history_modal = render_history_modal(self, cx);
         let server_dialog = render_server_dialog(self, cx);
         let settings_modal = render_settings_modal(self, cx);
         let update_modal = render_update_modal(self, cx);
+        let file_viewer_modal = render_file_viewer_modal(self, window, cx);
 
         let main_workspace = v_flex()
             .size_full()
@@ -4171,6 +4476,21 @@ impl Render for GatetermWorkbench {
             .overflow_hidden()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let key = ev.keystroke.key.to_ascii_lowercase();
+                let m = &ev.keystroke.modifiers;
+                if this.file_viewer_modal.open
+                    && key == "escape"
+                    && !m.control
+                    && !m.alt
+                    && !m.platform
+                    && !m.shift
+                {
+                    this.close_file_viewer(window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
             .on_action(cx.listener(move |this, _: &NewShellSession, _, cx| {
                 this.create_new_session(&srv_action_new, None, None, None, None, cx);
             }))
@@ -4249,6 +4569,7 @@ impl Render for GatetermWorkbench {
             .children(server_dialog)
             .children(settings_modal)
             .children(update_modal)
+            .children(file_viewer_modal)
     }
 }
 

@@ -8,7 +8,8 @@ use gateterm_protocol::AgentState;
 
 pub use api::{
     AgentIntegrationStatus, AgentSessionInfo, AgentSessionsResponse, ChatBlock, ChatMessage,
-    ChatRole, ChatWindow, CloudStatus, GateHttpClient, HistoryEntry, HistoryOpenResponse,
+    ChatRole, ChatWindow, CloudStatus, FileApiError, FileContentResponse, FileKind,
+    FileMetaResponse, FilePreviewResponse, GateHttpClient, HistoryEntry, HistoryOpenResponse,
     HistoryPage, LauncherItem, PendingRequestInfo,
 };
 pub use mcp::{
@@ -210,13 +211,15 @@ pub fn apply_agent_event(map: &mut AgentMap, ev: AgentSessionInfo) {
     if ev.state == AgentState::Done {
         map.remove(&key);
     } else {
-        let supports_transcript = map
-            .get(&key)
-            .map(|prev| prev.supports_transcript)
+        let prev = map.get(&key);
+        let supports_transcript = prev
+            .map(|p| p.supports_transcript)
             .unwrap_or(ev.supports_transcript);
+        let cwd = ev.cwd.or_else(|| prev.and_then(|p| p.cwd.clone()));
         map.insert(
             key,
             AgentSessionInfo {
+                cwd,
                 supports_transcript,
                 ..ev
             },
@@ -296,6 +299,7 @@ mod tests {
                 session: Some(1),
                 state: AgentState::Working,
                 detail: Some("Bash".into()),
+                cwd: None,
                 pending: None,
                 supports_transcript: true,
             },
@@ -308,6 +312,7 @@ mod tests {
                 session: Some(1),
                 state: AgentState::Waiting,
                 detail: Some("Permission".into()),
+                cwd: None,
                 pending: Some("p1".into()),
                 supports_transcript: true,
             },
@@ -315,6 +320,36 @@ mod tests {
         let best = best_agent_for_session(&map, 1).unwrap();
         assert_eq!(best.agent_id, "codex");
         assert_eq!(best.state, AgentState::Waiting);
+
+        // Preserve previously known cwd when a subsequent WS AgentEvent arrives without cwd
+        apply_agent_event(
+            &mut map,
+            AgentSessionInfo {
+                agent_id: "codex".into(),
+                agent_session_id: "s2".into(),
+                session: Some(1),
+                state: AgentState::Working,
+                detail: None,
+                cwd: Some("/repo/project".into()),
+                pending: None,
+                supports_transcript: true,
+            },
+        );
+        apply_agent_event(
+            &mut map,
+            AgentSessionInfo {
+                agent_id: "codex".into(),
+                agent_session_id: "s2".into(),
+                session: Some(1),
+                state: AgentState::Idle,
+                detail: None,
+                cwd: None,
+                pending: None,
+                supports_transcript: true,
+            },
+        );
+        let kept = map.get("codex s2").unwrap();
+        assert_eq!(kept.cwd.as_deref(), Some("/repo/project"));
     }
 
     #[test]

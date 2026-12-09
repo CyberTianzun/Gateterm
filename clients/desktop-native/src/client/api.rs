@@ -34,6 +34,8 @@ pub struct AgentSessionInfo {
     #[serde(default)]
     pub detail: Option<String>,
     #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
     pub pending: Option<String>,
     #[serde(default)]
     pub supports_transcript: bool,
@@ -296,6 +298,229 @@ struct McpStatusBody {
     server: Option<McpServerIdentity>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileKind {
+    Image,
+    Markdown,
+    Html,
+    Text,
+    Binary,
+}
+
+impl FileKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Markdown => "markdown",
+            Self::Html => "html",
+            Self::Text => "text",
+            Self::Binary => "binary",
+        }
+    }
+
+    pub fn from_header_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "image" => Some(Self::Image),
+            "markdown" => Some(Self::Markdown),
+            "html" => Some(Self::Html),
+            "text" => Some(Self::Text),
+            "binary" => Some(Self::Binary),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMetaResponse {
+    pub path: String,
+    pub name: String,
+    pub kind: FileKind,
+    pub mime: String,
+    pub size: u64,
+    #[serde(default)]
+    pub modified_at: Option<u64>,
+    #[serde(default)]
+    pub previewable: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileContentResponse {
+    pub bytes: Vec<u8>,
+    pub content_type: String,
+    pub canonical_path: Option<String>,
+    pub kind: Option<FileKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePreviewResponse {
+    pub ticket: String,
+    pub entry_url: String,
+    pub path: String,
+    pub name: String,
+    pub kind: FileKind,
+    #[serde(default)]
+    pub expires_in_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct FileErrorEnvelope {
+    error: String,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum FileApiError {
+    #[error("remote file viewer is not supported by this server version")]
+    UnsupportedServer,
+    #[error("file not found: {message}")]
+    NotFound { message: String },
+    #[error("remote file viewing is disabled: {message}")]
+    Disabled { message: String },
+    #[error("path is outside allowed roots: {message}")]
+    OutsideAllowedRoots { message: String },
+    #[error("permission denied: {message}")]
+    PermissionDenied { message: String },
+    #[error("file is too large: {message}")]
+    TooLarge { limit: Option<u64>, message: String },
+    #[error("binary file cannot be previewed: {message}")]
+    Binary { message: String },
+    #[error("path is a directory: {message}")]
+    IsDirectory { message: String },
+    #[error("path is not a regular file: {message}")]
+    NotAFile { message: String },
+    #[error("remote file host rejected: {message}")]
+    RemoteHostRejected { message: String },
+    #[error("missing base directory for relative path: {message}")]
+    MissingBaseDir { message: String },
+    #[error("invalid path: {message}")]
+    InvalidPath { message: String },
+    #[error("unauthorized: {message}")]
+    Unauthorized { message: String },
+    #[error("HTTP {status}: {message}")]
+    Http { status: u16, message: String },
+    #[error("{0}")]
+    Network(String),
+}
+
+fn is_json_content_type(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else {
+        return false;
+    };
+    let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    mime == "application/json" || mime.ends_with("+json")
+}
+
+fn is_html_content_type(content_type: Option<&str>) -> bool {
+    let Some(ct) = content_type else {
+        return false;
+    };
+    let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    mime == "text/html" || mime == "application/xhtml+xml"
+}
+
+fn percent_decode_header_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex, 16)
+            {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl FileApiError {
+    /// Classifies an HTTP status + content-type + response body from `/api/files/*`.
+    ///
+    /// Distinguishes non-JSON 404 / HTML SPA fallback responses returned by older
+    /// servers (`UnsupportedServer`) from structured JSON error envelopes emitted
+    /// by servers supporting `/api/files/*`.
+    pub fn classify_http(status: u16, content_type: Option<&str>, body: &str) -> Self {
+        if is_json_content_type(content_type)
+            && let Ok(env) = serde_json::from_str::<FileErrorEnvelope>(body)
+        {
+            let msg = if env.message.trim().is_empty() {
+                env.error.clone()
+            } else {
+                env.message
+            };
+            return match env.error.as_str() {
+                "not_found" => Self::NotFound { message: msg },
+                "disabled" => Self::Disabled { message: msg },
+                "outside_allowed_roots" => Self::OutsideAllowedRoots { message: msg },
+                "permission_denied" => Self::PermissionDenied { message: msg },
+                "too_large" => Self::TooLarge {
+                    limit: env.limit,
+                    message: msg,
+                },
+                "binary" => Self::Binary { message: msg },
+                "is_directory" => Self::IsDirectory { message: msg },
+                "not_a_file" => Self::NotAFile { message: msg },
+                "remote_host_rejected" => Self::RemoteHostRejected { message: msg },
+                "missing_base_dir" => Self::MissingBaseDir { message: msg },
+                "invalid_path" | "invalid_request" => Self::InvalidPath { message: msg },
+                "unauthorized" => Self::Unauthorized { message: msg },
+                _ => Self::Http {
+                    status,
+                    message: msg,
+                },
+            };
+        }
+
+        if status == 404 || status == 405 || (status == 200 && is_html_content_type(content_type)) {
+            return Self::UnsupportedServer;
+        }
+
+        let trimmed = body.trim();
+        let fallback_msg = if trimmed.is_empty() {
+            format!("HTTP {status}")
+        } else {
+            trimmed.chars().take(240).collect()
+        };
+        match status {
+            401 => Self::Unauthorized {
+                message: fallback_msg,
+            },
+            403 => Self::PermissionDenied {
+                message: fallback_msg,
+            },
+            413 => Self::TooLarge {
+                limit: None,
+                message: fallback_msg,
+            },
+            415 => Self::Binary {
+                message: fallback_msg,
+            },
+            400 => Self::InvalidPath {
+                message: fallback_msg,
+            },
+            _ => Self::Http {
+                status,
+                message: fallback_msg,
+            },
+        }
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        matches!(self, Self::Network(_) | Self::Http { status: 500..=599, .. })
+    }
+}
+
 #[derive(Clone)]
 pub struct GateHttpClient {
     http: Client,
@@ -318,6 +543,168 @@ impl GateHttpClient {
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_url, path)
+    }
+
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub async fn fetch_file_meta(
+        &self,
+        path: &str,
+        cwd: Option<&str>,
+        base_file: Option<&str>,
+    ) -> std::result::Result<FileMetaResponse, FileApiError> {
+        let mut req = self
+            .http
+            .get(self.url("/api/files/meta"))
+            .bearer_auth(&self.token)
+            .query(&[("path", path)]);
+        if let Some(c) = cwd.filter(|s| !s.is_empty()) {
+            req = req.query(&[("cwd", c)]);
+        }
+        if let Some(b) = base_file.filter(|s| !s.is_empty()) {
+            req = req.query(&[("base_file", b)]);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| FileApiError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| FileApiError::Network(e.to_string()))?;
+        if status != 200 || !is_json_content_type(content_type.as_deref()) {
+            return Err(FileApiError::classify_http(
+                status,
+                content_type.as_deref(),
+                &body,
+            ));
+        }
+        serde_json::from_str::<FileMetaResponse>(&body)
+            .map_err(|e| FileApiError::Network(format!("invalid file metadata JSON: {e}")))
+    }
+
+    pub async fn fetch_file_content(
+        &self,
+        path: &str,
+        cwd: Option<&str>,
+        base_file: Option<&str>,
+    ) -> std::result::Result<FileContentResponse, FileApiError> {
+        let mut req = self
+            .http
+            .get(self.url("/api/files/content"))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(30))
+            .query(&[("path", path)]);
+        if let Some(c) = cwd.filter(|s| !s.is_empty()) {
+            req = req.query(&[("cwd", c)]);
+        }
+        if let Some(b) = base_file.filter(|s| !s.is_empty()) {
+            req = req.query(&[("base_file", b)]);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| FileApiError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let canonical_path = resp
+            .headers()
+            .get("x-gateterm-file-path")
+            .and_then(|v| v.to_str().ok())
+            .map(percent_decode_header_path);
+        let kind = resp
+            .headers()
+            .get("x-gateterm-file-kind")
+            .and_then(|v| v.to_str().ok())
+            .and_then(FileKind::from_header_str);
+
+        if status != 200 {
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| FileApiError::Network(e.to_string()))?;
+            return Err(FileApiError::classify_http(
+                status,
+                Some(content_type.as_str()),
+                &body,
+            ));
+        }
+
+        // Guard against legacy server SPA HTML fallback returning 200 text/html without file headers.
+        if is_html_content_type(Some(content_type.as_str()))
+            && kind.is_none()
+            && canonical_path.is_none()
+        {
+            return Err(FileApiError::UnsupportedServer);
+        }
+
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| FileApiError::Network(e.to_string()))?
+            .to_vec();
+        Ok(FileContentResponse {
+            bytes,
+            content_type,
+            canonical_path,
+            kind,
+        })
+    }
+
+    pub async fn create_file_preview(
+        &self,
+        path: &str,
+        cwd: Option<&str>,
+        base_file: Option<&str>,
+    ) -> std::result::Result<FilePreviewResponse, FileApiError> {
+        let mut payload = serde_json::Map::new();
+        payload.insert("path".into(), Value::String(path.to_string()));
+        if let Some(c) = cwd.filter(|s| !s.is_empty()) {
+            payload.insert("cwd".into(), Value::String(c.to_string()));
+        }
+        if let Some(b) = base_file.filter(|s| !s.is_empty()) {
+            payload.insert("base_file".into(), Value::String(b.to_string()));
+        }
+        let resp = self
+            .http
+            .post(self.url("/api/files/preview"))
+            .bearer_auth(&self.token)
+            .json(&Value::Object(payload))
+            .send()
+            .await
+            .map_err(|e| FileApiError::Network(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| FileApiError::Network(e.to_string()))?;
+        if status != 200 || !is_json_content_type(content_type.as_deref()) {
+            return Err(FileApiError::classify_http(
+                status,
+                content_type.as_deref(),
+                &body,
+            ));
+        }
+        serde_json::from_str::<FilePreviewResponse>(&body)
+            .map_err(|e| FileApiError::Network(format!("invalid preview JSON: {e}")))
     }
 
     pub async fn fetch_mcp_status(&self) -> McpServerStatus {
@@ -783,5 +1170,182 @@ mod tests {
         let raw_with_before = req_with_before.await.unwrap();
         let line_with_before = raw_with_before.lines().next().unwrap();
         assert!(line_with_before.contains("before=cur%2Fa%2Bb"));
+    }
+
+    #[test]
+    fn file_viewer_api_error_classify_http_maps_legacy_and_json_codes() {
+        assert_eq!(
+            FileApiError::classify_http(404, Some("text/html; charset=utf-8"), "<html>Not Found</html>"),
+            FileApiError::UnsupportedServer
+        );
+        assert_eq!(
+            FileApiError::classify_http(404, None, ""),
+            FileApiError::UnsupportedServer
+        );
+        assert_eq!(
+            FileApiError::classify_http(
+                404,
+                Some("application/json"),
+                r#"{"error":"not_found","message":"missing"}"#
+            ),
+            FileApiError::NotFound {
+                message: "missing".into()
+            }
+        );
+        assert_eq!(
+            FileApiError::classify_http(
+                403,
+                Some("application/json"),
+                r#"{"error":"disabled","message":"disabled"}"#
+            ),
+            FileApiError::Disabled {
+                message: "disabled".into()
+            }
+        );
+        assert_eq!(
+            FileApiError::classify_http(
+                403,
+                Some("application/json"),
+                r#"{"error":"outside_allowed_roots","message":"denied"}"#
+            ),
+            FileApiError::OutsideAllowedRoots {
+                message: "denied".into()
+            }
+        );
+        assert_eq!(
+            FileApiError::classify_http(
+                403,
+                Some("application/json"),
+                r#"{"error":"permission_denied","message":"eacces"}"#
+            ),
+            FileApiError::PermissionDenied {
+                message: "eacces".into()
+            }
+        );
+        assert_eq!(
+            FileApiError::classify_http(
+                413,
+                Some("application/json"),
+                r#"{"error":"too_large","message":"too big","limit":4096}"#
+            ),
+            FileApiError::TooLarge {
+                limit: Some(4096),
+                message: "too big".into()
+            }
+        );
+        assert_eq!(
+            FileApiError::classify_http(
+                415,
+                Some("application/json"),
+                r#"{"error":"binary","message":"binary"}"#
+            ),
+            FileApiError::Binary {
+                message: "binary".into()
+            }
+        );
+        assert_eq!(
+            FileApiError::classify_http(
+                400,
+                Some("application/json"),
+                r#"{"error":"is_directory","message":"dir"}"#
+            ),
+            FileApiError::IsDirectory {
+                message: "dir".into()
+            }
+        );
+    }
+
+    #[test]
+    fn file_viewer_agent_session_info_deserializes_optional_cwd() {
+        let with_cwd: AgentSessionInfo = serde_json::from_str(
+            r#"{"agent_id":"codex","agent_session_id":"s1","session":1,"state":"working","cwd":"/repo/app","supports_transcript":true}"#,
+        )
+        .unwrap();
+        assert_eq!(with_cwd.cwd.as_deref(), Some("/repo/app"));
+
+        let without_cwd: AgentSessionInfo = serde_json::from_str(
+            r#"{"agent_id":"codex","agent_session_id":"s1","session":1,"state":"idle"}"#,
+        )
+        .unwrap();
+        assert_eq!(without_cwd.cwd, None);
+    }
+
+    #[tokio::test]
+    async fn file_viewer_api_meta_content_and_preview_roundtrip() {
+        let meta_body = r#"{"path":"/srv/docs/a.md","name":"a.md","kind":"markdown","mime":"text/markdown; charset=utf-8","size":12,"modified_at":1700000000,"previewable":true,"reason":null}"#;
+        let (base_meta, req_meta) = serve_one_http_response("200 OK", meta_body).await;
+        let meta = GateHttpClient::new(base_meta, "tok-abc")
+            .fetch_file_meta("docs/a.md", Some("/srv"), Some("/srv/README.md"))
+            .await
+            .unwrap();
+        assert_eq!(meta.path, "/srv/docs/a.md");
+        assert_eq!(meta.kind, FileKind::Markdown);
+        assert!(meta.previewable);
+        let raw_meta = req_meta.await.unwrap();
+        assert!(raw_meta.to_ascii_lowercase().contains("authorization: bearer tok-abc"));
+        let meta_line = raw_meta.lines().next().unwrap();
+        assert!(meta_line.contains("/api/files/meta?"));
+        assert!(meta_line.contains("path=docs%2Fa.md"));
+        assert!(meta_line.contains("cwd=%2Fsrv"));
+        assert!(meta_line.contains("base_file=%2Fsrv%2FREADME.md"));
+
+        let preview_body = r#"{"ticket":"abc123","entry_url":"/preview/abc123/report.html","path":"/srv/report.html","name":"report.html","kind":"html","expires_in_secs":600}"#;
+        let (base_prev, req_prev) = serve_one_http_response("200 OK", preview_body).await;
+        let prev = GateHttpClient::new(base_prev, "tok-abc")
+            .create_file_preview("report.html", Some("/srv"), None)
+            .await
+            .unwrap();
+        assert_eq!(prev.ticket, "abc123");
+        assert_eq!(prev.entry_url, "/preview/abc123/report.html");
+        let raw_prev = req_prev.await.unwrap();
+        assert!(raw_prev.starts_with("POST /api/files/preview "));
+        assert!(raw_prev.to_ascii_lowercase().contains("authorization: bearer tok-abc"));
+
+        // fetch_file_content decodes percent-encoded X-Gateterm-File-Path and X-Gateterm-File-Kind
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = b"hello\nworld\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nX-Gateterm-File-Path: /srv/%E8%AE%BE%E8%AE%A1/a.txt\r\nX-Gateterm-File-Kind: text\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.write_all(body).await;
+            let _ = sock.shutdown().await;
+        });
+        let content = GateHttpClient::new(format!("http://{addr}"), "tok-abc")
+            .fetch_file_content("a.txt", Some("/srv"), None)
+            .await
+            .unwrap();
+        assert_eq!(content.bytes, b"hello\nworld\n");
+        assert_eq!(content.canonical_path.as_deref(), Some("/srv/设计/a.txt"));
+        assert_eq!(content.kind, Some(FileKind::Text));
+        srv.await.unwrap();
+
+        // Legacy server SPA HTML fallback returning 200 text/html without X-Gateterm-File-* headers
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = "<!doctype html><html><body>SPA</body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+        let legacy_err = GateHttpClient::new(format!("http://{addr2}"), "tok-abc")
+            .fetch_file_content("a.txt", Some("/srv"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(legacy_err, FileApiError::UnsupportedServer);
+        srv2.await.unwrap();
     }
 }

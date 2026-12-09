@@ -310,7 +310,25 @@ pub fn render_history_modal(
                 )
                 .into_any_element()
         } else {
-            render_message_list(&state.preview_state.messages, locale, cx)
+            let selected_cwd = state
+                .entries
+                .iter()
+                .find(|entry| {
+                    state
+                        .selected_key
+                        .as_ref()
+                        .is_some_and(|(a, s)| a == &entry.agent_id && s == &entry.agent_session_id)
+                })
+                .and_then(|entry| entry.cwd.clone());
+            render_message_list(
+                workbench,
+                srv_id,
+                selected_cwd,
+                "hist-preview",
+                &state.preview_state.messages,
+                locale,
+                cx,
+            )
         };
         v_flex()
             .size_full()

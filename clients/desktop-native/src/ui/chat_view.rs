@@ -1,8 +1,11 @@
 //! Structured AI Agent Chat Transcript View (`GET /api/agents/messages`).
 
+use std::rc::Rc;
+
+use gateterm_client_core::markdown::parse_markdown;
 use gpui::{
-    AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, div, px,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, div, px,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
@@ -15,6 +18,9 @@ use gpui_kit::component::{
 
 use super::app::GatetermWorkbench;
 use super::icons::GatetermIcon;
+use super::markdown::{
+    MarkdownRenderContext, OpenFileCallback, RequestInlineImageCallback, render_markdown_document,
+};
 use super::pane::TabViewMode;
 use crate::client::api::{ChatBlock, ChatMessage, ChatRole};
 use crate::i18n::Locale;
@@ -35,6 +41,18 @@ pub fn render_chat_view(
         .servers
         .get(server_id)
         .and_then(|s| crate::client::chat_agent_for_session(&s.agent_sessions, session_id));
+
+    let session_cwd = workbench
+        .servers
+        .get(server_id)
+        .and_then(|s| s.sessions.iter().find(|sess| sess.id == session_id))
+        .and_then(|sess| sess.cwd.clone())
+        .filter(|s| !s.is_empty());
+    let base_cwd = agent_info
+        .as_ref()
+        .and_then(|a| a.cwd.clone())
+        .filter(|s| !s.is_empty())
+        .or(session_cwd);
 
     let header_title: SharedString = if let Some(agent) = &agent_info {
         format!(
@@ -190,7 +208,7 @@ pub fn render_chat_view(
             )
             .into_any_element()
     } else {
-        render_message_list(&messages, locale, cx)
+        render_message_list(workbench, server_id, base_cwd, "chat", &messages, locale, cx)
     };
 
     let input_bar = h_flex()
@@ -272,13 +290,38 @@ pub fn render_older_history_control(
 }
 
 pub fn render_message_list(
+    workbench: &GatetermWorkbench,
+    server_id: &str,
+    base_cwd: Option<String>,
+    id_prefix: &str,
     messages: &[ChatMessage],
     locale: Locale,
-    cx: &App,
+    cx: &mut Context<GatetermWorkbench>,
 ) -> AnyElement {
     let mut list = v_flex().w_full().p_4().gap_3();
 
-    for msg in messages {
+    let weak_open = cx.weak_entity();
+    let on_open_file: OpenFileCallback = Rc::new(move |req, window, cx| {
+        if let Some(wb) = weak_open.upgrade() {
+            wb.update(cx, |this, cx| {
+                this.open_file_viewer(req, window, cx);
+            });
+        }
+    });
+    let weak_img = cx.weak_entity();
+    let on_request_image: RequestInlineImageCallback = Rc::new(move |key, cx| {
+        let weak = weak_img.clone();
+        cx.defer(move |cx| {
+            if let Some(wb) = weak.upgrade() {
+                wb.update(cx, |this, cx| {
+                    this.fetch_inline_markdown_image(key, cx);
+                });
+            }
+        });
+    });
+    let mono_font = SharedString::from(workbench.config.font_family.clone());
+
+    for (msg_idx, msg) in messages.iter().enumerate() {
         let (role_label, role_bg, role_border, role_fg) = match msg.role {
             ChatRole::User => (
                 locale.t("用户", "User"),
@@ -301,7 +344,7 @@ pub fn render_message_list(
         };
 
         let mut card = v_flex()
-            .id(SharedString::from(format!("chat-msg-{}", msg.id)))
+            .id(SharedString::from(format!("{id_prefix}-msg-{}", msg.id)))
             .w_full()
             .p_3()
             .gap_2()
@@ -328,23 +371,63 @@ pub fn render_message_list(
                     })),
             );
 
-        for block in &msg.blocks {
-            card = card.child(render_chat_block(block, locale, cx));
+        for (blk_idx, block) in msg.blocks.iter().enumerate() {
+            let block_id = format!("{id_prefix}-m{msg_idx}-b{blk_idx}");
+            card = card.child(render_chat_block(
+                &msg.role,
+                block,
+                &block_id,
+                workbench,
+                server_id,
+                base_cwd.as_deref(),
+                &mono_font,
+                &on_open_file,
+                &on_request_image,
+                locale,
+                cx,
+            ));
         }
 
         list = list.child(card);
     }
 
     div()
-        .id("chat-transcript-scroll")
+        .id(SharedString::from(format!("{id_prefix}-transcript-scroll")))
         .size_full()
         .overflow_y_scrollbar()
         .child(list)
         .into_any_element()
 }
 
-fn render_chat_block(block: &ChatBlock, locale: Locale, cx: &App) -> AnyElement {
+fn render_chat_block(
+    role: &ChatRole,
+    block: &ChatBlock,
+    block_id: &str,
+    workbench: &GatetermWorkbench,
+    server_id: &str,
+    base_cwd: Option<&str>,
+    mono_font: &SharedString,
+    on_open_file: &OpenFileCallback,
+    on_request_image: &RequestInlineImageCallback,
+    locale: Locale,
+    cx: &mut Context<GatetermWorkbench>,
+) -> AnyElement {
     match block {
+        ChatBlock::Text { text } if *role == ChatRole::Assistant => {
+            let doc = parse_markdown(text);
+            let md_ctx = MarkdownRenderContext {
+                id_prefix: block_id.to_string(),
+                server_id: server_id.to_string(),
+                base_cwd: base_cwd.map(str::to_string),
+                base_file: None,
+                locale,
+                mono_font: mono_font.clone(),
+                image_cache: &workbench.inline_image_cache,
+                on_open_file: on_open_file.clone(),
+                on_request_image: on_request_image.clone(),
+            };
+            render_markdown_document(&doc, &md_ctx, cx)
+        }
         ChatBlock::Text { text } => div()
             .w_full()
             .text_sm()
