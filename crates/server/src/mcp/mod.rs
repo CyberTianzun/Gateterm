@@ -131,7 +131,7 @@ fn parse_origin(raw: &str) -> Option<(u16, &str, Option<u16>)> {
     Some((default_port, host, port))
 }
 
-fn single_header_str<'a>(headers: &'a HeaderMap, name: header::HeaderName) -> Option<Option<&'a str>> {
+fn single_header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<Option<&str>> {
     let mut iter = headers.get_all(name).iter();
     let first = match iter.next() {
         Some(v) => v,

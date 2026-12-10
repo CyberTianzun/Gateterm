@@ -228,7 +228,14 @@ pub fn long_lived_cmd() -> Option<Vec<String>> {
     #[cfg(unix)]
     return Some(vec!["/bin/sh".into(), "-i".into()]);
     #[cfg(windows)]
-    return None; // 默认 powershell
+    {
+        let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        Some(vec![
+            format!(r"{system_root}\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+        ])
+    }
 }
 
 pub fn input_frame(channel: u32, bytes: &[u8]) -> Message {

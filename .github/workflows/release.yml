@@ -205,6 +205,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
       - uses: android-actions/setup-android@v4
         with:
           packages: platform-tools
@@ -284,7 +285,11 @@ jobs:
       # 构建时不提供正式签名凭据;只在最后的签名步骤读取 Repository Secrets。
       - name: Build Android release APK
         working-directory: clients/android
-        run: bash ./gradlew --no-daemon assembleRelease
+        run: >-
+          bash ./gradlew --no-daemon
+          -Dorg.gradle.internal.http.retry.max.attempts=5
+          -Dorg.gradle.internal.http.retry.initial.backoff=2000
+          assembleRelease
 
       - name: Remove Android push configuration
         if: always()

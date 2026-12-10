@@ -151,6 +151,7 @@ pub struct ClipboardConfig {
     ///    强制禁用全屏 TUI 并提示 `Still the classic renderer · fullscreen is off over SSH to Windows`;
     /// 2. Windows 已有 `host_watch` 监听系统剪贴板兜底 Codex / Grok / agy,而 Claude / Pi / OpenCode
     ///    本身无需 `SSH_CONNECTION` 即可走 OSC 52 / 5522。
+    ///
     /// 非 Windows(macOS / Linux)目前没有 `host_watch`,默认开启。需要时可在 `config.toml` 显式覆盖。
     #[serde(default = "default_osc52_env")]
     pub osc52_env: bool,

@@ -104,7 +104,7 @@ impl WebAddrPicker {
         let mut refresh = false;
         let effective_ip = listen_ip
             .or_else(|| self.listen.map(|l| l.ip()))
-            .unwrap_or_else(|| IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
         ui.vertical(|ui| {
             if !effective_ip.is_unspecified() {

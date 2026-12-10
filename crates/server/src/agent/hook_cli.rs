@@ -35,9 +35,9 @@ const BLOCKING_READ_TIMEOUT: Duration = Duration::from_secs(590);
 const BLOCKING_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// 遥测类(非阻塞)hook 只用于状态同步:正常回环耗时 < 1ms,服务端不在线或繁忙时必须
-/// 毫秒级 fail-open 极速返回,绝不能把用户的 agent CLI 卡住数秒乃至 590 秒。
-const NON_BLOCKING_READ_TIMEOUT: Duration = Duration::from_millis(500);
-const NON_BLOCKING_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
+/// 快速 fail-open 返回(< 2s),同时留出足够余量覆盖高负载 Windows/CI 下的回环调度抖动。
+const NON_BLOCKING_READ_TIMEOUT: Duration = Duration::from_millis(1200);
+const NON_BLOCKING_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// `type: "command"` 类 hook 在目标平台上的命令包装策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

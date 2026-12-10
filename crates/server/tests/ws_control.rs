@@ -76,7 +76,9 @@ async fn preview_returns_base64_repaint() {
         let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
         Some(vec![
             format!(r"{system_root}\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile".into(),
             "-NoLogo".into(),
+            "-NonInteractive".into(),
             "-Command".into(),
             "Write-Host PREVIEW_MARK; Start-Sleep 30".into(),
         ])
@@ -89,7 +91,7 @@ async fn preview_returns_base64_repaint() {
     };
 
     // Windows 上 powershell 要先应答 ConPTY 的 DSR 才会真正跑命令,固定 sleep 不够稳。
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     let mut last = String::new();
     loop {
         assert!(

@@ -7,18 +7,17 @@ use futures_util::{SinkExt, StreamExt};
 use gateterm_protocol::{AttachMode, ClientMsg, ServerMsg};
 use std::time::Duration;
 
-/// 快速产生大量输出、然后保持存活(便于测试结束时 kill),用来把 256 槽的
-/// broadcast 挤爆,逼出服务端的 Lagged 处理路径。
+/// 持续快速产生输出直到会话被终止,用来把 256 槽的 broadcast 挤爆,逼出服务端的 Lagged 处理路径。
 ///
 /// 注意 `pty-parse` 单批最多合并 `COALESCE_PARSE_MAX`(64 KiB)再送入 256 槽
 /// broadcast(最多 ~16 MiB),加上 `out` mpsc(64 × 64 KiB = 4 MiB)及回环 TCP
-/// 套接字缓冲(~4-8 MiB),单次产出至少需要 ~50 MiB 才能在满负荷合批时稳定溢出。
+/// 套接字缓冲(~4-16 MiB);不截断总字节数,避免 debug 构建在慢速 CI 虚机上提前停产。
 fn bulk_producer_cmd() -> Vec<String> {
     #[cfg(unix)]
     return vec![
         "/bin/sh".into(),
         "-c".into(),
-        "yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx | head -c 50000000; sleep 30".into(),
+        "yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx".into(),
     ];
     #[cfg(windows)]
     {
@@ -29,7 +28,7 @@ fn bulk_producer_cmd() -> Vec<String> {
             "-NoLogo".into(),
             "-NonInteractive".into(),
             "-Command".into(),
-            "$s='x'*65536; for($i=0;$i -lt 800;$i++){[Console]::Out.WriteLine($s)}; Start-Sleep 30".into(),
+            "$s='x'*65536; while($true){[Console]::Out.WriteLine($s)}".into(),
         ]
     }
 }
@@ -215,9 +214,14 @@ async fn evicted_seq_downgrades_to_resync() {
 /// 并且确实会执行到 commit 2 重构出的 `send_resync` 辅助函数;但它不能作为
 /// commit 2 内层分支修复的独立回归证据——详见 fix report 里 commit 3 的
 /// RED 证据小节。
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slow_reader_gets_lag_resync() {
     let url = start_test_server("t").await;
+    let http_base = url
+        .replacen("ws://", "http://", 1)
+        .trim_end_matches("/ws")
+        .to_string();
+    let http = reqwest::Client::new();
     let mut ws = connect(&url).await;
     let id = create_session(&mut ws, Some(bulk_producer_cmd())).await;
 
@@ -228,30 +232,58 @@ async fn slow_reader_gets_lag_resync() {
         .await
         .unwrap();
 
-    // 完全不读 socket:server 端 out mpsc(cap 64)与 session 的 broadcast
-    // (cap 256)会被 bulk_producer_cmd 挤爆,逼出 Lagged。
-    let idle = if cfg!(windows) { Duration::from_secs(5) } else { Duration::from_secs(4) };
-    tokio::time::sleep(idle).await;
+    let query_seq = || async {
+        let v: serde_json::Value = http
+            .get(format!("{http_base}/api/sessions/{id}/screen"))
+            .bearer_auth("t")
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        v.get("seq").and_then(serde_json::Value::as_u64)
+    };
 
+    // 按实际已解析进 SeqBuffer 的字节水位(而非固定墙钟 sleep)积压输出:
+    // 在完全不读 `ws` 的状态下等待 `seq` 推进至少 40 MiB,确保无论 CI 虚机上
+    // debug VTE 解析有多慢、内核回环 TCP 缓冲有多大,out mpsc(4 MiB) +
+    // broadcast(256 × 64 KiB = 16 MiB)都已被真实溢出并锁存 Lagged。
+    const LAG_WATERMARK_BYTES: u64 = 40 * 1024 * 1024;
     let mut saw_begin = false;
     let mut saw_end = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     while tokio::time::Instant::now() < deadline && !(saw_begin && saw_end) {
-        let Ok(Some(Ok(msg))) =
-            tokio::time::timeout(Duration::from_millis(500), ws.next()).await
-        else {
-            if !saw_begin {
-                // 若排空当前缓冲仍未见到 ResyncBegin(如慢速 CI 虚机上进程冷启动或
-                // debug VT 解析尚未攒满 256 槽),继续暂停读取以让生产者重新积压溢出。
-                tokio::time::sleep(Duration::from_secs(2)).await;
+        if !saw_begin {
+            let base_seq = query_seq().await.unwrap_or(0);
+            while tokio::time::Instant::now() < deadline {
+                if query_seq()
+                    .await
+                    .is_some_and(|cur| cur.saturating_sub(base_seq) >= LAG_WATERMARK_BYTES)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            continue;
-        };
-        if let Some((0, Ok(m))) = parse_server(msg) {
-            match m {
-                ServerMsg::ResyncBegin { channel: 1 } => saw_begin = true,
-                ServerMsg::ResyncEnd { channel: 1, .. } if saw_begin => saw_end = true,
-                _ => {}
+        }
+
+        // 定量排空当前 TCP + mpsc 队列中的帧(不能等 ws.next() 超时,因为生产者仍在持续输出,
+        // 客户端一旦持续全速读就会反超 debug VTE 解析速度,永远触发不了下一轮积压)。
+        for _ in 0..1024 {
+            if saw_begin && saw_end {
+                break;
+            }
+            let Ok(Some(Ok(msg))) =
+                tokio::time::timeout(Duration::from_millis(200), ws.next()).await
+            else {
+                break;
+            };
+            if let Some((0, Ok(m))) = parse_server(msg) {
+                match m {
+                    ServerMsg::ResyncBegin { channel: 1 } => saw_begin = true,
+                    ServerMsg::ResyncEnd { channel: 1, .. } if saw_begin => saw_end = true,
+                    _ => {}
+                }
             }
         }
     }

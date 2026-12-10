@@ -221,8 +221,8 @@ fn select_candidate(
 
         // 3b. 用户在同一个 TUI 内执行 /new、/clear、/fork、/resume 切换会话时,
         // 终端原先已绑定旧会话 id,仅在顶替类事件(SessionStart / UserPromptSubmit)下允许接管。
-        if supersedes {
-            if let Some(c) = candidates
+        if supersedes
+            && let Some(c) = candidates
                 .iter()
                 .filter_map(|c| {
                     let rank = cwd_match_rank(c, target_cwd);
@@ -230,9 +230,8 @@ fn select_candidate(
                 })
                 .max_by_key(|(c, rank)| prefer_key(c, *rank))
                 .map(|(c, _)| c)
-            {
-                return Some(c.session_id);
-            }
+        {
+            return Some(c.session_id);
         }
 
         if candidates

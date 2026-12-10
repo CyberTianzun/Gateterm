@@ -235,7 +235,7 @@ async fn hook_route_replies_with_an_empty_json_object() {
     assert_eq!(r.text().await.unwrap(), "{}");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn installed_hooks_link_terminal_state_and_chat_messages() {
     use std::process::Stdio;
     use tokio::io::AsyncWriteExt;
