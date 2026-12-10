@@ -12,7 +12,6 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
-import android.text.InputType
 import android.util.AttributeSet
 import android.util.LruCache
 import android.view.KeyEvent
@@ -43,7 +42,7 @@ class TerminalView @JvmOverloads constructor(
     var softModifiers: KeyModifiers = KeyModifiers()
     var onModifiersConsumed: () -> Unit = {}
     var inputEnabled: Boolean = true
-    private var composing = false
+    private val imeSession = TerminalImeSession()
     private var deadAccent = 0
     private val textKeys = mutableSetOf<Long>()
     private val layerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -124,49 +123,56 @@ class TerminalView @JvmOverloads constructor(
     }
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
-        // TYPE_NULL 在 Gboard / 三星键盘上经常干脆不弹盘。VISIBLE_PASSWORD
-        // 是终端里常用的「能弹盘、少联想」折中（Termux 同款）。
-        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
-            InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or
-            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or
-            EditorInfo.IME_FLAG_NO_EXTRACT_UI or
-            EditorInfo.IME_ACTION_NONE
+        imeSession.reset()
+        outAttrs.inputType = TerminalIme.INPUT_TYPE
+        outAttrs.imeOptions = TerminalIme.IME_OPTIONS
         return object : BaseInputConnection(this, true) {
+            private fun applyCommit(commit: ImeCommit) {
+                emit(commit.bytes)
+                if (commit.consumeModifiers) consumeModifiers()
+            }
+
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                if (inputEnabled && !text.isNullOrEmpty()) {
-                    val value = text.toString()
-                    val asciiKey = value.length == 1 && value[0].code in 32..126
-                    val modifiers = if (composing && !asciiKey) KeyModifiers() else softModifiers
-                    emit(
-                        keyboard.committedText(
-                            value,
-                            modifiers,
-                            modifyOtherKeys,
-                            kittyKeyboardFlags = term?.kittyKeyboardFlags ?: 0,
-                        )
-                    )
-                    if ((!composing || asciiKey) && value.length == 1 && value[0].code < 128 &&
-                        TerminalKey.fromAscii(value[0]) != null
-                    ) consumeModifiers()
-                }
-                finishComposingText()
+                val commit = imeSession.onCommitText(
+                    text = text,
+                    inputEnabled = inputEnabled,
+                    keyboard = keyboard,
+                    softModifiers = softModifiers,
+                    modifyOtherKeys = modifyOtherKeys,
+                    kittyKeyboardFlags = term?.kittyKeyboardFlags ?: 0,
+                )
                 editable?.clear()
+                super.finishComposingText()
+                applyCommit(commit)
                 return true
             }
 
             override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
-                composing = !text.isNullOrEmpty()
+                imeSession.onSetComposingText(text)
                 return super.setComposingText(text, newCursorPosition)
             }
 
             override fun finishComposingText(): Boolean {
-                composing = false
-                return super.finishComposingText()
+                val commit = imeSession.onFinishComposingText(
+                    pendingEditable = editable?.toString(),
+                    inputEnabled = inputEnabled,
+                    keyboard = keyboard,
+                    softModifiers = softModifiers,
+                    modifyOtherKeys = modifyOtherKeys,
+                    kittyKeyboardFlags = term?.kittyKeyboardFlags ?: 0,
+                )
+                editable?.clear()
+                val result = super.finishComposingText()
+                applyCommit(commit)
+                return result
             }
 
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
-                if (composing) return super.deleteSurroundingText(beforeLength, afterLength)
+                if (imeSession.composing) {
+                    val result = super.deleteSurroundingText(beforeLength, afterLength)
+                    imeSession.onAfterComposingDelete(editable?.length ?: 0)
+                    return result
+                }
                 if (inputEnabled) {
                     val kittyFlags = term?.kittyKeyboardFlags ?: 0
                     repeat(beforeLength.coerceIn(0, 200_000)) {
@@ -188,9 +194,14 @@ class TerminalView @JvmOverloads constructor(
                 return true
             }
 
-            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean =
-                if (composing) super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
-                else deleteSurroundingText(beforeLength, afterLength)
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                if (imeSession.composing) {
+                    val result = super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+                    imeSession.onAfterComposingDelete(editable?.length ?: 0)
+                    return result
+                }
+                return deleteSurroundingText(beforeLength, afterLength)
+            }
 
             override fun sendKeyEvent(event: KeyEvent): Boolean {
                 return this@TerminalView.dispatchKeyEvent(event)
@@ -205,7 +216,7 @@ class TerminalView @JvmOverloads constructor(
         val key = AndroidKeyMapper.key(keyCode)
         val shortcut = event.isCtrlPressed || event.isAltPressed ||
             (event.isShiftPressed && key?.character in listOf(0, 8, 9, 13, 27))
-        if (!composing && !event.isMetaPressed && key != null &&
+        if (!imeSession.composing && !event.isMetaPressed && key != null &&
             event.flags and KeyEvent.FLAG_SOFT_KEYBOARD == 0 &&
             (shortcut || keyboard.hasPressed(AndroidKeyMapper.id(event)))
         ) {
@@ -224,7 +235,7 @@ class TerminalView @JvmOverloads constructor(
         var key = AndroidKeyMapper.key(keyCode)
         val id = AndroidKeyMapper.id(event)
         if (!inputEnabled) return key != null || super.onKeyDown(keyCode, event)
-        if (composing) return super.onKeyDown(keyCode, event)
+        if (imeSession.composing) return super.onKeyDown(keyCode, event)
         val altGr = event.isCtrlPressed && event.metaState and KeyEvent.META_ALT_RIGHT_ON != 0
         val meta = if (altGr) event.metaState else event.metaState and
             (KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK).inv()
