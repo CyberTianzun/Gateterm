@@ -244,6 +244,86 @@ func sanitizeMarkdownLinkUrl(_ raw: String?) -> URL? {
     return url
 }
 
+/// Validates a local file link target emitted by the Markdown parser before routing it to `FileViewerSheet`.
+func sanitizeLocalFileTarget(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    guard !trimmed.unicodeScalars.contains(where: { $0.value <= 0x1F || $0.value == 0x7F }) else {
+        return nil
+    }
+    if trimmed.hasPrefix("#") || trimmed.hasPrefix("?") { return nil }
+
+    let lower = trimmed.lowercased()
+    if lower.hasPrefix("file://") {
+        let rest = String(trimmed.dropFirst(7))
+        let restLower = rest.lowercased()
+        let okHost = rest.hasPrefix("/") || restLower.hasPrefix("localhost/")
+        guard okHost, rest.count > 1 else { return nil }
+        let afterHost = rest.hasPrefix("/") ? rest : String(rest.dropFirst("localhost".count))
+        let afterSlash = String(afterHost.dropFirst(1))
+        let afterSlashLower = afterSlash.lowercased()
+        if afterSlash.isEmpty
+            || afterSlash.hasPrefix("/")
+            || afterSlash.hasPrefix("\\")
+            || afterSlashLower.hasPrefix("%2f")
+            || afterSlashLower.hasPrefix("%5c") {
+            return nil
+        }
+        return trimmed
+    }
+    if trimmed.hasPrefix("//") || trimmed.hasPrefix("\\") || trimmed.hasPrefix("/\\") {
+        return nil
+    }
+    if trimmed.hasPrefix("/") {
+        return trimmed
+    }
+
+    let scalars = Array(trimmed.unicodeScalars)
+    if scalars.count >= 3 {
+        let s0 = scalars[0].value
+        let isAsciiLetter = (0x41...0x5A).contains(s0) || (0x61...0x7A).contains(s0)
+        if isAsciiLetter && scalars[1] == ":" && (scalars[2] == "/" || scalars[2] == "\\") {
+            return trimmed
+        }
+    }
+
+    let prefixBeforeDelim = trimmed
+        .split(whereSeparator: { $0 == "/" || $0 == "?" || $0 == "#" })
+        .first
+        .map(String.init) ?? trimmed
+    if prefixBeforeDelim.contains(":") {
+        // Reject scheme-like prefixes (javascript:, data:, vbscript:, http:, etc.).
+        return nil
+    }
+    return trimmed
+}
+
+/// Lossless internal URL wrapper used by SwiftUI `AttributedString` links so local file links
+/// are intercepted by `OpenURLAction` and never dispatched to `UIApplication.shared.open`.
+enum MarkdownLocalLinkURL {
+    static let scheme = "gateterm-file"
+
+    static func encode(_ rawTarget: String) -> URL? {
+        guard !rawTarget.isEmpty else { return nil }
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = "open"
+        components.queryItems = [URLQueryItem(name: "target", value: rawTarget)]
+        return components.url
+    }
+
+    static func decode(_ url: URL) -> String? {
+        guard url.scheme?.lowercased() == scheme,
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let raw = components.queryItems?.first(where: { $0.name == "target" })?.value,
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+}
+
 func markdownHeadingFontSize(_ level: Int) -> Double {
     switch level {
     case 1: 15.5
@@ -277,7 +357,7 @@ func flattenDeepMarkdownBlocks(
                     stack.append((Int(child), childStrike))
                 }
             }
-        case .heading, .paragraph, .codeBlock, .table, .thematicBreak:
+        case .heading, .paragraph, .image, .codeBlock, .table, .thematicBreak:
             result.append((blockIndex: blockIndex, strikeThrough: strikeThrough))
         }
     }

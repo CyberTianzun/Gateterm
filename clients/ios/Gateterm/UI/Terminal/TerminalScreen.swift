@@ -17,10 +17,16 @@ struct TerminalScreen: View {
     @State private var topBarVisible = true
     @State private var topBarRevealTick = 0
     @State private var chatUserOnly = false
+    @State private var activeFileRequest: FileViewerRequest?
 
     private var softModifiers: KeyModifiers { KeyModifiers(shift: shift, ctrl: ctrl, alt: alt) }
     private var agentId: String? { AgentKeyboardLayouts.agentForTerminal(model.agents, sessionId) }
     private var titleText: String { model.attachedSession.map(sessionTitle) ?? model.selectedConnection?.title ?? "" }
+    private var remoteOrigin: String { model.http?.origin ?? "" }
+    private var remoteToken: String { model.http?.token ?? "" }
+    private var canFetchRemoteFiles: Bool { !remoteOrigin.isEmpty && !remoteToken.isEmpty }
+    private var sessionCwd: String? { model.attachedSession?.cwd }
+    private var chatCwd: String? { AgentSessions.chatAgentFor(model.agents, sessionId)?.cwd ?? sessionCwd }
 
     private func revealTopBar() {
         withAnimation(.easeInOut(duration: 0.2)) {
@@ -42,12 +48,25 @@ struct TerminalScreen: View {
             if sizeClass == .regular && model.openSessionIds.count > 1 && (topBarVisible || model.chatOpen) { tabs }
             if model.reconnecting { ReconnectingBanner() }
             if model.chatOpen {
+                let origin = remoteOrigin
+                let token = remoteToken
+                let cwd = chatCwd
                 ChatView(
                     chat: model.chat,
                     appearance: model.appearance,
                     userOnly: $chatUserOnly,
+                    baseCwd: cwd,
+                    imageScope: origin,
                     onOpenTerminal: model.toggleChat,
-                    onLoadOlder: model.loadOlderChat
+                    onLoadOlder: model.loadOlderChat,
+                    onOpenFile: canFetchRemoteFiles ? { openFileViewer($0) } : nil,
+                    loadLocalImage: canFetchRemoteFiles ? { rawPath in
+                        try? await RemoteFilesClient.shared.fetchContent(
+                            origin: origin,
+                            token: token,
+                            request: FileViewerRequest(rawPath: rawPath, baseCwd: cwd)
+                        ).data
+                    } : nil
                 )
             } else {
                 TerminalSurface(
@@ -57,7 +76,15 @@ struct TerminalScreen: View {
                     topBarVisible: topBarVisible,
                     onModifiersConsumed: clearModifiers,
                     onHideTopBar: hideTopBar,
-                    onRevealTopBar: revealTopBar
+                    onRevealTopBar: revealTopBar,
+                    onOpenFileHyperlink: canFetchRemoteFiles ? { fileUrl in
+                        openFileViewer(
+                            FileViewerRequest.fromTarget(
+                                rawLink: fileUrl,
+                                baseCwd: sessionCwd
+                            )
+                        )
+                    } : nil
                 )
                 ExtraKeysBar(
                     rows: model.extraKeyRows, sessionId: sessionId,
@@ -89,9 +116,19 @@ struct TerminalScreen: View {
             topBarVisible = true
             topBarRevealTick &+= 1
             chatUserOnly = false
+            activeFileRequest = nil
         }
         .onChange(of: model.chatOpen) { _, open in
             if !open { chatUserOnly = false }
+        }
+        .fullScreenCover(item: $activeFileRequest) { req in
+            FileViewerSheet(
+                request: req,
+                origin: remoteOrigin,
+                token: remoteToken,
+                palette: model.appearance.palette,
+                onDismiss: { activeFileRequest = nil }
+            )
         }
         .onDisappear {
             // Releases go to the session that owned the pressed keys, never to the next one.
@@ -241,6 +278,14 @@ struct TerminalScreen: View {
         ctrl = false
         alt = false
         shift = false
+    }
+
+    @MainActor
+    private func openFileViewer(_ req: FileViewerRequest) {
+        guard canFetchRemoteFiles else { return }
+        handle.blur()
+        clearModifiers()
+        activeFileRequest = req
     }
 }
 

@@ -66,13 +66,20 @@ import ai.eclosion.gateterm.android.agent.HistoryEntry
 import ai.eclosion.gateterm.android.agent.HistoryFailure
 import ai.eclosion.gateterm.android.agent.HistoryPage
 import ai.eclosion.gateterm.android.agent.OlderLoadStop
+import ai.eclosion.gateterm.android.appearance.uiPalette
+import ai.eclosion.gateterm.android.files.FileViewerRequest
+import ai.eclosion.gateterm.android.files.RemoteFilesClient
+import ai.eclosion.gateterm.android.ui.files.FileViewerSheet
 import ai.eclosion.gateterm.android.ui.term.ChatView
+import ai.eclosion.gateterm.android.ui.theme.LocalTermAppearance
 import java.text.DateFormat
 import java.util.Date
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,6 +89,8 @@ fun HistoryScreen(
     onLoad: suspend (String, String, Int, Boolean, String) -> HistoryPage,
     onPreview: suspend (HistoryEntry, String?) -> ChatWindow,
     onResume: suspend (HistoryEntry) -> Unit,
+    origin: String = "",
+    token: String = "",
 ) {
     var filters by remember { mutableStateOf(HistoryFilters()) }
     var filtersOpen by remember { mutableStateOf(false) }
@@ -135,7 +144,13 @@ fun HistoryScreen(
         return
     }
     preview?.let { entry ->
-        HistoryConversationScreen(entry = entry, onBack = { preview = null }, onPreview = onPreview)
+        HistoryConversationScreen(
+            entry = entry,
+            onBack = { preview = null },
+            onPreview = onPreview,
+            origin = origin,
+            token = token,
+        )
         return
     }
     Scaffold(
@@ -261,14 +276,36 @@ private fun HistoryConversationScreen(
     entry: HistoryEntry,
     onBack: () -> Unit,
     onPreview: suspend (HistoryEntry, String?) -> ChatWindow,
+    origin: String = "",
+    token: String = "",
 ) {
     val previewScope = rememberCoroutineScope()
+    val palette = LocalTermAppearance.current.uiPalette()
     var chat by remember(entry.key) {
         mutableStateOf(ChatUiState(sessionId = entry.key.hashCode().toLong(), loading = true))
     }
     var error by remember(entry.key) { mutableStateOf<String?>(null) }
     var detailsOpen by remember(entry.key) { mutableStateOf(false) }
     var userOnly by remember(entry.key) { mutableStateOf(false) }
+    var activeFileRequest by remember(entry.key) { mutableStateOf<FileViewerRequest?>(null) }
+    val canFetchRemoteFiles = origin.isNotBlank() && token.isNotBlank()
+    val imageLoader: (suspend (String) -> ByteArray?)? = remember(origin, token, entry.cwd, canFetchRemoteFiles) {
+        if (!canFetchRemoteFiles) {
+            null
+        } else {
+            { rawPath ->
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        RemoteFilesClient.shared.fetchContent(
+                            origin = origin,
+                            token = token,
+                            request = FileViewerRequest(rawPath = rawPath, baseCwd = entry.cwd),
+                        ).bytes
+                    }.getOrNull()
+                }
+            }
+        }
+    }
     var olderJob by remember(entry.key) { mutableStateOf<Job?>(null) }
     var previewRevision by remember { mutableIntStateOf(0) }
 
@@ -434,10 +471,25 @@ private fun HistoryConversationScreen(
                     onLoadOlder = { launchOlder(manual = true) },
                     userOnly = userOnly,
                     onUserOnlyChange = { userOnly = it },
+                    baseCwd = entry.cwd,
+                    imageScope = origin,
+                    onOpenFile = if (canFetchRemoteFiles) { { activeFileRequest = it } } else null,
+                    loadLocalImage = imageLoader,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 )
             }
         }
+    }
+
+    val fileRequest = activeFileRequest
+    if (fileRequest != null && canFetchRemoteFiles) {
+        FileViewerSheet(
+            request = fileRequest,
+            origin = origin,
+            token = token,
+            palette = palette,
+            onDismiss = { activeFileRequest = null },
+        )
     }
 }
 

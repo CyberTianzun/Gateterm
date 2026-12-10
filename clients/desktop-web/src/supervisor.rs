@@ -42,6 +42,8 @@ pub struct Supervisor {
     web_title: gateterm_server::config::SharedWebTitle,
     /// `[mcp]` 配置。重建 HTTP 层时原样带过去。
     mcp: gateterm_server::config::McpConfig,
+    /// `[files]` 配置。重建 HTTP 层时原样带过去。
+    files: gateterm_server::config::FilesConfig,
     running: Option<Running>,
 }
 
@@ -84,8 +86,14 @@ impl Supervisor {
             ),
             web_title: gateterm_server::config::SharedWebTitle::new(web_title),
             mcp,
+            files: Default::default(),
             running: None,
         }
+    }
+
+    pub fn with_files(mut self, files: gateterm_server::config::FilesConfig) -> Self {
+        self.files = files;
+        self
     }
 
     pub fn web_title(&self) -> Option<String> {
@@ -178,6 +186,8 @@ impl Supervisor {
             cloud: self.cloud.clone(),
             web_title: self.web_title.clone(),
             mcp: self.mcp.clone(),
+            files: self.files.clone(),
+            preview_tickets: Arc::new(gateterm_server::files::tickets::PreviewTicketStore::new()),
         };
         gateterm_server::agent::history::start_index(&state, false);
         let join = tokio::spawn(async move {

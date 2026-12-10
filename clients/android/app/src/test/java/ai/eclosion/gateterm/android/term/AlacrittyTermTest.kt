@@ -233,6 +233,17 @@ class AlacrittyTermTest {
         assertEquals(true, t.altScreen)
         assertEquals("\u001b[B\u001b[B", t.encodeWheel(0, 0, -2)!!.toString(Charsets.US_ASCII))
     }
+
+    @Test
+    fun osc8FileHyperlinksAllowLocalAndRejectRemoteHostsThroughFfi() {
+        val t = AlacrittyTerm(40, 4)
+        t.write("\u001b]8;;file:///tmp/demo.md\u0007demo\u001b]8;;\u0007 ".toByteArray())
+        t.write("\u001b]8;;file://localhost/tmp/a.rs\u0007loc\u001b]8;;\u0007 ".toByteArray())
+        t.write("\u001b]8;;file://evil.com/share/x\u0007bad\u001b]8;;\u0007".toByteArray())
+        assertEquals("file:///tmp/demo.md", t.hyperlinkAt(0, 0))
+        assertEquals("file://localhost/tmp/a.rs", t.hyperlinkAt(5, 0))
+        assertNull(t.hyperlinkAt(9, 0))
+    }
 }
 
 private fun row(t: AlacrittyTerm, y: Int): String {

@@ -2,6 +2,10 @@ package ai.eclosion.gateterm.android.ui.term
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,6 +17,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,6 +30,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,6 +42,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -45,6 +53,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
+import androidx.compose.ui.text.LinkInteractionListener
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
@@ -63,15 +72,52 @@ import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
 import ai.eclosion.gateterm.android.R
 import ai.eclosion.gateterm.android.appearance.UiPalette
+import ai.eclosion.gateterm.android.files.FileViewerRequest
+import ai.eclosion.gateterm.android.files.RemoteFiles
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import uniffi.gateterm_cloud_ffi.FfiMdAlign
 import uniffi.gateterm_cloud_ffi.FfiMdBlock
 import uniffi.gateterm_cloud_ffi.FfiMdDocument
+import uniffi.gateterm_cloud_ffi.FfiMdLinkKind
 import uniffi.gateterm_cloud_ffi.FfiMdRun
+import uniffi.gateterm_cloud_ffi.parseFileLinkTarget
 import uniffi.gateterm_cloud_ffi.parseMarkdown
 
 private const val MAX_DEPTH = 16
 private const val COPY_FEEDBACK_MS = 1500L
+private const val INLINE_IMAGE_MAX_DIM_PX = 1440
+private const val INLINE_IMAGE_CACHE_KIB = 8 * 1024
+
+private object InlineMarkdownImageCache {
+    private val cache = object : LruCache<String, Bitmap>(INLINE_IMAGE_CACHE_KIB) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun get(key: String): Bitmap? = synchronized(cache) {
+        cache.get(key)?.takeIf { !it.isRecycled }
+    }
+
+    fun put(key: String, bitmap: Bitmap) = synchronized(cache) {
+        if (!bitmap.isRecycled) cache.put(key, bitmap)
+    }
+}
+
+private data class MarkdownFileContext(
+    val baseCwd: String? = null,
+    val baseFile: String? = null,
+    val imageScope: String = "",
+    val onOpenFile: ((FileViewerRequest) -> Unit)? = null,
+    val loadLocalImage: (suspend (String) -> ByteArray?)? = null,
+)
+
+private data class ActiveMdLink(
+    val kind: FfiMdLinkKind,
+    val target: String,
+)
 
 internal fun Int.toOpaqueColor(): Color = Color(this or 0xFF000000.toInt())
 
@@ -84,6 +130,52 @@ internal fun sanitizeLinkUrl(raw: String?): String? {
         ?: return null
     if (trimmed.length <= scheme.length) return null
     return trimmed
+}
+
+internal fun sanitizeLocalFileTarget(raw: String?): String? {
+    val trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.any { it.code <= 0x1f || it.code == 0x7f }) return null
+    if (trimmed.startsWith("#")) return null
+    if (trimmed.startsWith("file://", ignoreCase = true)) {
+        val rest = trimmed.substring(7)
+        val okHost = rest.startsWith("/") || rest.startsWith("localhost/", ignoreCase = true)
+        return if (okHost && rest.length > 1) trimmed else null
+    }
+    if (trimmed.startsWith("/")) {
+        return if (trimmed.startsWith("//")) null else trimmed
+    }
+    if (trimmed.length >= 3 && trimmed[0].isLetter() && trimmed[0].code < 128 &&
+        trimmed[1] == ':' && (trimmed[2] == '/' || trimmed[2] == '\\')
+    ) {
+        return trimmed
+    }
+    val prefixBeforeDelim = trimmed.substringBefore('/').substringBefore('?').substringBefore('#')
+    if (':' in prefixBeforeDelim) {
+        // Reject scheme-like prefixes (javascript:, data:, vbscript:, http:, etc.)
+        return null
+    }
+    return trimmed
+}
+
+private fun decodeSampledBitmap(bytes: ByteArray, maxDimPx: Int = INLINE_IMAGE_MAX_DIM_PX): Bitmap? {
+    if (bytes.isEmpty()) return null
+    return try {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+        while (maxSide / sample > maxDimPx) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    } catch (_: OutOfMemoryError) {
+        null
+    } catch (_: Exception) {
+        null
+    }
 }
 
 internal fun headingFontSize(level: Int): TextUnit = when (level) {
@@ -102,6 +194,9 @@ internal fun buildMarkdownAnnotatedString(
     runs: List<FfiMdRun>,
     palette: UiPalette,
     baseSize: TextUnit,
+    baseCwd: String? = null,
+    baseFile: String? = null,
+    onOpenFile: ((FileViewerRequest) -> Unit)? = null,
 ): AnnotatedString = buildAnnotatedString {
     val accentColor = palette.accent.toOpaqueColor()
     val codeFg = palette.mdCode.toOpaqueColor()
@@ -112,19 +207,51 @@ internal fun buildMarkdownAnnotatedString(
             textDecoration = TextDecoration.Underline,
         ),
     )
-    var activeLink: String? = null
+    var activeLink: ActiveMdLink? = null
     for (run in runs) {
         if (run.text.isEmpty()) continue
-        val safeLink = sanitizeLinkUrl(run.link)
-        if (safeLink != activeLink) {
-            if (activeLink != null) pop()
-            if (safeLink != null) {
-                pushLink(LinkAnnotation.Url(url = safeLink, styles = linkStyle))
+        val resolvedLink = when (run.linkKind) {
+            FfiMdLinkKind.EXTERNAL -> sanitizeLinkUrl(run.link)?.let { ActiveMdLink(FfiMdLinkKind.EXTERNAL, it) }
+            FfiMdLinkKind.LOCAL_FILE -> if (onOpenFile != null) {
+                sanitizeLocalFileTarget(run.link)?.let { ActiveMdLink(FfiMdLinkKind.LOCAL_FILE, it) }
+            } else {
+                null
             }
-            activeLink = safeLink
+            FfiMdLinkKind.NONE -> null
+        }
+        if (resolvedLink != activeLink) {
+            if (activeLink != null) pop()
+            if (resolvedLink != null) {
+                when (resolvedLink.kind) {
+                    FfiMdLinkKind.EXTERNAL -> {
+                        pushLink(LinkAnnotation.Url(url = resolvedLink.target, styles = linkStyle))
+                    }
+                    FfiMdLinkKind.LOCAL_FILE -> {
+                        val targetRaw = resolvedLink.target
+                        val listener = LinkInteractionListener {
+                            onOpenFile?.invoke(
+                                FileViewerRequest.fromTarget(
+                                    rawLink = targetRaw,
+                                    baseCwd = baseCwd,
+                                    baseFile = baseFile,
+                                ),
+                            )
+                        }
+                        pushLink(
+                            LinkAnnotation.Clickable(
+                                tag = "local-file",
+                                styles = linkStyle,
+                                linkInteractionListener = listener,
+                            ),
+                        )
+                    }
+                    FfiMdLinkKind.NONE -> Unit
+                }
+            }
+            activeLink = resolvedLink
         }
         val decoration = when {
-            run.strikethrough && safeLink != null ->
+            run.strikethrough && resolvedLink != null ->
                 TextDecoration.combine(listOf(TextDecoration.LineThrough, TextDecoration.Underline))
             run.strikethrough -> TextDecoration.LineThrough
             else -> null
@@ -150,9 +277,22 @@ fun ChatMarkdown(
     text: String,
     palette: UiPalette,
     modifier: Modifier = Modifier,
+    baseCwd: String? = null,
+    baseFile: String? = null,
+    imageScope: String = "",
+    onOpenFile: ((FileViewerRequest) -> Unit)? = null,
+    loadLocalImage: (suspend (String) -> ByteArray?)? = null,
 ) {
     val doc = remember(text) { parseMarkdown(text) }
     if (doc.root.isEmpty()) return
+
+    val fileContext = MarkdownFileContext(
+        baseCwd = baseCwd,
+        baseFile = baseFile,
+        imageScope = imageScope,
+        onOpenFile = onOpenFile,
+        loadLocalImage = loadLocalImage,
+    )
 
     val baseUriHandler = LocalUriHandler.current
     val safeUriHandler = remember(baseUriHandler) {
@@ -174,6 +314,7 @@ fun ChatMarkdown(
                 doc = doc,
                 indices = doc.root,
                 palette = palette,
+                fileContext = fileContext,
                 depth = 0,
                 listDepth = 0,
                 strikeThrough = false,
@@ -187,12 +328,19 @@ private fun MarkdownBlockList(
     doc: FfiMdDocument,
     indices: List<UInt>,
     palette: UiPalette,
+    fileContext: MarkdownFileContext,
     depth: Int,
     listDepth: Int,
     strikeThrough: Boolean,
 ) {
     if (depth >= MAX_DEPTH - 1) {
-        MarkdownFlattenedBlocks(doc = doc, indices = indices, palette = palette, strikeThrough = strikeThrough)
+        MarkdownFlattenedBlocks(
+            doc = doc,
+            indices = indices,
+            palette = palette,
+            fileContext = fileContext,
+            strikeThrough = strikeThrough,
+        )
         return
     }
     indices.forEach { idx ->
@@ -201,6 +349,7 @@ private fun MarkdownBlockList(
             doc = doc,
             block = block,
             palette = palette,
+            fileContext = fileContext,
             depth = depth,
             listDepth = listDepth,
             strikeThrough = strikeThrough,
@@ -238,6 +387,7 @@ internal fun flattenDeepBlocks(
             }
             is FfiMdBlock.Heading,
             is FfiMdBlock.Paragraph,
+            is FfiMdBlock.Image,
             is FfiMdBlock.CodeBlock,
             is FfiMdBlock.Table,
             FfiMdBlock.ThematicBreak -> result.add(blockIndex to strikeThrough)
@@ -251,6 +401,7 @@ private fun MarkdownFlattenedBlocks(
     doc: FfiMdDocument,
     indices: List<UInt>,
     palette: UiPalette,
+    fileContext: MarkdownFileContext,
     strikeThrough: Boolean,
 ) {
     val flattened = remember(doc, indices, strikeThrough) {
@@ -258,7 +409,12 @@ private fun MarkdownFlattenedBlocks(
     }
     flattened.forEach { (blockIndex, leafStrike) ->
         val block = doc.blocks.getOrNull(blockIndex) ?: return@forEach
-        MarkdownLeafBlock(block = block, palette = palette, strikeThrough = leafStrike)
+        MarkdownLeafBlock(
+            block = block,
+            palette = palette,
+            fileContext = fileContext,
+            strikeThrough = leafStrike,
+        )
     }
 }
 
@@ -266,13 +422,15 @@ private fun MarkdownFlattenedBlocks(
 private fun MarkdownLeafBlock(
     block: FfiMdBlock,
     palette: UiPalette,
+    fileContext: MarkdownFileContext,
     strikeThrough: Boolean,
 ) {
     when (block) {
-        is FfiMdBlock.Heading -> MarkdownHeading(block, palette, strikeThrough)
-        is FfiMdBlock.Paragraph -> MarkdownParagraph(block.runs, palette, strikeThrough)
+        is FfiMdBlock.Heading -> MarkdownHeading(block, palette, fileContext, strikeThrough)
+        is FfiMdBlock.Paragraph -> MarkdownParagraph(block.runs, palette, fileContext, strikeThrough)
+        is FfiMdBlock.Image -> MarkdownLocalImage(block, palette, fileContext)
         is FfiMdBlock.CodeBlock -> MarkdownCodeBlock(block, palette)
-        is FfiMdBlock.Table -> MarkdownTable(block, palette)
+        is FfiMdBlock.Table -> MarkdownTable(block, palette, fileContext)
         FfiMdBlock.ThematicBreak -> HorizontalDivider(
             thickness = 1.dp,
             color = palette.line.toOpaqueColor(),
@@ -287,6 +445,7 @@ private fun MarkdownBlock(
     doc: FfiMdDocument,
     block: FfiMdBlock,
     palette: UiPalette,
+    fileContext: MarkdownFileContext,
     depth: Int,
     listDepth: Int,
     strikeThrough: Boolean,
@@ -294,11 +453,12 @@ private fun MarkdownBlock(
     when (block) {
         is FfiMdBlock.Heading,
         is FfiMdBlock.Paragraph,
+        is FfiMdBlock.Image,
         is FfiMdBlock.CodeBlock,
         is FfiMdBlock.Table,
-        FfiMdBlock.ThematicBreak -> MarkdownLeafBlock(block, palette, strikeThrough)
-        is FfiMdBlock.BlockQuote -> MarkdownBlockQuote(doc, block, palette, depth, listDepth, strikeThrough)
-        is FfiMdBlock.ListBlock -> MarkdownList(doc, block, palette, depth, listDepth, strikeThrough)
+        FfiMdBlock.ThematicBreak -> MarkdownLeafBlock(block, palette, fileContext, strikeThrough)
+        is FfiMdBlock.BlockQuote -> MarkdownBlockQuote(doc, block, palette, fileContext, depth, listDepth, strikeThrough)
+        is FfiMdBlock.ListBlock -> MarkdownList(doc, block, palette, fileContext, depth, listDepth, strikeThrough)
     }
 }
 
@@ -306,13 +466,21 @@ private fun MarkdownBlock(
 private fun MarkdownHeading(
     block: FfiMdBlock.Heading,
     palette: UiPalette,
+    fileContext: MarkdownFileContext,
     strikeThrough: Boolean,
 ) {
     val level = block.level.toInt().coerceIn(1, 6)
     val size = headingFontSize(level)
     val lineHeight = (size.value * 1.45f).sp
-    val annotated = remember(block.runs, palette, size) {
-        buildMarkdownAnnotatedString(block.runs, palette, size)
+    val annotated = remember(block.runs, palette, size, fileContext.baseCwd, fileContext.baseFile, fileContext.onOpenFile) {
+        buildMarkdownAnnotatedString(
+            runs = block.runs,
+            palette = palette,
+            baseSize = size,
+            baseCwd = fileContext.baseCwd,
+            baseFile = fileContext.baseFile,
+            onOpenFile = fileContext.onOpenFile,
+        )
     }
     Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth()) {
@@ -348,11 +516,19 @@ private fun MarkdownHeading(
 private fun MarkdownParagraph(
     runs: List<FfiMdRun>,
     palette: UiPalette,
+    fileContext: MarkdownFileContext,
     strikeThrough: Boolean,
 ) {
     val size = 13.sp
-    val annotated = remember(runs, palette, size) {
-        buildMarkdownAnnotatedString(runs, palette, size)
+    val annotated = remember(runs, palette, size, fileContext.baseCwd, fileContext.baseFile, fileContext.onOpenFile) {
+        buildMarkdownAnnotatedString(
+            runs = runs,
+            palette = palette,
+            baseSize = size,
+            baseCwd = fileContext.baseCwd,
+            baseFile = fileContext.baseFile,
+            onOpenFile = fileContext.onOpenFile,
+        )
     }
     SelectionContainer {
         Text(
@@ -364,6 +540,129 @@ private fun MarkdownParagraph(
                 color = palette.foreground.toOpaqueColor(),
                 textDecoration = if (strikeThrough) TextDecoration.LineThrough else null,
             ),
+        )
+    }
+}
+
+@Composable
+private fun MarkdownLocalImage(
+    block: FfiMdBlock.Image,
+    palette: UiPalette,
+    fileContext: MarkdownFileContext,
+) {
+    val safeTarget = remember(block.src) { sanitizeLocalFileTarget(block.src) }
+    val parsed = remember(safeTarget) { safeTarget?.let(::parseFileLinkTarget) }
+    val rawPath = parsed?.rawPath ?: block.src
+    val label = block.alt.trim().ifEmpty { RemoteFiles.basenameOf(rawPath) }
+    val isSvg = remember(rawPath) { RemoteFiles.isSvgPath(rawPath) }
+    val cacheKey = "${fileContext.imageScope}|${fileContext.baseFile.orEmpty()}|${fileContext.baseCwd.orEmpty()}|$rawPath"
+
+    val openImage: (() -> Unit)? = if (safeTarget != null && fileContext.onOpenFile != null) {
+        {
+            fileContext.onOpenFile.invoke(
+                FileViewerRequest.fromTarget(
+                    rawLink = safeTarget,
+                    baseCwd = fileContext.baseCwd,
+                    baseFile = fileContext.baseFile,
+                ),
+            )
+        }
+    } else {
+        null
+    }
+
+    val hasImageLoader = fileContext.loadLocalImage != null
+    val currentImageLoader by rememberUpdatedState(fileContext.loadLocalImage)
+
+    var bitmap by remember(cacheKey) { mutableStateOf(InlineMarkdownImageCache.get(cacheKey)) }
+    var failedOrSvg by remember(cacheKey) { mutableStateOf(isSvg) }
+    var loading by remember(cacheKey) {
+        mutableStateOf(!isSvg && bitmap == null && safeTarget != null && hasImageLoader)
+    }
+
+    LaunchedEffect(cacheKey, hasImageLoader) {
+        val loader = currentImageLoader
+        if (isSvg || safeTarget == null || loader == null) {
+            loading = false
+            return@LaunchedEffect
+        }
+        val cached = InlineMarkdownImageCache.get(cacheKey)
+        if (cached != null) {
+            bitmap = cached
+            loading = false
+            return@LaunchedEffect
+        }
+        loading = true
+        failedOrSvg = false
+        try {
+            val bytes = loader(rawPath)
+            if (bytes == null || bytes.isEmpty() || RemoteFiles.looksLikeSvgBytes(bytes)) {
+                failedOrSvg = true
+            } else {
+                val decoded = withContext(Dispatchers.Default) { decodeSampledBitmap(bytes) }
+                if (decoded != null) {
+                    InlineMarkdownImageCache.put(cacheKey, decoded)
+                    bitmap = decoded
+                } else {
+                    failedOrSvg = true
+                }
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            failedOrSvg = true
+        } finally {
+            loading = false
+        }
+    }
+
+    val bmp = bitmap
+    val shape = RoundedCornerShape(6.dp)
+    if (bmp != null && !bmp.isRecycled && !failedOrSvg) {
+        Box(
+            modifier = Modifier
+                .clip(shape)
+                .background(palette.panel.toOpaqueColor())
+                .border(1.dp, palette.line.toOpaqueColor(), shape)
+                .then(
+                    if (openImage != null) {
+                        Modifier.clickable(role = Role.Button, onClick = openImage)
+                    } else {
+                        Modifier
+                    },
+                ),
+        ) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = label,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 240.dp),
+            )
+        }
+    } else {
+        val chipText = if (loading) "[$label] …" else "[$label]"
+        Text(
+            text = chipText,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.5.sp,
+            lineHeight = 18.sp,
+            color = (if (openImage != null) palette.accent else palette.dim).toOpaqueColor(),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .clip(shape)
+                .background(palette.panel.toOpaqueColor())
+                .border(1.dp, palette.line.toOpaqueColor(), shape)
+                .then(
+                    if (openImage != null) {
+                        Modifier.clickable(role = Role.Button, onClick = openImage)
+                    } else {
+                        Modifier
+                    },
+                )
+                .padding(horizontal = 10.dp, vertical = 6.dp),
         )
     }
 }
@@ -457,12 +756,13 @@ private fun MarkdownBlockQuote(
     doc: FfiMdDocument,
     block: FfiMdBlock.BlockQuote,
     palette: UiPalette,
+    fileContext: MarkdownFileContext,
     depth: Int,
     listDepth: Int,
     strikeThrough: Boolean,
 ) {
     if (depth >= MAX_DEPTH - 1) {
-        MarkdownFlattenedBlocks(doc, block.children, palette, strikeThrough)
+        MarkdownFlattenedBlocks(doc, block.children, palette, fileContext, strikeThrough)
         return
     }
     val barColor = palette.accent.toOpaqueColor()
@@ -482,7 +782,7 @@ private fun MarkdownBlockQuote(
             .padding(start = 12.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        MarkdownBlockList(doc, block.children, palette, depth + 1, listDepth, strikeThrough)
+        MarkdownBlockList(doc, block.children, palette, fileContext, depth + 1, listDepth, strikeThrough)
     }
 }
 
@@ -491,6 +791,7 @@ private fun MarkdownList(
     doc: FfiMdDocument,
     block: FfiMdBlock.ListBlock,
     palette: UiPalette,
+    fileContext: MarkdownFileContext,
     depth: Int,
     listDepth: Int,
     strikeThrough: Boolean,
@@ -498,7 +799,7 @@ private fun MarkdownList(
     if (depth >= MAX_DEPTH - 1) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             block.items.forEach { item ->
-                MarkdownFlattenedBlocks(doc, item.children, palette, strikeThrough || (item.checked == true))
+                MarkdownFlattenedBlocks(doc, item.children, palette, fileContext, strikeThrough || (item.checked == true))
             }
         }
         return
@@ -542,6 +843,7 @@ private fun MarkdownList(
                             doc = doc,
                             block = firstBlock,
                             palette = palette,
+                            fileContext = fileContext,
                             depth = depth + 1,
                             listDepth = listDepth + 1,
                             strikeThrough = strikeThrough || isCheckedTask,
@@ -551,6 +853,7 @@ private fun MarkdownList(
                                 doc = doc,
                                 indices = item.children.drop(1),
                                 palette = palette,
+                                fileContext = fileContext,
                                 depth = depth + 1,
                                 listDepth = listDepth + 1,
                                 strikeThrough = strikeThrough,
@@ -561,6 +864,7 @@ private fun MarkdownList(
                             doc = doc,
                             indices = item.children,
                             palette = palette,
+                            fileContext = fileContext,
                             depth = depth + 1,
                             listDepth = listDepth + 1,
                             strikeThrough = strikeThrough || isCheckedTask,
@@ -581,6 +885,7 @@ private class TableGridMetrics {
 private fun MarkdownTable(
     block: FfiMdBlock.Table,
     palette: UiPalette,
+    fileContext: MarkdownFileContext,
 ) {
     val colCount = maxOf(
         block.headers.size,
@@ -642,6 +947,7 @@ private fun MarkdownTable(
                         TableCellView(
                             runs = cell?.runs.orEmpty(),
                             palette = palette,
+                            fileContext = fileContext,
                             align = align,
                             isHeader = true,
                         )
@@ -653,6 +959,7 @@ private fun MarkdownTable(
                             TableCellView(
                                 runs = cell?.runs.orEmpty(),
                                 palette = palette,
+                                fileContext = fileContext,
                                 align = align,
                                 isHeader = false,
                             )
@@ -699,12 +1006,20 @@ private fun MarkdownTable(
 private fun TableCellView(
     runs: List<FfiMdRun>,
     palette: UiPalette,
+    fileContext: MarkdownFileContext,
     align: TextAlign,
     isHeader: Boolean,
 ) {
     val size = 12.5.sp
-    val annotated = remember(runs, palette, size) {
-        buildMarkdownAnnotatedString(runs, palette, size)
+    val annotated = remember(runs, palette, size, fileContext.baseCwd, fileContext.baseFile, fileContext.onOpenFile) {
+        buildMarkdownAnnotatedString(
+            runs = runs,
+            palette = palette,
+            baseSize = size,
+            baseCwd = fileContext.baseCwd,
+            baseFile = fileContext.baseFile,
+            onOpenFile = fileContext.onOpenFile,
+        )
     }
     Box(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
         Text(

@@ -1073,6 +1073,8 @@ mod tests {
             cloud: Default::default(),
             web_title: Default::default(),
             mcp: Default::default(),
+            files: Default::default(),
+            preview_tickets: Arc::new(crate::files::tickets::PreviewTicketStore::new()),
         };
 
         // Already-exited PTY must not leak a claimed watcher.

@@ -183,6 +183,11 @@ private struct HistoryConversationView: View {
     @State private var olderTask: Task<Void, Never>?
     @State private var previewRevision: UInt64 = 0
     @State private var olderRunToken: UInt64 = 0
+    @State private var activeFileRequest: FileViewerRequest?
+
+    private var remoteOrigin: String { model.http?.origin ?? "" }
+    private var remoteToken: String { model.http?.token ?? "" }
+    private var canFetchRemoteFiles: Bool { !remoteOrigin.isEmpty && !remoteToken.isEmpty }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -201,12 +206,25 @@ private struct HistoryConversationView: View {
             if let error {
                 ContentUnavailableView(historyErrorText(error), systemImage: "exclamationmark.triangle")
             } else {
+                let origin = remoteOrigin
+                let token = remoteToken
+                let cwd = entry.cwd
                 ChatView(
                     chat: chat,
                     appearance: model.appearance,
                     userOnly: $userOnly,
+                    baseCwd: cwd,
+                    imageScope: origin,
                     onOpenTerminal: { dismiss() },
-                    onLoadOlder: { startOlderPreview(manual: true) }
+                    onLoadOlder: { startOlderPreview(manual: true) },
+                    onOpenFile: canFetchRemoteFiles ? { activeFileRequest = $0 } : nil,
+                    loadLocalImage: canFetchRemoteFiles ? { rawPath in
+                        try? await RemoteFilesClient.shared.fetchContent(
+                            origin: origin,
+                            token: token,
+                            request: FileViewerRequest(rawPath: rawPath, baseCwd: cwd)
+                        ).data
+                    } : nil
                 )
             }
         }
@@ -241,6 +259,16 @@ private struct HistoryConversationView: View {
         .onChange(of: entry.id) { _, _ in
             cancelOlderPreview()
             userOnly = false
+            activeFileRequest = nil
+        }
+        .fullScreenCover(item: $activeFileRequest) { req in
+            FileViewerSheet(
+                request: req,
+                origin: remoteOrigin,
+                token: remoteToken,
+                palette: model.appearance.palette,
+                onDismiss: { activeFileRequest = nil }
+            )
         }
         .onDisappear {
             cancelOlderPreview()

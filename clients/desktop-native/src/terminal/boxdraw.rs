@@ -10,7 +10,7 @@ use gpui::{Bounds, Hsla, Pixels, Window, fill, point, px, size};
 pub enum BoxInk {
     Rect(Bounds<Pixels>),
     Shade(Bounds<Pixels>, f32),
-    Path(gpui::Path<Pixels>),
+    Path(gpui::Path),
 }
 
 #[inline]
@@ -291,26 +291,20 @@ impl Cell {
         const SEGS: usize = 3;
         const INNER_PTS: usize = 4;
         let step = std::f32::consts::FRAC_PI_2 / SEGS as f32;
-        let mut path: Option<gpui::Path<Pixels>> = None;
+        let mut builder = gpui::PathBuilder::fill();
         for i in 0..SEGS {
             let t0 = step * i as f32;
             let t1 = step * (i + 1) as f32;
-            let start = at(r + h, t0);
-            let p = match path.as_mut() {
-                Some(p) => {
-                    p.move_to(start);
-                    p
-                }
-                None => path.insert(gpui::Path::new(start)),
-            };
+            builder.move_to(at(r + h, t0));
             let ctrl = at((r + h) / (step * 0.5).cos(), (t0 + t1) * 0.5);
-            p.curve_to(at(r + h, t1), ctrl);
-            p.line_to(at(r - h, t1));
+            builder.curve_to(at(r + h, t1), ctrl);
+            builder.line_to(at(r - h, t1));
             for k in (0..INNER_PTS).rev() {
-                p.line_to(at(r - h, t0 + (t1 - t0) * k as f32 / INNER_PTS as f32));
+                builder.line_to(at(r - h, t0 + (t1 - t0) * k as f32 / INNER_PTS as f32));
             }
+            builder.close();
         }
-        if let Some(p) = path {
+        if let Ok(p) = builder.build() {
             ink.push(BoxInk::Path(p));
         }
         Some(ink)
@@ -358,16 +352,21 @@ impl Cell {
         let v = self.t * (w * w + hgt * hgt).sqrt() / w.max(1.0);
         let p = |x: f32, y: f32| point(px(x), px(y));
         let quad = |top_x: f32, bot_x: f32| {
-            let mut path = gpui::Path::new(p(top_x, self.y0));
-            path.line_to(p(top_x, self.y0 + v));
-            path.line_to(p(bot_x, self.y1));
-            path.line_to(p(bot_x, self.y1 - v));
-            BoxInk::Path(path)
+            let mut builder = gpui::PathBuilder::fill();
+            builder.move_to(p(top_x, self.y0));
+            builder.line_to(p(top_x, self.y0 + v));
+            builder.line_to(p(bot_x, self.y1));
+            builder.line_to(p(bot_x, self.y1 - v));
+            builder.close();
+            builder.build().ok().map(BoxInk::Path)
         };
         Some(match c {
-            '╱' => vec![quad(self.x1, self.x0)],
-            '╲' => vec![quad(self.x0, self.x1)],
-            '╳' => vec![quad(self.x1, self.x0), quad(self.x0, self.x1)],
+            '╱' => quad(self.x1, self.x0).into_iter().collect(),
+            '╲' => quad(self.x0, self.x1).into_iter().collect(),
+            '╳' => [quad(self.x1, self.x0), quad(self.x0, self.x1)]
+                .into_iter()
+                .flatten()
+                .collect(),
             _ => return None,
         })
     }

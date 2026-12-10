@@ -842,6 +842,8 @@ mod tests {
                 enabled,
                 ..Default::default()
             },
+            files: Default::default(),
+            preview_tickets: Arc::new(crate::files::tickets::PreviewTicketStore::new()),
         }
     }
 

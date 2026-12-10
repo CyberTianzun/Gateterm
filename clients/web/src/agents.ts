@@ -30,6 +30,8 @@ export interface AgentSession {
   supports_transcript?: boolean;
   /** 完整 agent 会话标题(用于悬停提示) */
   title?: string | null;
+  /** agent 当前工作目录(用于解析相对文件链接) */
+  cwd?: string | null;
 }
 
 export type AgentMap = Map<string, AgentSession>;

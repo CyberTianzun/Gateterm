@@ -17,6 +17,10 @@ pub enum MdBlock {
     Paragraph {
         runs: Vec<MdRun>,
     },
+    Image {
+        alt: String,
+        src: String,
+    },
     CodeBlock {
         lang: Option<String>,
         code: String,
@@ -59,6 +63,23 @@ pub enum MdAlign {
     Right,
 }
 
+/// Classification of a validated Markdown link or image destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MdLinkKind {
+    #[default]
+    None,
+    External,
+    LocalFile,
+}
+
+/// Parsed local file link destination with optional 1-based line anchor range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileLinkTarget {
+    pub raw_path: String,
+    pub line_start: Option<u32>,
+    pub line_end: Option<u32>,
+}
+
 /// A styled inline text span with optional sanitized hyperlink target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MdRun {
@@ -68,29 +89,273 @@ pub struct MdRun {
     pub strikethrough: bool,
     pub code: bool,
     pub link: Option<String>,
+    pub link_kind: MdLinkKind,
 }
 
-/// Validates a link destination against the allowed URI scheme whitelist
-/// (`http://`, `https://`, `mailto:`, case-insensitive) and rejects empty
-/// strings or strings containing ASCII control characters.
-pub fn sanitize_link_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x1f || b == 0x7f) {
-        return None;
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
-    let scheme_len = ["https://", "http://", "mailto:"]
-        .into_iter()
-        .find(|scheme| {
-            trimmed
-                .get(..scheme.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
-        })
-        .map(str::len)?;
+}
 
-    if trimmed.len() <= scheme_len {
+/// Validates a `file://` URI against local-only rules:
+/// - `file:///` (empty host) or `file://localhost/` (case-insensitive)
+/// - non-empty path after the leading `/`
+/// - no raw or percent-encoded ASCII control characters
+/// - rejects UNC / remote-host evasions (`file://evil.com/...`, `file:////...`,
+///   `file:///\...`, `file:///%2F...`, `file:///%5C%5C...`)
+pub(crate) fn is_safe_local_file_uri(uri: &str) -> bool {
+    if uri.is_empty() || uri.chars().any(char::is_control) {
+        return false;
+    }
+    if !starts_with_ignore_ascii_case(uri, "file://") {
+        return false;
+    }
+    let rest = &uri[7..];
+    let without_frag = rest.split('#').next().unwrap_or(rest);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let Some(slash_idx) = without_query.find('/') else {
+        return false;
+    };
+    let authority = &without_query[..slash_idx];
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    let path_part = &without_query[slash_idx..];
+    if path_part.len() <= 1 {
+        return false;
+    }
+    let after_slash = &path_part[1..];
+    let first_decoded = if after_slash.starts_with('%') {
+        let bytes = after_slash.as_bytes();
+        if bytes.len() < 3 {
+            return false;
+        }
+        let (Some(hi), Some(lo)) = (hex_val(bytes[1]), hex_val(bytes[2])) else {
+            return false;
+        };
+        (hi << 4) | lo
+    } else {
+        after_slash.as_bytes()[0]
+    };
+    if first_decoded == b'/' || first_decoded == b'\\' {
+        return false;
+    }
+    let bytes = path_part.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return false;
+            }
+            let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) else {
+                return false;
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded <= 0x1f || decoded == 0x7f {
+                return false;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+fn is_windows_abs_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Classifies a Markdown link or image destination into [`MdLinkKind::External`],
+/// [`MdLinkKind::LocalFile`], or `None` when empty, unsafe, or a pure fragment.
+pub fn classify_link(raw: &str) -> Option<(MdLinkKind, String)> {
+    if raw.chars().any(char::is_control) {
         return None;
     }
-    Some(trimmed.to_string())
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    for scheme in ["https://", "http://", "mailto:"] {
+        if starts_with_ignore_ascii_case(trimmed, scheme) {
+            return (trimmed.len() > scheme.len())
+                .then(|| (MdLinkKind::External, trimmed.to_string()));
+        }
+    }
+
+    if starts_with_ignore_ascii_case(trimmed, "file://") {
+        return is_safe_local_file_uri(trimmed)
+            .then(|| (MdLinkKind::LocalFile, trimmed.to_string()));
+    }
+
+    if trimmed.starts_with('#') || trimmed.starts_with('?') {
+        return None;
+    }
+
+    if trimmed.starts_with("//") || trimmed.starts_with('\\') || trimmed.starts_with(r"/\") {
+        return None;
+    }
+
+    if trimmed.starts_with('/') || is_windows_abs_path(trimmed) {
+        return Some((MdLinkKind::LocalFile, trimmed.to_string()));
+    }
+
+    let first_delim = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    if trimmed[..first_delim].contains(':') {
+        return None;
+    }
+
+    Some((MdLinkKind::LocalFile, trimmed.to_string()))
+}
+
+/// Validates a link destination against the external URI scheme whitelist
+/// (`http://`, `https://`, `mailto:`, case-insensitive) and rejects empty
+/// strings, local file links, or strings containing control characters.
+pub fn sanitize_link_url(raw: &str) -> Option<String> {
+    match classify_link(raw) {
+        Some((MdLinkKind::External, url)) => Some(url),
+        _ => None,
+    }
+}
+
+fn parse_positive_line(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = s.parse().ok()?;
+    (n >= 1).then_some(n)
+}
+
+fn parse_non_neg_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn parse_hash_line_anchor(s: &str) -> Option<(&str, u32, Option<u32>)> {
+    let hash_idx = s.rfind('#')?;
+    if hash_idx == 0 {
+        return None;
+    }
+    let path_part = &s[..hash_idx];
+    let frag = &s[hash_idx + 1..];
+    let rest = frag.strip_prefix('L')?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((start_str, end_raw)) = rest.split_once('-') {
+        let end_str = end_raw.strip_prefix('L').unwrap_or(end_raw);
+        let start = parse_positive_line(start_str)?;
+        let end = parse_positive_line(end_str)?;
+        if end < start {
+            return None;
+        }
+        Some((path_part, start, Some(end)))
+    } else {
+        let start = parse_positive_line(rest)?;
+        Some((path_part, start, None))
+    }
+}
+
+fn parse_colon_line_anchor(s: &str) -> Option<(&str, u32, Option<u32>)> {
+    let sep_end = s.rfind(['/', '\\']).map_or(0, |i| i + 1);
+    let segment = &s[sep_end..];
+    if segment.contains('#') || segment.contains('?') {
+        return None;
+    }
+    if sep_end == 0 {
+        let bytes = segment.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return None;
+        }
+    }
+
+    let last_colon = segment.rfind(':')?;
+    if last_colon == 0 {
+        return None;
+    }
+    let before_last = &segment[..last_colon];
+    let after_last = &segment[last_colon + 1..];
+
+    // Check `<file>:<line>:<col>` first so `:0:8` rejects cleanly without falling through.
+    if !after_last.is_empty()
+        && after_last.bytes().all(|b| b.is_ascii_digit())
+        && let Some(prev_colon) = before_last.rfind(':')
+    {
+        let line_str = &before_last[prev_colon + 1..];
+        if !line_str.is_empty() && line_str.bytes().all(|b| b.is_ascii_digit()) {
+            if prev_colon == 0 {
+                return None;
+            }
+            let line = parse_positive_line(line_str)?;
+            let _col = parse_non_neg_u32(after_last)?;
+            let cut = sep_end + prev_colon;
+            return Some((&s[..cut], line, None));
+        }
+    }
+
+    // Check `<file>:<start>-<end>`.
+    if let Some((start_str, end_str)) = after_last.split_once('-') {
+        if !start_str.is_empty()
+            && start_str.bytes().all(|b| b.is_ascii_digit())
+            && !end_str.is_empty()
+            && end_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            if let Some(prev_colon) = before_last.rfind(':') {
+                let prev_tail = &before_last[prev_colon + 1..];
+                if !prev_tail.is_empty() && prev_tail.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+            }
+            let start = parse_positive_line(start_str)?;
+            let end = parse_positive_line(end_str)?;
+            if end < start {
+                return None;
+            }
+            let cut = sep_end + last_colon;
+            return Some((&s[..cut], start, Some(end)));
+        }
+        return None;
+    }
+
+    // Check `<file>:<line>`.
+    let line = parse_positive_line(after_last)?;
+    let cut = sep_end + last_colon;
+    Some((&s[..cut], line, None))
+}
+
+/// Extracts an optional trailing 1-based line anchor (`#L42`, `#L10-L25`, `#L10-25`,
+/// `:42`, `:42:8`, `:10-20`) from a local file link target while preserving Windows
+/// drive colons and `#` characters inside directory/file names.
+///
+/// 0-based line numbers, reversed ranges (`end < start`), and overflowing values are
+/// rejected cleanly by returning the target unmodified with `line_start = None, line_end = None`.
+pub fn parse_file_link_target(raw: &str) -> FileLinkTarget {
+    let trimmed = raw.trim();
+    if let Some((path, start, end)) =
+        parse_hash_line_anchor(trimmed).or_else(|| parse_colon_line_anchor(trimmed))
+    {
+        return FileLinkTarget {
+            raw_path: path.to_string(),
+            line_start: Some(start),
+            line_end: end,
+        };
+    }
+    FileLinkTarget {
+        raw_path: trimmed.to_string(),
+        line_start: None,
+        line_end: None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +367,7 @@ struct InlineStyle {
 
 struct PendingImage {
     alt: String,
-    link: Option<String>,
+    target: Option<(MdLinkKind, String)>,
 }
 
 struct PendingText {
@@ -110,14 +375,85 @@ struct PendingText {
     style: InlineStyle,
 }
 
+#[derive(Default)]
+enum StandaloneImageState {
+    #[default]
+    Empty,
+    SingleLocalImage {
+        alt: String,
+        src: String,
+    },
+    Disqualified,
+}
+
+#[derive(Default)]
+struct ParagraphBuf {
+    runs: Vec<MdRun>,
+    standalone_image: StandaloneImageState,
+}
+
+impl ParagraphBuf {
+    fn is_empty(&self) -> bool {
+        self.runs.is_empty() && matches!(self.standalone_image, StandaloneImageState::Empty)
+    }
+
+    fn push_run(&mut self, run: MdRun) {
+        if run.text.is_empty() {
+            return;
+        }
+        if run.code || run.link.is_some() || !run.text.trim().is_empty() {
+            self.standalone_image = StandaloneImageState::Disqualified;
+        }
+        push_merged_run(&mut self.runs, run);
+    }
+
+    fn push_local_image(&mut self, alt: String, src: String, style: InlineStyle) {
+        self.standalone_image = match self.standalone_image {
+            StandaloneImageState::Empty => StandaloneImageState::SingleLocalImage {
+                alt: alt.clone(),
+                src: src.clone(),
+            },
+            StandaloneImageState::SingleLocalImage { .. } | StandaloneImageState::Disqualified => {
+                StandaloneImageState::Disqualified
+            }
+        };
+        let rendered_alt = if alt.is_empty() {
+            format!("[{src}]")
+        } else {
+            format!("[{alt}]")
+        };
+        push_merged_run(
+            &mut self.runs,
+            MdRun {
+                text: rendered_alt,
+                bold: style.bold,
+                italic: style.italic,
+                strikethrough: style.strikethrough,
+                code: false,
+                link: Some(src),
+                link_kind: MdLinkKind::LocalFile,
+            },
+        );
+    }
+
+    fn into_block(self) -> MdBlock {
+        match self.standalone_image {
+            StandaloneImageState::SingleLocalImage { alt, src } => MdBlock::Image { alt, src },
+            StandaloneImageState::Empty | StandaloneImageState::Disqualified => {
+                MdBlock::Paragraph { runs: self.runs }
+            }
+        }
+    }
+}
+
 enum Container {
     Root {
         children: Vec<u32>,
-        pending_runs: Vec<MdRun>,
+        pending: ParagraphBuf,
     },
     BlockQuote {
         children: Vec<u32>,
-        pending_runs: Vec<MdRun>,
+        pending: ParagraphBuf,
     },
     List {
         ordered: bool,
@@ -127,14 +463,14 @@ enum Container {
     ListItem {
         checked: Option<bool>,
         children: Vec<u32>,
-        pending_runs: Vec<MdRun>,
+        pending: ParagraphBuf,
     },
     Heading {
         level: u8,
         runs: Vec<MdRun>,
     },
     Paragraph {
-        runs: Vec<MdRun>,
+        buf: ParagraphBuf,
     },
     HtmlBlock {
         text: String,
@@ -165,7 +501,7 @@ struct ParseState {
     bold_depth: usize,
     italic_depth: usize,
     strike_depth: usize,
-    link_stack: Vec<Option<String>>,
+    link_stack: Vec<Option<(MdLinkKind, String)>>,
     image_stack: Vec<PendingImage>,
     pending_text: Option<PendingText>,
 }
@@ -176,7 +512,7 @@ impl ParseState {
             blocks: Vec::new(),
             stack: vec![Container::Root {
                 children: Vec::new(),
-                pending_runs: Vec::new(),
+                pending: ParagraphBuf::default(),
             }],
             bold_depth: 0,
             italic_depth: 0,
@@ -195,13 +531,16 @@ impl ParseState {
         }
     }
 
-    fn current_link(&self) -> Option<String> {
-        self.link_stack.last().and_then(Clone::clone)
+    fn current_link(&self) -> (Option<String>, MdLinkKind) {
+        match self.link_stack.last().and_then(Clone::clone) {
+            Some((kind, url)) => (Some(url), kind),
+            None => (None, MdLinkKind::None),
+        }
     }
 
     fn push_styled_run(&mut self, text: String, code: bool) {
         let style = self.current_style();
-        let link = self.current_link();
+        let (link, link_kind) = self.current_link();
         push_run_to_top(
             &mut self.stack,
             MdRun {
@@ -211,6 +550,7 @@ impl ParseState {
                 strikethrough: style.strikethrough,
                 code,
                 link,
+                link_kind,
             },
         );
     }
@@ -331,7 +671,9 @@ impl ParseState {
         match tag {
             Tag::Paragraph => {
                 self.flush_pending_runs();
-                self.stack.push(Container::Paragraph { runs: Vec::new() });
+                self.stack.push(Container::Paragraph {
+                    buf: ParagraphBuf::default(),
+                });
             }
             Tag::Heading { level, .. } => {
                 self.flush_pending_runs();
@@ -344,7 +686,7 @@ impl ParseState {
                 self.flush_pending_runs();
                 self.stack.push(Container::BlockQuote {
                     children: Vec::new(),
-                    pending_runs: Vec::new(),
+                    pending: ParagraphBuf::default(),
                 });
             }
             Tag::CodeBlock(kind) => {
@@ -380,7 +722,7 @@ impl ParseState {
                 self.stack.push(Container::ListItem {
                     checked: None,
                     children: Vec::new(),
-                    pending_runs: Vec::new(),
+                    pending: ParagraphBuf::default(),
                 });
             }
             Tag::Table(alignments) => {
@@ -404,12 +746,12 @@ impl ParseState {
             Tag::Strong => self.bold_depth += 1,
             Tag::Strikethrough => self.strike_depth += 1,
             Tag::Link { dest_url, .. } => {
-                self.link_stack.push(sanitize_link_url(dest_url.as_ref()));
+                self.link_stack.push(classify_link(dest_url.as_ref()));
             }
             Tag::Image { dest_url, .. } => {
                 self.image_stack.push(PendingImage {
                     alt: String::new(),
-                    link: sanitize_link_url(dest_url.as_ref()),
+                    target: classify_link(dest_url.as_ref()),
                 });
             }
             Tag::FootnoteDefinition(_)
@@ -425,8 +767,8 @@ impl ParseState {
     fn handle_end(&mut self, tag_end: TagEnd) {
         match tag_end {
             TagEnd::Paragraph => {
-                if let Some(Container::Paragraph { runs }) = self.stack.pop() {
-                    self.attach_block(MdBlock::Paragraph { runs });
+                if let Some(Container::Paragraph { buf }) = self.stack.pop() {
+                    self.attach_block(buf.into_block());
                 }
             }
             TagEnd::Heading(_) => {
@@ -437,10 +779,10 @@ impl ParseState {
             TagEnd::BlockQuote(_) => {
                 if let Some(Container::BlockQuote {
                     mut children,
-                    mut pending_runs,
+                    mut pending,
                 }) = self.stack.pop()
                 {
-                    push_pending_paragraph(&mut self.blocks, &mut children, &mut pending_runs);
+                    push_pending_paragraph(&mut self.blocks, &mut children, &mut pending);
                     self.attach_block(MdBlock::BlockQuote { children });
                 }
             }
@@ -462,6 +804,7 @@ impl ParseState {
                                 strikethrough: false,
                                 code: false,
                                 link: None,
+                                link_kind: MdLinkKind::None,
                             }],
                         });
                     }
@@ -485,10 +828,10 @@ impl ParseState {
                 if let Some(Container::ListItem {
                     checked,
                     mut children,
-                    mut pending_runs,
+                    mut pending,
                 }) = self.stack.pop()
                 {
-                    push_pending_paragraph(&mut self.blocks, &mut children, &mut pending_runs);
+                    push_pending_paragraph(&mut self.blocks, &mut children, &mut pending);
                     if let Some(Container::List { items, .. }) = self.stack.last_mut() {
                         items.push(MdListItem { checked, children });
                     }
@@ -541,17 +884,27 @@ impl ParseState {
             }
             TagEnd::Image => {
                 if let Some(img) = self.image_stack.pop() {
+                    let img_url = img.target.as_ref().map(|(_, url)| url.as_str());
                     let rendered_alt = if img.alt.is_empty() {
-                        format!("[{}]", img.link.as_deref().unwrap_or("image"))
+                        format!("[{}]", img_url.unwrap_or("image"))
                     } else {
                         format!("[{}]", img.alt)
                     };
                     if let Some(outer) = self.image_stack.last_mut() {
                         outer.alt.push_str(&rendered_alt);
+                    } else if self.link_stack.is_empty()
+                        && let Some((MdLinkKind::LocalFile, src)) = img.target
+                    {
+                        let style = self.current_style();
+                        push_local_image_to_top(&mut self.stack, img.alt, src, style);
                     } else {
-                        let effective_link = match self.link_stack.last() {
+                        let effective = match self.link_stack.last() {
                             Some(outer) => outer.clone(),
-                            None => img.link,
+                            None => img.target,
+                        };
+                        let (link, link_kind) = match effective {
+                            Some((kind, url)) => (Some(url), kind),
+                            None => (None, MdLinkKind::None),
                         };
                         let style = self.current_style();
                         push_run_to_top(
@@ -562,7 +915,8 @@ impl ParseState {
                                 italic: style.italic,
                                 strikethrough: style.strikethrough,
                                 code: false,
-                                link: effective_link,
+                                link,
+                                link_kind,
                             },
                         );
                     }
@@ -642,11 +996,11 @@ fn alloc_block(blocks: &mut Vec<MdBlock>, block: MdBlock) -> u32 {
 fn push_pending_paragraph(
     blocks: &mut Vec<MdBlock>,
     children: &mut Vec<u32>,
-    pending_runs: &mut Vec<MdRun>,
+    pending: &mut ParagraphBuf,
 ) {
-    if !pending_runs.is_empty() {
-        let runs = std::mem::take(pending_runs);
-        let idx = alloc_block(blocks, MdBlock::Paragraph { runs });
+    if !pending.is_empty() {
+        let buf = std::mem::take(pending);
+        let idx = alloc_block(blocks, buf.into_block());
         children.push(idx);
     }
 }
@@ -655,24 +1009,16 @@ fn flush_pending_runs(stack: &mut [Container], blocks: &mut Vec<MdBlock>) {
     let Some(top) = stack.last_mut() else {
         return;
     };
-    let (children, pending_runs) = match top {
-        Container::Root {
-            children,
-            pending_runs,
-        }
-        | Container::BlockQuote {
-            children,
-            pending_runs,
-        }
+    let (children, pending) = match top {
+        Container::Root { children, pending }
+        | Container::BlockQuote { children, pending }
         | Container::ListItem {
-            children,
-            pending_runs,
-            ..
-        } => (children, pending_runs),
+            children, pending, ..
+        } => (children, pending),
         _ => return,
     };
 
-    push_pending_paragraph(blocks, children, pending_runs);
+    push_pending_paragraph(blocks, children, pending);
 }
 
 fn attach_block(stack: &mut [Container], blocks: &mut Vec<MdBlock>, block: MdBlock) {
@@ -697,6 +1043,7 @@ fn push_merged_run(runs: &mut Vec<MdRun>, run: MdRun) {
         && last.strikethrough == run.strikethrough
         && last.code == run.code
         && last.link == run.link
+        && last.link_kind == run.link_kind
     {
         last.text.push_str(&run.text);
         return;
@@ -708,22 +1055,57 @@ fn push_run_to_top(stack: &mut [Container], run: MdRun) {
     if run.text.is_empty() {
         return;
     }
-    if let Some(
-        Container::Heading { runs, .. }
-        | Container::Paragraph { runs }
-        | Container::TableCell { runs }
-        | Container::Root {
-            pending_runs: runs, ..
+    match stack.last_mut() {
+        Some(Container::Heading { runs, .. } | Container::TableCell { runs }) => {
+            push_merged_run(runs, run);
         }
-        | Container::BlockQuote {
-            pending_runs: runs, ..
+        Some(
+            Container::Paragraph { buf }
+            | Container::Root { pending: buf, .. }
+            | Container::BlockQuote { pending: buf, .. }
+            | Container::ListItem { pending: buf, .. },
+        ) => {
+            buf.push_run(run);
         }
-        | Container::ListItem {
-            pending_runs: runs, ..
-        },
-    ) = stack.last_mut()
-    {
-        push_merged_run(runs, run);
+        _ => {}
+    }
+}
+
+fn push_local_image_to_top(
+    stack: &mut [Container],
+    alt: String,
+    src: String,
+    style: InlineStyle,
+) {
+    match stack.last_mut() {
+        Some(
+            Container::Paragraph { buf }
+            | Container::Root { pending: buf, .. }
+            | Container::BlockQuote { pending: buf, .. }
+            | Container::ListItem { pending: buf, .. },
+        ) => {
+            buf.push_local_image(alt, src, style);
+        }
+        Some(Container::Heading { runs, .. } | Container::TableCell { runs }) => {
+            let rendered_alt = if alt.is_empty() {
+                format!("[{src}]")
+            } else {
+                format!("[{alt}]")
+            };
+            push_merged_run(
+                runs,
+                MdRun {
+                    text: rendered_alt,
+                    bold: style.bold,
+                    italic: style.italic,
+                    strikethrough: style.strikethrough,
+                    code: false,
+                    link: Some(src),
+                    link_kind: MdLinkKind::LocalFile,
+                },
+            );
+        }
+        _ => {}
     }
 }
 
@@ -764,6 +1146,7 @@ fn push_text_with_bare_urls(stack: &mut [Container], text: &str, style: InlineSt
                                 strikethrough: style.strikethrough,
                                 code: false,
                                 link: None,
+                                link_kind: MdLinkKind::None,
                             },
                         );
                     }
@@ -777,6 +1160,7 @@ fn push_text_with_bare_urls(stack: &mut [Container], text: &str, style: InlineSt
                             strikethrough: style.strikethrough,
                             code: false,
                             link: Some(sanitized),
+                            link_kind: MdLinkKind::External,
                         },
                     );
                     cursor = url_end;
@@ -800,6 +1184,7 @@ fn push_text_with_bare_urls(stack: &mut [Container], text: &str, style: InlineSt
                 strikethrough: style.strikethrough,
                 code: false,
                 link: None,
+                link_kind: MdLinkKind::None,
             },
         );
     }
@@ -879,6 +1264,7 @@ mod tests {
             strikethrough: false,
             code: false,
             link: None,
+            link_kind: MdLinkKind::None,
         }
     }
 
@@ -928,6 +1314,7 @@ mod tests {
                         strikethrough: false,
                         code: false,
                         link: None,
+                        link_kind: MdLinkKind::None,
                     },
                     MdRun {
                         text: "both".to_string(),
@@ -936,6 +1323,7 @@ mod tests {
                         strikethrough: false,
                         code: false,
                         link: None,
+                        link_kind: MdLinkKind::None,
                     },
                     MdRun {
                         text: " ".to_string(),
@@ -944,6 +1332,7 @@ mod tests {
                         strikethrough: false,
                         code: false,
                         link: None,
+                        link_kind: MdLinkKind::None,
                     },
                     MdRun {
                         text: "all".to_string(),
@@ -952,6 +1341,7 @@ mod tests {
                         strikethrough: true,
                         code: false,
                         link: None,
+                        link_kind: MdLinkKind::None,
                     },
                     plain_run(" and "),
                     MdRun {
@@ -961,6 +1351,7 @@ mod tests {
                         strikethrough: false,
                         code: true,
                         link: None,
+                        link_kind: MdLinkKind::None,
                     },
                 ],
             }
@@ -1144,6 +1535,7 @@ mod tests {
                             strikethrough: false,
                             code: false,
                             link: None,
+                            link_kind: MdLinkKind::None,
                         }],
                     },
                     MdTableCell {
@@ -1154,6 +1546,7 @@ mod tests {
                             strikethrough: false,
                             code: true,
                             link: None,
+                            link_kind: MdLinkKind::None,
                         }],
                     },
                     MdTableCell {
@@ -1200,6 +1593,7 @@ mod tests {
                     strikethrough: false,
                     code: false,
                     link: Some("https://example.com".to_string()),
+                    link_kind: MdLinkKind::External,
                 },
                 plain_run(" "),
                 MdRun {
@@ -1209,6 +1603,7 @@ mod tests {
                     strikethrough: false,
                     code: false,
                     link: Some("MAILTO:a@b.c".to_string()),
+                    link_kind: MdLinkKind::External,
                 },
                 plain_run(" xss data"),
             ]
@@ -1245,6 +1640,7 @@ mod tests {
                     strikethrough: false,
                     code: false,
                     link: Some("https://example.com/a.png".to_string()),
+                    link_kind: MdLinkKind::External,
                 }],
             }
         );
@@ -1262,6 +1658,7 @@ mod tests {
                         strikethrough: false,
                         code: false,
                         link: Some("https://example.com/path".to_string()),
+                        link_kind: MdLinkKind::External,
                     },
                     plain_run(")."),
                 ],
@@ -1324,6 +1721,7 @@ mod tests {
                     strikethrough: false,
                     code: false,
                     link: Some("https://example.com/a.png".to_string()),
+                    link_kind: MdLinkKind::External,
                 },
                 plain_run(" [image] "),
                 MdRun {
@@ -1333,6 +1731,7 @@ mod tests {
                     strikethrough: false,
                     code: false,
                     link: Some("https://example.com/b.png".to_string()),
+                    link_kind: MdLinkKind::External,
                 },
                 plain_run(" "),
                 MdRun {
@@ -1342,6 +1741,7 @@ mod tests {
                     strikethrough: false,
                     code: false,
                     link: Some("https://target.com".to_string()),
+                    link_kind: MdLinkKind::External,
                 },
             ]
         );
@@ -1364,6 +1764,7 @@ mod tests {
                     strikethrough: false,
                     code: false,
                     link: Some("https://en.wikipedia.org/wiki/Rust_(lang)".to_string()),
+                    link_kind: MdLinkKind::External,
                 },
                 plain_run("). "),
                 MdRun {
@@ -1373,6 +1774,7 @@ mod tests {
                     strikethrough: false,
                     code: false,
                     link: Some("https://example.com".to_string()),
+                    link_kind: MdLinkKind::External,
                 },
                 plain_run(" "),
                 MdRun {
@@ -1382,6 +1784,7 @@ mod tests {
                     strikethrough: false,
                     code: true,
                     link: None,
+                    link_kind: MdLinkKind::None,
                 },
                 plain_run(" https://bait.com"),
             ]
@@ -1403,5 +1806,443 @@ mod tests {
                 rows: vec![],
             }
         );
+    }
+
+    #[test]
+    fn classifies_external_local_file_and_unsafe_links() {
+        // External links
+        assert_eq!(
+            classify_link("https://example.com"),
+            Some((MdLinkKind::External, "https://example.com".to_string()))
+        );
+        assert_eq!(
+            classify_link("  HTTP://example.com/a "),
+            Some((MdLinkKind::External, "HTTP://example.com/a".to_string()))
+        );
+        assert_eq!(
+            classify_link("mailto:a@b.c"),
+            Some((MdLinkKind::External, "mailto:a@b.c".to_string()))
+        );
+        assert_eq!(classify_link("https://"), None);
+        assert_eq!(classify_link("http://"), None);
+        assert_eq!(classify_link("mailto:"), None);
+
+        // Local file links
+        for valid_local in [
+            "file:///repo/README.md#L1-L3",
+            "file://localhost/tmp/a.png",
+            "FILE://LOCALHOST/tmp/a.png",
+            "/abs/path.md",
+            r"C:\Users\a\doc.md",
+            r"C:\repo\src\main.rs:10-20",
+            "C:/Users/a/doc.md#L10",
+            "./shot.png",
+            "../parent/doc.md",
+            "docs/spec.md#L10",
+            "src/main.rs:42:8",
+            "screenshot.png",
+            "~/.claude/plans/plan.md",
+        ] {
+            assert_eq!(
+                classify_link(valid_local),
+                Some((MdLinkKind::LocalFile, valid_local.to_string())),
+                "expected LocalFile for {valid_local:?}"
+            );
+        }
+
+        // Rejected links
+        for rejected in [
+            "//cdn.example.com/a.js",
+            r"\\evil.com\share\a",
+            r"\Windows\win.ini",
+            "file://evil.com/share/a",
+            "file://127.0.0.1/etc/passwd",
+            "file:////evil.com/share",
+            "file://localhost//evil.com/share",
+            "file:///%5C%5Cevil.com/share",
+            "file:///%5c%5cevil.com/share",
+            "file:///%2Fevil.com/share",
+            r"file:///\evil.com/share",
+            "file:///tmp/a%00b",
+            "file:///",
+            "file://localhost/",
+            "file:/etc/passwd",
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,x",
+            "vbscript:x",
+            "blob:https://example.com/id",
+            "about:blank",
+            "tel:+123456",
+            "tel:12345",
+            "ftp://example.com/a",
+            "C:relative.txt",
+            "#section",
+            "?query=1",
+            "",
+            "   ",
+            "docs/a.md\n",
+            "docs/a\0b.md",
+            "docs/a\x7fb.md",
+            "docs/a\u{9b}b.md",
+        ] {
+            assert_eq!(
+                classify_link(rejected),
+                None,
+                "expected None for {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_file_link_targets_and_line_anchors() {
+        assert_eq!(
+            parse_file_link_target("file:///repo/a.rs#L42"),
+            FileLinkTarget {
+                raw_path: "file:///repo/a.rs".to_string(),
+                line_start: Some(42),
+                line_end: None,
+            }
+        );
+        assert_eq!(
+            parse_file_link_target("docs/a.md#L10-L25"),
+            FileLinkTarget {
+                raw_path: "docs/a.md".to_string(),
+                line_start: Some(10),
+                line_end: Some(25),
+            }
+        );
+        assert_eq!(
+            parse_file_link_target("docs/a.md#L10-25"),
+            FileLinkTarget {
+                raw_path: "docs/a.md".to_string(),
+                line_start: Some(10),
+                line_end: Some(25),
+            }
+        );
+        assert_eq!(
+            parse_file_link_target("docs/a.md#L10-L10"),
+            FileLinkTarget {
+                raw_path: "docs/a.md".to_string(),
+                line_start: Some(10),
+                line_end: Some(10),
+            }
+        );
+        assert_eq!(
+            parse_file_link_target("src/main.rs:42"),
+            FileLinkTarget {
+                raw_path: "src/main.rs".to_string(),
+                line_start: Some(42),
+                line_end: None,
+            }
+        );
+        assert_eq!(
+            parse_file_link_target("src/main.rs:42:8"),
+            FileLinkTarget {
+                raw_path: "src/main.rs".to_string(),
+                line_start: Some(42),
+                line_end: None,
+            }
+        );
+        assert_eq!(
+            parse_file_link_target(r"C:\repo\src\main.rs:10-20"),
+            FileLinkTarget {
+                raw_path: r"C:\repo\src\main.rs".to_string(),
+                line_start: Some(10),
+                line_end: Some(20),
+            }
+        );
+        assert_eq!(
+            parse_file_link_target(r"C:\repo\src\main.rs:42:8"),
+            FileLinkTarget {
+                raw_path: r"C:\repo\src\main.rs".to_string(),
+                line_start: Some(42),
+                line_end: None,
+            }
+        );
+        assert_eq!(
+            parse_file_link_target(r"C:\repo\src\main.rs"),
+            FileLinkTarget {
+                raw_path: r"C:\repo\src\main.rs".to_string(),
+                line_start: None,
+                line_end: None,
+            }
+        );
+        assert_eq!(
+            parse_file_link_target("docs/设计 #1/截图 01.png"),
+            FileLinkTarget {
+                raw_path: "docs/设计 #1/截图 01.png".to_string(),
+                line_start: None,
+                line_end: None,
+            }
+        );
+        assert_eq!(
+            parse_file_link_target("docs/设计 #1/a.rs#L42"),
+            FileLinkTarget {
+                raw_path: "docs/设计 #1/a.rs".to_string(),
+                line_start: Some(42),
+                line_end: None,
+            }
+        );
+        assert_eq!(
+            parse_file_link_target("docs/设计 #1/a.rs:12"),
+            FileLinkTarget {
+                raw_path: "docs/设计 #1/a.rs".to_string(),
+                line_start: Some(12),
+                line_end: None,
+            }
+        );
+        assert_eq!(
+            parse_file_link_target("docs/a.md#section"),
+            FileLinkTarget {
+                raw_path: "docs/a.md#section".to_string(),
+                line_start: None,
+                line_end: None,
+            }
+        );
+        assert_eq!(
+            parse_file_link_target("docs/a.md#sec:1"),
+            FileLinkTarget {
+                raw_path: "docs/a.md#sec:1".to_string(),
+                line_start: None,
+                line_end: None,
+            }
+        );
+
+        // 0-based, reversed, overflow, and degenerate inputs are rejected cleanly (no strip)
+        for unchanged in [
+            "docs/a.md#L0",
+            "docs/a.md#L0-L10",
+            "docs/a.md#L25-L10",
+            "src/main.rs:0",
+            "src/main.rs:0:8",
+            "src/main.rs:0-10",
+            "src/main.rs:20-10",
+            "docs/a.md#L99999999999999",
+            "C:42",
+            "#L42",
+            ":42",
+        ] {
+            assert_eq!(
+                parse_file_link_target(unchanged),
+                FileLinkTarget {
+                    raw_path: unchanged.to_string(),
+                    line_start: None,
+                    line_end: None,
+                },
+                "expected unchanged target for {unchanged:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_local_file_links_and_image_block_promotion() {
+        // Standalone local image paragraph promotes to MdBlock::Image
+        let standalone = parse_markdown("![shot](./a.png)");
+        assert_eq!(standalone.root.len(), 1);
+        assert_eq!(
+            standalone.blocks[standalone.root[0] as usize],
+            MdBlock::Image {
+                alt: "shot".to_string(),
+                src: "./a.png".to_string(),
+            }
+        );
+
+        // Standalone local image with empty alt
+        let empty_alt = parse_markdown("![](file:///repo/shot.png)");
+        assert_eq!(
+            empty_alt.blocks[empty_alt.root[0] as usize],
+            MdBlock::Image {
+                alt: String::new(),
+                src: "file:///repo/shot.png".to_string(),
+            }
+        );
+
+        // Standalone local image inside blockquote and tight list item
+        let nested = parse_markdown("> ![q](./q.png)\n\n- ![li](./li.png)");
+        assert_eq!(nested.root.len(), 2);
+        let MdBlock::BlockQuote { children } = &nested.blocks[nested.root[0] as usize] else {
+            panic!("expected BlockQuote");
+        };
+        assert_eq!(
+            nested.blocks[children[0] as usize],
+            MdBlock::Image {
+                alt: "q".to_string(),
+                src: "./q.png".to_string(),
+            }
+        );
+        let MdBlock::List { items, .. } = &nested.blocks[nested.root[1] as usize] else {
+            panic!("expected List");
+        };
+        assert_eq!(
+            nested.blocks[items[0].children[0] as usize],
+            MdBlock::Image {
+                alt: "li".to_string(),
+                src: "./li.png".to_string(),
+            }
+        );
+
+        // Inline local image stays Paragraph with LocalFile MdRun
+        let inline = parse_markdown("see ![shot](./a.png) here");
+        assert_eq!(
+            inline.blocks[inline.root[0] as usize],
+            MdBlock::Paragraph {
+                runs: vec![
+                    plain_run("see "),
+                    MdRun {
+                        text: "[shot]".to_string(),
+                        bold: false,
+                        italic: false,
+                        strikethrough: false,
+                        code: false,
+                        link: Some("./a.png".to_string()),
+                        link_kind: MdLinkKind::LocalFile,
+                    },
+                    plain_run(" here"),
+                ],
+            }
+        );
+
+        // Two local images in one paragraph stay Paragraph
+        let two_imgs = parse_markdown("![a](./a.png) ![b](./b.png)");
+        assert!(matches!(
+            two_imgs.blocks[two_imgs.root[0] as usize],
+            MdBlock::Paragraph { .. }
+        ));
+
+        // Standalone external image NEVER promotes to MdBlock::Image
+        let external = parse_markdown("![ext](https://example.com/a.png)");
+        assert_eq!(
+            external.blocks[external.root[0] as usize],
+            MdBlock::Paragraph {
+                runs: vec![MdRun {
+                    text: "[ext]".to_string(),
+                    bold: false,
+                    italic: false,
+                    strikethrough: false,
+                    code: false,
+                    link: Some("https://example.com/a.png".to_string()),
+                    link_kind: MdLinkKind::External,
+                }],
+            }
+        );
+
+        // Local image wrapped in an outer external link stays Paragraph with External link
+        let linked_img = parse_markdown("[![shot](./a.png)](https://target.com)");
+        assert_eq!(
+            linked_img.blocks[linked_img.root[0] as usize],
+            MdBlock::Paragraph {
+                runs: vec![MdRun {
+                    text: "[shot]".to_string(),
+                    bold: false,
+                    italic: false,
+                    strikethrough: false,
+                    code: false,
+                    link: Some("https://target.com".to_string()),
+                    link_kind: MdLinkKind::External,
+                }],
+            }
+        );
+
+        // Normal link whose label is "[shot]" must NOT be confused with an image
+        let link_with_brackets = parse_markdown("[[shot]](./a.png)");
+        assert_eq!(
+            link_with_brackets.blocks[link_with_brackets.root[0] as usize],
+            MdBlock::Paragraph {
+                runs: vec![MdRun {
+                    text: "[shot]".to_string(),
+                    bold: false,
+                    italic: false,
+                    strikethrough: false,
+                    code: false,
+                    link: Some("./a.png".to_string()),
+                    link_kind: MdLinkKind::LocalFile,
+                }],
+            }
+        );
+
+        // Local link and external link in same paragraph keep distinct link_kind
+        let mixed_links = parse_markdown(
+            "[spec](docs/spec.md#L10)[ext](https://example.com) [abs](file:///repo/a.rs#L42)",
+        );
+        let MdBlock::Paragraph { runs } = &mixed_links.blocks[mixed_links.root[0] as usize] else {
+            panic!("expected Paragraph");
+        };
+        assert_eq!(runs.len(), 4);
+        assert_eq!(runs[0].link_kind, MdLinkKind::LocalFile);
+        assert_eq!(runs[0].link.as_deref(), Some("docs/spec.md#L10"));
+        assert_eq!(runs[1].link_kind, MdLinkKind::External);
+        assert_eq!(runs[1].link.as_deref(), Some("https://example.com"));
+        assert_eq!(runs[2].link_kind, MdLinkKind::None);
+        assert_eq!(runs[3].link_kind, MdLinkKind::LocalFile);
+        assert_eq!(runs[3].link.as_deref(), Some("file:///repo/a.rs#L42"));
+
+        // Local images inside headings and table cells remain inline LocalFile runs
+        let heading_and_table = parse_markdown(
+            "# ![icon](./icon.png)\n\n| Col |\n| --- |\n| ![cell](./cell.png) |",
+        );
+        assert_eq!(heading_and_table.root.len(), 2);
+        assert_eq!(
+            heading_and_table.blocks[heading_and_table.root[0] as usize],
+            MdBlock::Heading {
+                level: 1,
+                runs: vec![MdRun {
+                    text: "[icon]".to_string(),
+                    bold: false,
+                    italic: false,
+                    strikethrough: false,
+                    code: false,
+                    link: Some("./icon.png".to_string()),
+                    link_kind: MdLinkKind::LocalFile,
+                }],
+            }
+        );
+        let MdBlock::Table { rows, .. } =
+            &heading_and_table.blocks[heading_and_table.root[1] as usize]
+        else {
+            panic!("expected Table");
+        };
+        assert_eq!(
+            rows[0][0].runs,
+            vec![MdRun {
+                text: "[cell]".to_string(),
+                bold: false,
+                italic: false,
+                strikethrough: false,
+                code: false,
+                link: Some("./cell.png".to_string()),
+                link_kind: MdLinkKind::LocalFile,
+            }]
+        );
+
+        // push_merged_run never coalesces runs whose link_kind differs
+        let mut merged_runs = Vec::new();
+        push_merged_run(
+            &mut merged_runs,
+            MdRun {
+                text: "a".to_string(),
+                bold: false,
+                italic: false,
+                strikethrough: false,
+                code: false,
+                link: Some("x".to_string()),
+                link_kind: MdLinkKind::LocalFile,
+            },
+        );
+        push_merged_run(
+            &mut merged_runs,
+            MdRun {
+                text: "b".to_string(),
+                bold: false,
+                italic: false,
+                strikethrough: false,
+                code: false,
+                link: Some("x".to_string()),
+                link_kind: MdLinkKind::External,
+            },
+        );
+        assert_eq!(merged_runs.len(), 2);
+        assert_eq!(merged_runs[0].link_kind, MdLinkKind::LocalFile);
+        assert_eq!(merged_runs[1].link_kind, MdLinkKind::External);
     }
 }

@@ -199,6 +199,48 @@ pub fn normalize_mcp_text(raw: Option<&str>, max_chars: usize) -> Option<String>
     (!final_str.is_empty()).then(|| final_str.to_string())
 }
 
+/// `[files]` —— 远程只读文件查看器与短时预览票据配置。
+///
+/// 默认开启（兼顾 Claude Code / Antigravity 产物常在 `cwd` 外的可用性）；
+/// 无头或共享部署可通过 `enabled = false` 一键关停，或通过 `allowed_roots` 收紧白名单目录。
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FilesConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_files_max_file_bytes")]
+    pub max_file_bytes: u64,
+    #[serde(default = "default_files_max_text_bytes")]
+    pub max_text_bytes: u64,
+    #[serde(default = "default_files_preview_ttl_secs")]
+    pub preview_ttl_secs: u64,
+    #[serde(default)]
+    pub allowed_roots: Vec<PathBuf>,
+}
+
+fn default_files_max_file_bytes() -> u64 {
+    20 * 1024 * 1024
+}
+
+fn default_files_max_text_bytes() -> u64 {
+    2 * 1024 * 1024
+}
+
+fn default_files_preview_ttl_secs() -> u64 {
+    600
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_file_bytes: default_files_max_file_bytes(),
+            max_text_bytes: default_files_max_text_bytes(),
+            preview_ttl_secs: default_files_preview_ttl_secs(),
+            allowed_roots: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Config {
     /// 配置文件里没写就是 `None` —— **「没指定」是个真实存在的状态**,不能在这一层
@@ -220,6 +262,8 @@ pub struct Config {
     pub clipboard: ClipboardConfig,
     #[serde(default)]
     pub mcp: McpConfig,
+    #[serde(default)]
+    pub files: FilesConfig,
     /// 自定义 Web 页面标题前缀。非空时页面 `<title>` 渲染为 `{web_title} - gateterm`;
     /// 未设置或纯空白时保持默认 `gateterm`。
     #[serde(default)]
@@ -589,5 +633,36 @@ mod tests {
             toml::from_str("[clipboard]\nhost_watch = true\nosc52_env = true\n").unwrap();
         assert!(explicit_on.clipboard.host_watch);
         assert!(explicit_on.clipboard.osc52_env);
+    }
+
+    #[test]
+    fn files_config_defaults_and_overrides() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(default_cfg.files, FilesConfig::default());
+        assert!(default_cfg.files.enabled);
+        assert_eq!(default_cfg.files.max_file_bytes, 20 * 1024 * 1024);
+        assert_eq!(default_cfg.files.max_text_bytes, 2 * 1024 * 1024);
+        assert_eq!(default_cfg.files.preview_ttl_secs, 600);
+        assert!(default_cfg.files.allowed_roots.is_empty());
+
+        let disabled: Config = toml::from_str("[files]\nenabled = false\n").unwrap();
+        assert!(!disabled.files.enabled);
+        assert_eq!(disabled.files.max_file_bytes, 20_971_520);
+        assert_eq!(disabled.files.max_text_bytes, 2_097_152);
+        assert_eq!(disabled.files.preview_ttl_secs, 600);
+        assert!(disabled.files.allowed_roots.is_empty());
+
+        let custom: Config = toml::from_str(
+            "[files]\nenabled = true\nmax_file_bytes = 10485760\nmax_text_bytes = 524288\npreview_ttl_secs = 120\nallowed_roots = [\"/srv/docs\", \"/tmp/work\"]\n",
+        )
+        .unwrap();
+        assert!(custom.files.enabled);
+        assert_eq!(custom.files.max_file_bytes, 10_485_760);
+        assert_eq!(custom.files.max_text_bytes, 524_288);
+        assert_eq!(custom.files.preview_ttl_secs, 120);
+        assert_eq!(
+            custom.files.allowed_roots,
+            vec![PathBuf::from("/srv/docs"), PathBuf::from("/tmp/work")]
+        );
     }
 }

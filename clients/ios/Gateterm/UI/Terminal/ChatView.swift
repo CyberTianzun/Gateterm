@@ -7,8 +7,12 @@ struct ChatView: View {
     let chat: ChatUiState
     var appearance: TermAppearance
     @Binding var userOnly: Bool
+    var baseCwd: String?
+    var imageScope: String
     var onOpenTerminal: () -> Void
     var onLoadOlder: () -> Void
+    var onOpenFile: (@MainActor (FileViewerRequest) -> Void)?
+    var loadLocalImage: (@Sendable (String) async -> Data?)?
 
     @State private var followBottom = true
     @State private var pendingJumpId: String?
@@ -21,14 +25,22 @@ struct ChatView: View {
         chat: ChatUiState,
         appearance: TermAppearance = AppearanceCodec.default(),
         userOnly: Binding<Bool> = .constant(false),
+        baseCwd: String? = nil,
+        imageScope: String = "",
         onOpenTerminal: @escaping () -> Void,
-        onLoadOlder: @escaping () -> Void = {}
+        onLoadOlder: @escaping () -> Void = {},
+        onOpenFile: (@MainActor (FileViewerRequest) -> Void)? = nil,
+        loadLocalImage: (@Sendable (String) async -> Data?)? = nil
     ) {
         self.chat = chat
         self.appearance = appearance
         self._userOnly = userOnly
+        self.baseCwd = baseCwd
+        self.imageScope = imageScope
         self.onOpenTerminal = onOpenTerminal
         self.onLoadOlder = onLoadOlder
+        self.onOpenFile = onOpenFile
+        self.loadLocalImage = loadLocalImage
     }
 
     private var palette: UiPalette { appearance.palette }
@@ -117,7 +129,11 @@ struct ChatView: View {
                                 MessageRow(
                                     message: message,
                                     palette: palette,
-                                    highlighted: highlightedId == message.id
+                                    highlighted: highlightedId == message.id,
+                                    baseCwd: baseCwd,
+                                    imageScope: imageScope,
+                                    onOpenFile: onOpenFile,
+                                    loadLocalImage: loadLocalImage
                                 )
                                 .id(message.id)
                             }
@@ -345,11 +361,23 @@ private struct MessageRow: View {
     let message: ChatMessage
     let palette: UiPalette
     let highlighted: Bool
+    let baseCwd: String?
+    let imageScope: String
+    let onOpenFile: (@MainActor (FileViewerRequest) -> Void)?
+    let loadLocalImage: (@Sendable (String) async -> Data?)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(message.blocks.enumerated()), id: \.offset) { _, block in
-                BlockView(block: block, role: message.role, palette: palette)
+                BlockView(
+                    block: block,
+                    role: message.role,
+                    palette: palette,
+                    baseCwd: baseCwd,
+                    imageScope: imageScope,
+                    onOpenFile: onOpenFile,
+                    loadLocalImage: loadLocalImage
+                )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -387,13 +415,24 @@ private struct BlockView: View {
     let block: ChatBlock
     let role: ChatRole
     let palette: UiPalette
+    let baseCwd: String?
+    let imageScope: String
+    let onOpenFile: (@MainActor (FileViewerRequest) -> Void)?
+    let loadLocalImage: (@Sendable (String) async -> Data?)?
     @State private var expanded = false
 
     var body: some View {
         switch block {
         case let .text(text):
             if role == .assistant {
-                ChatMarkdownView(text: text, palette: palette)
+                ChatMarkdownView(
+                    text: text,
+                    palette: palette,
+                    baseCwd: baseCwd,
+                    imageScope: imageScope,
+                    onOpenFile: onOpenFile,
+                    loadLocalImage: loadLocalImage
+                )
             } else {
                 Text(text)
                     .font(.system(size: 13.5, design: .monospaced))

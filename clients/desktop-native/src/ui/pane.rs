@@ -6,7 +6,7 @@ use gpui::{
     AnyElement, App, Entity, Focusable as _, IntoElement, ParentElement as _, SharedString,
     Styled as _, Window, div, px,
 };
-use gpui_component::{
+use gpui_kit::component::{
     ActiveTheme as _,
     resizable::{h_resizable, resizable_panel, v_resizable},
 };

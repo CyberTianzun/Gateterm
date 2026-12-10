@@ -15,7 +15,7 @@ use gateterm_client_core::term::attr;
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Corners, Element, ElementId, ElementInputHandler,
     Entity, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
-    Hsla, IntoElement, LayoutId, Pixels, RenderImage, SharedString, ShapedLine, StrikethroughStyle,
+    Hsla, LayoutId, Pixels, RenderImage, SharedString, ShapedLine, StrikethroughStyle,
     Style, TextAlign, TextRun, UnderlineStyle, Window, fill, outline, point, px, relative, size,
 };
 
@@ -639,14 +639,6 @@ fn make_font(family: &SharedString, bold: bool, italic: bool) -> Font {
     }
 }
 
-impl IntoElement for TerminalElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for TerminalElement {
     type RequestLayoutState = ();
     type PrepaintState = TermPrepaintState;
@@ -959,6 +951,7 @@ impl Element for TerminalElement {
                 );
                 let _ = window.paint_image(
                     img_bounds,
+                    img_bounds,
                     Corners::default(),
                     render_img.clone(),
                     0,
@@ -1091,6 +1084,7 @@ impl Element for TerminalElement {
                     img.rows,
                 );
                 let _ = window.paint_image(
+                    img_bounds,
                     img_bounds,
                     Corners::default(),
                     render_img.clone(),

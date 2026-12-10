@@ -38,6 +38,8 @@ data class AgentSession(
     val pending: String?,
     /** 这家 agent 的对话记录能不能读。`agent-event` 不带它,只有 HTTP 快照给 —— 所以可为 null */
     val supportsTranscript: Boolean?,
+    /** agent 当前工作目录(用于解析相对文件链接)。`agent-event` 不带它,只有 HTTP 快照给 —— 所以可为 null */
+    val cwd: String? = null,
 ) {
     val key: String get() = "$agentId $agentSessionId"
 }
@@ -50,7 +52,7 @@ data class AgentSnapshot(
 object AgentSessions {
     /**
      * 把一条 `agent-event` 并进表里。`done` 的直接移除 —— 它已经结束了。
-     * 事件不携带 `supports_transcript`,保留快照已经给出的值。
+     * 事件不携带 `supports_transcript` 与 `cwd`,保留快照已经给出的值。
      */
     fun applyEvent(map: Map<String, AgentSession>, ev: AgentSession): Map<String, AgentSession> {
         val next = LinkedHashMap(map)
@@ -58,7 +60,10 @@ object AgentSessions {
             next.remove(ev.key)
         } else {
             val prev = map[ev.key]
-            next[ev.key] = ev.copy(supportsTranscript = ev.supportsTranscript ?: prev?.supportsTranscript)
+            next[ev.key] = ev.copy(
+                supportsTranscript = ev.supportsTranscript ?: prev?.supportsTranscript,
+                cwd = ev.cwd ?: prev?.cwd,
+            )
         }
         return next
     }
@@ -104,6 +109,7 @@ object AgentSessions {
             } else {
                 null
             },
+            cwd = obj.optNullableString("cwd")?.takeIf { it.isNotBlank() },
         )
     }
 

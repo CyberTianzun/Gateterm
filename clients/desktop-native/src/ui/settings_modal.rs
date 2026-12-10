@@ -9,7 +9,7 @@ use gpui::{
     AnyElement, App, ClipboardItem, Context, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, Styled as _, div, px,
 };
-use gpui_component::{
+use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex,

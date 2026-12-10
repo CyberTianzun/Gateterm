@@ -4,7 +4,10 @@ use axum::Router;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
-use gateterm_cloud_ffi::{CloudAccount, CloudFfiError, FfiClipboardEvent, Purpose, TermEngine};
+use gateterm_cloud_ffi::{
+    CloudAccount, CloudFfiError, FfiClipboardEvent, FfiFileLinkTarget, FfiMdBlock, FfiMdLinkKind,
+    Purpose, TermEngine, parse_file_link_target, parse_markdown,
+};
 use serde_json::{Value, json};
 
 type Seen = Arc<Mutex<Vec<(String, Option<String>, Value)>>>;
@@ -303,4 +306,94 @@ fn term_engine_encodes_kitty_and_win32_keys() {
         Some("https://example.com")
     );
     assert_eq!(engine.hyperlink_at(1, 0), None);
+}
+
+#[test]
+fn markdown_local_links_image_blocks_line_anchors_and_osc8_file_uri() {
+    let md = "\
+![shot](./a.png)
+
+see ![inline](./b.png) and [doc](docs/spec.md#L10-L20) and [web](https://example.com)
+
+![ext](https://example.com/c.png)
+";
+    let doc = parse_markdown(md.into());
+    assert_eq!(doc.root.len(), 3);
+
+    assert_eq!(
+        doc.blocks[doc.root[0] as usize],
+        FfiMdBlock::Image {
+            alt: "shot".into(),
+            src: "./a.png".into(),
+        }
+    );
+
+    match &doc.blocks[doc.root[1] as usize] {
+        FfiMdBlock::Paragraph { runs } => {
+            assert!(runs.iter().any(|r| r.text == "[inline]"
+                && r.link.as_deref() == Some("./b.png")
+                && r.link_kind == FfiMdLinkKind::LocalFile));
+            assert!(runs.iter().any(|r| r.text == "doc"
+                && r.link.as_deref() == Some("docs/spec.md#L10-L20")
+                && r.link_kind == FfiMdLinkKind::LocalFile));
+            assert!(runs.iter().any(|r| r.text == "web"
+                && r.link.as_deref() == Some("https://example.com")
+                && r.link_kind == FfiMdLinkKind::External));
+            assert!(runs
+                .iter()
+                .any(|r| r.text == "see " && r.link.is_none() && r.link_kind == FfiMdLinkKind::None));
+        }
+        other => panic!("expected Paragraph, got {other:?}"),
+    }
+
+    match &doc.blocks[doc.root[2] as usize] {
+        FfiMdBlock::Paragraph { runs } => {
+            assert_eq!(runs.len(), 1);
+            assert_eq!(runs[0].text, "[ext]");
+            assert_eq!(runs[0].link.as_deref(), Some("https://example.com/c.png"));
+            assert_eq!(runs[0].link_kind, FfiMdLinkKind::External);
+        }
+        other => panic!("expected Paragraph for external image, got {other:?}"),
+    }
+
+    assert_eq!(
+        parse_file_link_target("file:///repo/a.rs#L42".into()),
+        FfiFileLinkTarget {
+            raw_path: "file:///repo/a.rs".into(),
+            line_start: Some(42),
+            line_end: None,
+        }
+    );
+    assert_eq!(
+        parse_file_link_target(r"C:\repo\src\main.rs:10-20".into()),
+        FfiFileLinkTarget {
+            raw_path: r"C:\repo\src\main.rs".into(),
+            line_start: Some(10),
+            line_end: Some(20),
+        }
+    );
+    assert_eq!(
+        parse_file_link_target("docs/设计 #1/截图 01.png".into()),
+        FfiFileLinkTarget {
+            raw_path: "docs/设计 #1/截图 01.png".into(),
+            line_start: None,
+            line_end: None,
+        }
+    );
+
+    let engine = TermEngine::new(40, 4, 100);
+    engine.write(b"\x1b]8;;file:///tmp/report.html\x1b\\R\x1b]8;;\x1b\\".to_vec());
+    engine.write(b"\x1b]8;;file://localhost/tmp/a.png\x1b\\L\x1b]8;;\x1b\\".to_vec());
+    engine.write(b"\x1b]8;;file://evil.com/share\x1b\\X\x1b]8;;\x1b\\".to_vec());
+    engine.write(b"\x1b]8;;javascript:alert(1)\x1b\\J\x1b]8;;\x1b\\".to_vec());
+    assert_eq!(
+        engine.hyperlink_at(0, 0).as_deref(),
+        Some("file:///tmp/report.html")
+    );
+    assert_eq!(
+        engine.hyperlink_at(1, 0).as_deref(),
+        Some("file://localhost/tmp/a.png")
+    );
+    assert_eq!(engine.hyperlink_at(2, 0), None);
+    assert_eq!(engine.hyperlink_at(3, 0), None);
 }

@@ -4,7 +4,7 @@
 
 use gateterm_protocol::TermColors;
 use gpui::{App, Global, Hsla, Rgba, rgb};
-use gpui_component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

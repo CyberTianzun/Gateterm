@@ -19,6 +19,7 @@ struct TerminalSurface: UIViewRepresentable {
     let onModifiersConsumed: () -> Void
     var onHideTopBar: () -> Void = {}
     var onRevealTopBar: () -> Void = {}
+    var onOpenFileHyperlink: (@MainActor (String) -> Void)? = nil
 
     func makeUIView(context: Context) -> TerminalHostView {
         let view = TerminalHostView(frame: .zero)
@@ -57,6 +58,7 @@ struct TerminalSurface: UIViewRepresentable {
         view.onCopy = { [weak model] in model?.copySelection() }
         view.onPaste = { [weak model] in model?.pasteClipboard() }
         view.onFontSize = { [weak model] size in model?.setFontSize(size) }
+        view.onOpenFileHyperlink = onOpenFileHyperlink
     }
 
     static func dismantleUIView(_ view: TerminalHostView, coordinator: ()) {

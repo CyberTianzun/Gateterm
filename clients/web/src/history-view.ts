@@ -1,12 +1,24 @@
 import { type Message, hasUserPrompt, loadOlderUntilUserPrompt, mergeWindow } from "./chat";
 import { buildChatHistoryHeader, renderMessages } from "./chat-view";
+import { LocalImageCache, parseFileLinkTarget, type FileLinkTarget, type FileViewerRequest } from "./files";
 import { createModal } from "./modal";
 import { t, localeTag } from "./i18n";
 import { createAgentBrandIcon } from "./agents";
 import { fetchHistory, fetchHistoryMessages, historyError, historyTitle, HistoryError, openHistory, type HistoryEntry } from "./history";
 
-export function mountHistory(trigger: HTMLElement, token: () => string, onOpen: (session: { id: number; name: string }) => void): void {
+export interface MountHistoryOptions {
+  onOpenFile?: (req: FileViewerRequest) => void;
+  imageCache?: LocalImageCache;
+}
+
+export function mountHistory(
+  trigger: HTMLElement,
+  token: () => string,
+  onOpen: (session: { id: number; name: string }) => void,
+  options: MountHistoryOptions = {},
+): void {
   trigger.addEventListener("click", () => {
+    const previewImageCache = options.imageCache ?? new LocalImageCache();
     const el = <K extends keyof HTMLElementTagNameMap>(tag: K, cls: string, text?: string) => {
       const node = document.createElement(tag);
       node.className = cls;
@@ -97,6 +109,7 @@ export function mountHistory(trigger: HTMLElement, token: () => string, onOpen: 
     async function showPreview(entry: HistoryEntry, origin: HTMLElement) {
       clearTimeout(timer);
       clearTimeout(pollTimer);
+      previewImageCache.clear();
       const requestId = ++previewRevision;
       returnFocus = origin;
       browser.hidden = true;
@@ -159,6 +172,26 @@ export function mountHistory(trigger: HTMLElement, token: () => string, onOpen: 
             previewUserOnly = false;
             previewJumpToId = id;
             paint();
+          },
+          onOpenFile: options.onOpenFile
+            ? (target: FileLinkTarget) => {
+                options.onOpenFile?.({
+                  rawPath: target.rawPath,
+                  lineStart: target.lineStart,
+                  lineEnd: target.lineEnd,
+                  baseCwd: entry.cwd ?? null,
+                });
+              }
+            : undefined,
+          loadLocalImage: (src: string) => {
+            if (isCancelled()) return Promise.resolve(null);
+            const parsed = parseFileLinkTarget(src);
+            return previewImageCache
+              .load(token(), {
+                rawPath: parsed.rawPath,
+                baseCwd: entry.cwd ?? null,
+              })
+              .then((url) => (isCancelled() ? null : url));
           },
         });
       };
@@ -236,6 +269,7 @@ export function mountHistory(trigger: HTMLElement, token: () => string, onOpen: 
     }
     back.onclick = () => {
       ++previewRevision;
+      previewImageCache.clear();
       preview.hidden = true;
       preview.replaceChildren();
       browser.hidden = false;
@@ -305,7 +339,7 @@ export function mountHistory(trigger: HTMLElement, token: () => string, onOpen: 
     workspace.onchange = reload;
     refresh.onclick = () => { clearTimeout(timer); clearTimeout(pollTimer); void load(false, true); };
     more.onclick = () => void load(true);
-    dialog.addEventListener("close", () => { clearTimeout(timer); clearTimeout(pollTimer); ++revision; ++previewRevision; dialog.remove(); trigger.focus(); });
+    dialog.addEventListener("close", () => { clearTimeout(timer); clearTimeout(pollTimer); ++revision; ++previewRevision; previewImageCache.clear(); dialog.remove(); trigger.focus(); });
     void load();
   });
 }

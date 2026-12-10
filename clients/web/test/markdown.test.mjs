@@ -88,12 +88,12 @@ test("parseMarkdown 解析嵌套行内样式并合并相邻同样式 run", () =>
   assert.equal(blocks.length, 1);
   assert.equal(blocks[0].kind, "paragraph");
   assert.deepEqual(blocks[0].runs, [
-    { text: "bold ", bold: true, italic: false, strikethrough: false, code: false, link: null },
-    { text: "both", bold: true, italic: true, strikethrough: false, code: false, link: null },
-    { text: " ", bold: true, italic: false, strikethrough: false, code: false, link: null },
-    { text: "all", bold: true, italic: false, strikethrough: true, code: false, link: null },
-    { text: " and ", bold: false, italic: false, strikethrough: false, code: false, link: null },
-    { text: "code", bold: false, italic: false, strikethrough: false, code: true, link: null },
+    { text: "bold ", bold: true, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
+    { text: "both", bold: true, italic: true, strikethrough: false, code: false, link: null, linkKind: "none" },
+    { text: " ", bold: true, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
+    { text: "all", bold: true, italic: false, strikethrough: true, code: false, link: null, linkKind: "none" },
+    { text: " and ", bold: false, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
+    { text: "code", bold: false, italic: false, strikethrough: false, code: true, link: null, linkKind: "none" },
   ]);
 });
 
@@ -158,10 +158,10 @@ test("parseMarkdown 解析 GFM 表格对齐与单元格行内样式", () => {
   assert.equal(collectText(table.headers[0].runs), "A");
   assert.equal(table.rows.length, 1);
   assert.deepEqual(table.rows[0][0].runs, [
-    { text: "1", bold: true, italic: false, strikethrough: false, code: false, link: null },
+    { text: "1", bold: true, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
   ]);
   assert.deepEqual(table.rows[0][1].runs, [
-    { text: "2", bold: false, italic: false, strikethrough: false, code: true, link: null },
+    { text: "2", bold: false, italic: false, strikethrough: false, code: true, link: null, linkKind: "none" },
   ]);
 });
 
@@ -169,8 +169,8 @@ test("parseMarkdown 安全性: 拦截危险协议、保留原始 HTML 为纯文�
   const xssLinks = parseMarkdown("[ok](https://example.com) [xss](javascript:alert(1)) [data](data:text/html,x)");
   assert.equal(xssLinks[0].kind, "paragraph");
   assert.deepEqual(xssLinks[0].runs, [
-    { text: "ok", bold: false, italic: false, strikethrough: false, code: false, link: "https://example.com" },
-    { text: " xss data", bold: false, italic: false, strikethrough: false, code: false, link: null },
+    { text: "ok", bold: false, italic: false, strikethrough: false, code: false, link: "https://example.com", linkKind: "external" },
+    { text: " xss data", bold: false, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
   ]);
 
   const htmlBlock = parseMarkdown("<script>alert(1)</script>");
@@ -187,8 +187,8 @@ test("parseMarkdown 安全性: 拦截危险协议、保留原始 HTML 为纯文�
   );
   assert.equal(img[0].kind, "paragraph");
   assert.deepEqual(img[0].runs, [
-    { text: "[alt]", bold: false, italic: false, strikethrough: false, code: false, link: "https://example.com/x.png" },
-    { text: " [bad] ", bold: false, italic: false, strikethrough: false, code: false, link: null },
+    { text: "[alt]", bold: false, italic: false, strikethrough: false, code: false, link: "https://example.com/x.png", linkKind: "external" },
+    { text: " [bad] ", bold: false, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
     {
       text: "[https://example.com/y.png]",
       bold: false,
@@ -196,28 +196,29 @@ test("parseMarkdown 安全性: 拦截危险协议、保留原始 HTML 为纯文�
       strikethrough: false,
       code: false,
       link: "https://example.com/y.png",
+      linkKind: "external",
     },
-    { text: " [image]", bold: false, italic: false, strikethrough: false, code: false, link: null },
+    { text: " [image]", bold: false, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
   ]);
 
   const linkedImg = parseMarkdown("[![alt](https://img.example/a.png)](https://target.example)");
   assert.deepEqual(linkedImg[0].runs, [
-    { text: "[alt]", bold: false, italic: false, strikethrough: false, code: false, link: "https://target.example" },
+    { text: "[alt]", bold: false, italic: false, strikethrough: false, code: false, link: "https://target.example", linkKind: "external" },
   ]);
 
   const refDef = parseMarkdown("[foo]: https://example.com\n\nSee [foo].");
   assert.equal(refDef.length, 1);
   assert.equal(refDef[0].kind, "paragraph");
   assert.deepEqual(refDef[0].runs, [
-    { text: "See ", bold: false, italic: false, strikethrough: false, code: false, link: null },
-    { text: "foo", bold: false, italic: false, strikethrough: false, code: false, link: "https://example.com" },
-    { text: ".", bold: false, italic: false, strikethrough: false, code: false, link: null },
+    { text: "See ", bold: false, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
+    { text: "foo", bold: false, italic: false, strikethrough: false, code: false, link: "https://example.com", linkKind: "external" },
+    { text: ".", bold: false, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
   ]);
 
   const bare = parseMarkdown("see https://example.com/path).");
   assert.equal(bare[0].kind, "paragraph");
   assert.deepEqual(bare[0].runs, [
-    { text: "see ", bold: false, italic: false, strikethrough: false, code: false, link: null },
+    { text: "see ", bold: false, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
     {
       text: "https://example.com/path",
       bold: false,
@@ -225,8 +226,9 @@ test("parseMarkdown 安全性: 拦截危险协议、保留原始 HTML 为纯文�
       strikethrough: false,
       code: false,
       link: "https://example.com/path",
+      linkKind: "external",
     },
-    { text: ").", bold: false, italic: false, strikethrough: false, code: false, link: null },
+    { text: ").", bold: false, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
   ]);
 
   const deepQuote = parseMarkdown(`${"> ".repeat(40)}leaf`);
@@ -399,6 +401,326 @@ test("renderMarkdown 仅使用安全 DOM API（零 innerHTML）并正确处理�
     await Promise.resolve();
     assert.deepEqual(copied, ["const a = 1;"]);
     assert.equal(copyBtn.textContent, "Copied");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test("parseMarkdown promotes standalone local images and classifies local vs external links/images", () => {
+  // Standalone local image paragraph -> image block
+  assert.deepEqual(parseMarkdown("![shot](./a.png)"), [
+    { kind: "image", alt: "shot", src: "./a.png" },
+  ]);
+
+  // Empty alt standalone local image
+  assert.deepEqual(parseMarkdown("![](file:///repo/shot.png)"), [
+    { kind: "image", alt: "", src: "file:///repo/shot.png" },
+  ]);
+
+  // Standalone local image inside blockquote and list item
+  const nested = parseMarkdown("> ![q](./q.png)\n\n- ![li](./li.png)");
+  assert.equal(nested.length, 2);
+  assert.deepEqual(nested[0], {
+    kind: "blockquote",
+    children: [{ kind: "image", alt: "q", src: "./q.png" }],
+  });
+  assert.deepEqual(nested[1].items[0].children, [{ kind: "image", alt: "li", src: "./li.png" }]);
+
+  // Mixed paragraph local image stays paragraph with linkKind: "local-file"
+  assert.deepEqual(parseMarkdown("see ![shot](./a.png) here"), [
+    {
+      kind: "paragraph",
+      runs: [
+        { text: "see ", bold: false, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
+        { text: "[shot]", bold: false, italic: false, strikethrough: false, code: false, link: "./a.png", linkKind: "local-file" },
+        { text: " here", bold: false, italic: false, strikethrough: false, code: false, link: null, linkKind: "none" },
+      ],
+    },
+  ]);
+
+  // Two local images in one paragraph stay paragraph
+  const twoImgs = parseMarkdown("![a](./a.png) ![b](./b.png)");
+  assert.equal(twoImgs[0].kind, "paragraph");
+
+  // External https:// image NEVER promotes to image block
+  assert.deepEqual(parseMarkdown("![ext](https://example.com/a.png)"), [
+    {
+      kind: "paragraph",
+      runs: [
+        {
+          text: "[ext]",
+          bold: false,
+          italic: false,
+          strikethrough: false,
+          code: false,
+          link: "https://example.com/a.png",
+          linkKind: "external",
+        },
+      ],
+    },
+  ]);
+
+  // Local image wrapped in outer external link stays paragraph with external link
+  assert.deepEqual(parseMarkdown("[![shot](./a.png)](https://target.com)"), [
+    {
+      kind: "paragraph",
+      runs: [
+        {
+          text: "[shot]",
+          bold: false,
+          italic: false,
+          strikethrough: false,
+          code: false,
+          link: "https://target.com",
+          linkKind: "external",
+        },
+      ],
+    },
+  ]);
+
+  // Local image wrapped in a rejected outer link does NOT leak through as a clickable local link
+  assert.deepEqual(parseMarkdown("[![shot](./a.png)](javascript:alert(1))"), [
+    {
+      kind: "paragraph",
+      runs: [
+        {
+          text: "[shot]",
+          bold: false,
+          italic: false,
+          strikethrough: false,
+          code: false,
+          link: null,
+          linkKind: "none",
+        },
+      ],
+    },
+  ]);
+
+  // Normal link with bracketed label is not confused with image
+  assert.deepEqual(parseMarkdown("[[shot]](./a.png)"), [
+    {
+      kind: "paragraph",
+      runs: [
+        { text: "[shot]", bold: false, italic: false, strikethrough: false, code: false, link: "./a.png", linkKind: "local-file" },
+      ],
+    },
+  ]);
+
+  // Mixed local & external links keep distinct linkKind
+  const mixed = parseMarkdown("[spec](docs/spec.md#L10)[ext](https://example.com) [abs](file:///repo/a.rs#L42)");
+  assert.equal(mixed[0].kind, "paragraph");
+  assert.deepEqual(
+    mixed[0].runs.map((r) => [r.text, r.link, r.linkKind]),
+    [
+      ["spec", "docs/spec.md#L10", "local-file"],
+      ["ext", "https://example.com", "external"],
+      [" ", null, "none"],
+      ["abs", "file:///repo/a.rs#L42", "local-file"],
+    ],
+  );
+});
+
+test("renderMarkdown renders local file links and local images with onOpenFile/loadLocalImage and fallback", async () => {
+  class MockNode {
+    constructor(nodeType, tagName = "") {
+      this.nodeType = nodeType;
+      this.tagName = tagName.toUpperCase();
+      this.childNodes = [];
+      this.attributes = new Map();
+      this.style = {};
+      this.listeners = new Map();
+      this._className = "";
+      this._text = "";
+      this.title = "";
+    }
+    set innerHTML(_v) {
+      throw new Error("innerHTML must never be used");
+    }
+    get innerHTML() {
+      throw new Error("innerHTML must never be used");
+    }
+    set className(v) {
+      this._className = v;
+    }
+    get className() {
+      return this._className;
+    }
+    get classList() {
+      const self = this;
+      const list = () => self._className.split(/\s+/).filter(Boolean);
+      return {
+        add(...cls) {
+          const set = new Set(list());
+          for (const c of cls) set.add(c);
+          self._className = [...set].join(" ");
+        },
+        remove(...cls) {
+          const set = new Set(list());
+          for (const c of cls) set.delete(c);
+          self._className = [...set].join(" ");
+        },
+        contains(c) {
+          return list().includes(c);
+        },
+      };
+    }
+    set textContent(v) {
+      this._text = String(v);
+      this.childNodes = [];
+    }
+    get textContent() {
+      if (this.nodeType === 3) return this._text;
+      return this._text + this.childNodes.map((c) => c.textContent).join("");
+    }
+    set src(v) {
+      this.setAttribute("src", v);
+    }
+    get src() {
+      return this.getAttribute("src") ?? "";
+    }
+    set alt(v) {
+      this.setAttribute("alt", v);
+    }
+    appendChild(child) {
+      if (child.nodeType === 11) {
+        this.childNodes.push(...child.childNodes);
+        child.childNodes = [];
+      } else {
+        this.childNodes.push(child);
+      }
+      return child;
+    }
+    append(...nodes) {
+      for (const n of nodes) this.appendChild(typeof n === "string" ? doc.createTextNode(n) : n);
+    }
+    replaceChildren(...nodes) {
+      this.childNodes = [];
+      this._text = "";
+      this.append(...nodes);
+    }
+    setAttribute(k, v) {
+      this.attributes.set(k, String(v));
+    }
+    getAttribute(k) {
+      return this.attributes.get(k) ?? null;
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    dispatch(type) {
+      const ev = {
+        defaultPrevented: false,
+        preventDefault() {
+          this.defaultPrevented = true;
+        },
+      };
+      for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      return ev;
+    }
+    click() {
+      return this.dispatch("click");
+    }
+  }
+  const doc = {
+    createElement: (tag) => new MockNode(1, tag),
+    createTextNode: (text) => {
+      const n = new MockNode(3);
+      n._text = String(text);
+      return n;
+    },
+    createDocumentFragment: () => new MockNode(11),
+  };
+
+  const prevDoc = globalThis.document;
+  globalThis.document = doc;
+  try {
+    const opened = [];
+    const loadedSrcs = [];
+    const frag = renderMarkdown(
+      [
+        "[main](src/main.rs#L10-L20)",
+        "",
+        "![ok](./ok.png)",
+        "",
+        "![broken](./broken.png)",
+        "",
+        "![ext](https://example.com/ext.png)",
+      ].join("\n"),
+      {
+        onOpenFile: (target) => opened.push(target),
+        loadLocalImage: async (src) => {
+          loadedSrcs.push(src);
+          return src === "./ok.png" ? "blob:test/ok" : null;
+        },
+      },
+    );
+
+    await new Promise((r) => setTimeout(r, 10));
+
+    const allNodes = [];
+    const walk = (n) => {
+      allNodes.push(n);
+      for (const c of n.childNodes) walk(c);
+    };
+    walk(frag);
+
+    // External image must NEVER trigger loadLocalImage
+    assert.deepEqual(loadedSrcs, ["./ok.png", "./broken.png"]);
+
+    // Local link renders as <a class="md-link md-file-link" href="#"> and prevents default navigation
+    const fileLinks = allNodes.filter((n) => n.tagName === "A" && n.classList.contains("md-file-link"));
+    assert.ok(fileLinks.length >= 2);
+    assert.equal(fileLinks[0].getAttribute("href"), "#");
+    const ev = fileLinks[0].click();
+    assert.equal(ev.defaultPrevented, true);
+    assert.deepEqual(opened[0], { rawPath: "src/main.rs", lineStart: 10, lineEnd: 20 });
+
+    // Loaded local image renders inside <img> with blob URL, and clicking its button opens the file
+    const imgs = allNodes.filter((n) => n.tagName === "IMG");
+    assert.equal(imgs.length, 1);
+    assert.equal(imgs[0].getAttribute("src"), "blob:test/ok");
+    const imgBtn = allNodes.find((n) => n.tagName === "BUTTON" && n.classList.contains("md-img-btn"));
+    assert.ok(imgBtn);
+    imgBtn.click();
+    assert.deepEqual(opened[1], { rawPath: "./ok.png", lineStart: null, lineEnd: null });
+
+    // Broken local image falls back to clickable [broken] link
+    const brokenFallback = fileLinks.find((a) => a.textContent === "[broken]");
+    assert.ok(brokenFallback);
+    brokenFallback.click();
+    assert.deepEqual(opened[2], { rawPath: "./broken.png", lineStart: null, lineEnd: null });
+
+    // Without onOpenFile, local file links and local image fallbacks must NOT render dead <a href="#"> elements
+    const noHandlerFrag = renderMarkdown(
+      [
+        "See [`main.rs`](src/main.rs#L10-L20) and [docs](https://example.com).",
+        "",
+        "![broken](./broken.png)",
+      ].join("\n"),
+      {},
+    );
+    const noHandlerNodes = [];
+    const walkNoHandler = (n) => {
+      noHandlerNodes.push(n);
+      for (const c of n.childNodes) walkNoHandler(c);
+    };
+    walkNoHandler(noHandlerFrag);
+
+    const noHandlerLinks = noHandlerNodes.filter((n) => n.tagName === "A");
+    assert.equal(noHandlerLinks.length, 1, "only external link should render as <a> when onOpenFile is omitted");
+    assert.equal(noHandlerLinks[0].getAttribute("href"), "https://example.com");
+    assert.equal(
+      noHandlerNodes.some((n) => n.classList.contains("md-file-link")),
+      false,
+      "local file links must not render as dead .md-file-link anchors without onOpenFile",
+    );
+    assert.ok(
+      noHandlerNodes.some((n) => n.tagName === "CODE" && n.textContent === "main.rs"),
+      "local file link label still preserves inline code formatting as plain text/code",
+    );
+    const fallbackSpan = noHandlerNodes.find((n) => n.tagName === "SPAN" && n.classList.contains("md-img-fallback"));
+    assert.ok(fallbackSpan && fallbackSpan.textContent === "[broken]");
   } finally {
     globalThis.document = prevDoc;
   }

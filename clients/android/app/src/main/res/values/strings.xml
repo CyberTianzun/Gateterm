@@ -372,4 +372,39 @@
     <string name="onboarding_step_4_title">一扫即连，自动填好地址和 Token</string>
     <string name="onboarding_step_4_body">准备好就可以直接扫码配对。若使用命令行版 gateterm-server，也可在连接列表粘贴启动时打印的链接。</string>
     <string name="onboarding_step_4_auto_fill">自动填入地址与 Token</string>
+
+    <string name="file_viewer_title">文件查看器</string>
+    <string name="file_viewer_back">返回上一个文件</string>
+    <string name="file_viewer_refresh">刷新</string>
+    <string name="file_viewer_close">关闭</string>
+    <string name="file_viewer_copy_path">点击复制远程路径</string>
+    <string name="file_viewer_path_copied">已复制</string>
+    <string name="file_viewer_loading">正在加载文件…</string>
+    <string name="file_viewer_retry">重试</string>
+    <string name="file_viewer_kind_image">图片</string>
+    <string name="file_viewer_kind_markdown" translatable="false">Markdown</string>
+    <string name="file_viewer_kind_html" translatable="false">HTML</string>
+    <string name="file_viewer_kind_text">文本</string>
+    <string name="file_viewer_kind_binary">二进制</string>
+    <string name="file_viewer_zoom_out">缩小</string>
+    <string name="file_viewer_zoom_in">放大</string>
+    <string name="file_viewer_zoom_reset">适应</string>
+    <string name="file_viewer_meta_summary">%1$s · %2$s</string>
+    <string name="file_viewer_error_unsupported_server">当前服务端版本暂不支持远程文件查看，请升级服务端。</string>
+    <string name="file_viewer_error_not_found">文件不存在或已被移除。</string>
+    <string name="file_viewer_error_forbidden">服务端已关闭远程文件查看，或该路径不在允许访问的目录内。</string>
+    <string name="file_viewer_error_disabled">服务端已在配置中关闭远程文件查看。</string>
+    <string name="file_viewer_error_outside_roots">该路径不在服务端允许访问的目录白名单内。</string>
+    <string name="file_viewer_error_permission_denied">服务端进程无权读取该文件，请检查文件权限。</string>
+    <string name="file_viewer_error_too_large">文件超过服务端允许的在线预览大小上限。</string>
+    <string name="file_viewer_error_too_large_limit">文件超过服务端上限（%1$s），无法在线预览。</string>
+    <string name="file_viewer_error_binary">暂不支持在线预览此二进制文件。</string>
+    <string name="file_viewer_error_is_directory">目标是一个目录，当前仅支持预览单个文件。</string>
+    <string name="file_viewer_error_not_a_file">目标不是普通文件，无法预览。</string>
+    <string name="file_viewer_error_remote_host">出于安全限制，仅允许本地 file:// 路径，已拒绝远程主机。</string>
+    <string name="file_viewer_error_missing_base_dir">缺少当前工作目录，无法解析该相对路径。</string>
+    <string name="file_viewer_error_invalid_path">文件路径格式无效。</string>
+    <string name="file_viewer_error_unauthorized">鉴权失败，请检查访问 Token。</string>
+    <string name="file_viewer_error_image_decode">当前设备暂不支持解码此图片格式。</string>
+    <string name="file_viewer_error_load_failed">无法读取远程文件，请检查连接后重试。</string>
 </resources>

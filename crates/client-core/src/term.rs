@@ -1008,17 +1008,18 @@ fn is_safe_hyperlink_uri(uri: &str) -> bool {
     if uri.is_empty() || uri.len() > 2048 {
         return false;
     }
-    if uri.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+    if uri.chars().any(char::is_control) {
         return false;
     }
-    uri.get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
-        || uri
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        || uri
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("mailto:"))
+    for scheme in ["https://", "http://", "mailto:"] {
+        if uri
+            .get(..scheme.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+        {
+            return uri.len() > scheme.len();
+        }
+    }
+    crate::markdown::is_safe_local_file_uri(uri)
 }
 
 fn map_flags(flags: Flags) -> u16 {
@@ -1275,15 +1276,82 @@ mod tests {
         assert_ne!(t.cell(0, 0).attrs & attr::UNDERLINE, 0);
         assert_ne!(t.cell(1, 0).attrs & attr::DOUBLE_UNDERLINE, 0);
 
-        // 合法 https 链接允许返回，恶意 file:// 或 javascript: 或含控制字符链接被拦截
+        // 合法 https 与本地 file:/// / file://localhost/ 允许返回；远程 file://、UNC、javascript: 等被拦截
         t.write(b"\x1b]8;;https://example.com/docs\x1b\\A\x1b]8;;\x1b\\");
-        t.write(b"\x1b]8;;file:///etc/passwd\x1b\\B\x1b]8;;\x1b\\");
+        t.write(b"\x1b]8;;file:///tmp/report.html\x1b\\R\x1b]8;;\x1b\\");
+        t.write(b"\x1b]8;;file://localhost/tmp/a.png\x1b\\L\x1b]8;;\x1b\\");
+        t.write(b"\x1b]8;;file://evil.com/share\x1b\\X\x1b]8;;\x1b\\");
+        t.write(b"\x1b]8;;file:////evil.com/share\x1b\\Y\x1b]8;;\x1b\\");
+        t.write(b"\x1b]8;;file:///%5C%5Cevil.com/share\x1b\\Z\x1b]8;;\x1b\\");
+        t.write(b"\x1b]8;;javascript:alert(1)\x1b\\J\x1b]8;;\x1b\\");
         assert_eq!(
             t.hyperlink_at(2, 0).as_deref(),
             Some("https://example.com/docs")
         );
         assert_ne!(t.cell(2, 0).attrs & attr::HYPERLINK, 0);
-        assert_eq!(t.hyperlink_at(3, 0), None);
+        assert_eq!(
+            t.hyperlink_at(3, 0).as_deref(),
+            Some("file:///tmp/report.html")
+        );
+        assert_ne!(t.cell(3, 0).attrs & attr::HYPERLINK, 0);
+        assert_eq!(
+            t.hyperlink_at(4, 0).as_deref(),
+            Some("file://localhost/tmp/a.png")
+        );
+        assert_ne!(t.cell(4, 0).attrs & attr::HYPERLINK, 0);
+        assert_eq!(t.hyperlink_at(5, 0), None);
+        assert_eq!(t.cell(5, 0).attrs & attr::HYPERLINK, 0);
+        assert_eq!(t.hyperlink_at(6, 0), None);
+        assert_eq!(t.cell(6, 0).attrs & attr::HYPERLINK, 0);
+        assert_eq!(t.hyperlink_at(7, 0), None);
+        assert_eq!(t.cell(7, 0).attrs & attr::HYPERLINK, 0);
+        assert_eq!(t.hyperlink_at(8, 0), None);
+        assert_eq!(t.cell(8, 0).attrs & attr::HYPERLINK, 0);
+    }
+
+    #[test]
+    fn validates_osc8_hyperlink_uri_security_edge_cases() {
+        assert!(is_safe_hyperlink_uri("https://example.com/docs"));
+        assert!(is_safe_hyperlink_uri("HTTP://example.com"));
+        assert!(is_safe_hyperlink_uri("mailto:a@b.c"));
+        assert!(is_safe_hyperlink_uri("file:///tmp/report.html"));
+        assert!(is_safe_hyperlink_uri("FILE:///C:/Users/a/report.html#L10"));
+        assert!(is_safe_hyperlink_uri("file://localhost/tmp/a.png"));
+        assert!(is_safe_hyperlink_uri("FILE://LOCALHOST/tmp/a.png"));
+
+        let max_ok = format!("file:///tmp/{}", "a".repeat(2048 - "file:///tmp/".len()));
+        assert_eq!(max_ok.len(), 2048);
+        assert!(is_safe_hyperlink_uri(&max_ok));
+        let too_long = format!("{max_ok}a");
+        assert!(!is_safe_hyperlink_uri(&too_long));
+
+        for blocked in [
+            "",
+            "https://",
+            "http://",
+            "mailto:",
+            "file:///",
+            "file://localhost/",
+            "file://evil.com/share",
+            "file://127.0.0.1/etc/passwd",
+            "file:////evil.com/share",
+            "file://localhost//evil.com/share",
+            "file:///%5C%5Cevil.com/share",
+            "file:///%5c%5cevil.com/share",
+            "file:///%2Fevil.com/share",
+            r"file:///\evil.com/share",
+            "file:///tmp/a%00b",
+            "file:///tmp/a\nb",
+            "file:///tmp/a\x7fb",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "vbscript:x",
+        ] {
+            assert!(
+                !is_safe_hyperlink_uri(blocked),
+                "expected blocked URI for {blocked:?}"
+            );
+        }
     }
 
     #[test]

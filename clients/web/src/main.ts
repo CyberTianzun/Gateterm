@@ -42,6 +42,13 @@ import {
   mergeWindow,
 } from "./chat";
 import { buildChatHistoryHeader, renderMessages } from "./chat-view";
+import { createFileViewer } from "./file-viewer";
+import {
+  LocalImageCache,
+  classifyTerminalHyperlink,
+  parseFileLinkTarget,
+  type FileLinkTarget,
+} from "./files";
 import { mountHistory } from "./history-view";
 import {
   type AgentMap,
@@ -117,6 +124,7 @@ let chatBusy = false;
 let chatAgain = false;
 let chatUserOnly = false;
 let chatJumpToId: string | null = null;
+const chatImageCache = new LocalImageCache();
 
 function resetChatPages() {
   chatEpoch++;
@@ -132,6 +140,7 @@ function resetChatPages() {
   chatAgain = false;
   chatUserOnly = false;
   chatJumpToId = null;
+  chatImageCache.clear();
 }
 
 function leaveChatView() {
@@ -153,11 +162,40 @@ applyLocale();
 // Resolve once per page. WebSocket, background refreshes and user actions all
 // share this value, including when the user cancels or browser storage is blocked.
 const authToken = readToken(t("app.tokenPrompt"));
-mountHistory($("open-history"), token, (session) => {
-  if (!sessions.some((s) => s.id === session.id)) sessions.push(session);
-  openTerminal(session.id);
-  client.send({ type: "list-sessions" });
+const fileViewer = createFileViewer({
+  getToken: token,
+  onCopyPath: writeClipboard,
+  onClose: () => {
+    if (viewMode === "terminal" && attachedId !== null && !terminalSuspended) {
+      term?.focus();
+    }
+  },
 });
+
+const historyImageCache = new LocalImageCache();
+mountHistory(
+  $("open-history"),
+  token,
+  (session) => {
+    if (!sessions.some((s) => s.id === session.id)) sessions.push(session);
+    openTerminal(session.id);
+    client.send({ type: "list-sessions" });
+  },
+  {
+    onOpenFile: (req) => fileViewer.open(req),
+    imageCache: historyImageCache,
+  },
+);
+
+function activeCwd(): string | null {
+  const agent = attachedAgent();
+  if (agent?.cwd) return agent.cwd;
+  if (attachedId !== null) {
+    const activeSession = sessions.find((s) => s.id === attachedId);
+    if (typeof activeSession?.cwd === "string" && activeSession.cwd) return activeSession.cwd;
+  }
+  return null;
+}
 
 function token(): string {
   return authToken;
@@ -440,7 +478,28 @@ function openTerminal(id: number) {
   chatFallback = null;
   viewMode = "terminal";
   showView({ skipRefit: true });
-  term = new Terminal({ allowProposedApi: true, ...toTerminalOptions(config) });
+  term = new Terminal({
+    allowProposedApi: true,
+    ...toTerminalOptions(config),
+    linkHandler: {
+      allowNonHttpProtocols: true,
+      activate(_ev, uri) {
+        const classified = classifyTerminalHyperlink(uri);
+        if (!classified) return;
+        if (classified.kind === "local-file") {
+          const target = parseFileLinkTarget(classified.url);
+          fileViewer.open({
+            rawPath: target.rawPath,
+            lineStart: target.lineStart,
+            lineEnd: target.lineEnd,
+            baseCwd: activeCwd(),
+          });
+        } else {
+          window.open(classified.url, "_blank", "noopener,noreferrer");
+        }
+      },
+    },
+  });
   fit = new FitAddon();
   term.loadAddon(fit);
   term.open($("terminal"));
@@ -1024,6 +1083,21 @@ function renderChat(prepend = false, keepBottomIfAtBottom = false) {
       chatUserOnly = false;
       chatJumpToId = id;
       renderChat();
+    },
+    onOpenFile: (target: FileLinkTarget) => {
+      fileViewer.open({
+        rawPath: target.rawPath,
+        lineStart: target.lineStart,
+        lineEnd: target.lineEnd,
+        baseCwd: activeCwd(),
+      });
+    },
+    loadLocalImage: (src: string) => {
+      const parsed = parseFileLinkTarget(src);
+      return chatImageCache.load(token(), {
+        rawPath: parsed.rawPath,
+        baseCwd: activeCwd(),
+      });
     },
   });
 }

@@ -14,7 +14,7 @@ use gateterm_client_core::clipboard::{
 use gateterm_client_core::graphics::ViewportImage;
 use gateterm_client_core::keyboard::{KeyEventKind, KeyInput};
 use gateterm_client_core::markdown::{
-    self, MdAlign, MdBlock, MdDocument, MdListItem, MdRun, MdTableCell,
+    self, FileLinkTarget, MdAlign, MdBlock, MdDocument, MdLinkKind, MdListItem, MdRun, MdTableCell,
 };
 use gateterm_client_core::term::{ClientTerm, ClientTermState};
 use gateterm_cloud_client::ops::{self, OpsError};
@@ -457,6 +457,40 @@ impl From<MdAlign> for FfiMdAlign {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiMdLinkKind {
+    None,
+    External,
+    LocalFile,
+}
+
+impl From<MdLinkKind> for FfiMdLinkKind {
+    fn from(kind: MdLinkKind) -> Self {
+        match kind {
+            MdLinkKind::None => Self::None,
+            MdLinkKind::External => Self::External,
+            MdLinkKind::LocalFile => Self::LocalFile,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiFileLinkTarget {
+    pub raw_path: String,
+    pub line_start: Option<u32>,
+    pub line_end: Option<u32>,
+}
+
+impl From<FileLinkTarget> for FfiFileLinkTarget {
+    fn from(target: FileLinkTarget) -> Self {
+        Self {
+            raw_path: target.raw_path,
+            line_start: target.line_start,
+            line_end: target.line_end,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiMdRun {
     pub text: String,
@@ -465,6 +499,7 @@ pub struct FfiMdRun {
     pub strikethrough: bool,
     pub code: bool,
     pub link: Option<String>,
+    pub link_kind: FfiMdLinkKind,
 }
 
 impl From<MdRun> for FfiMdRun {
@@ -476,6 +511,7 @@ impl From<MdRun> for FfiMdRun {
             strikethrough: run.strikethrough,
             code: run.code,
             link: run.link,
+            link_kind: run.link_kind.into(),
         }
     }
 }
@@ -517,6 +553,10 @@ pub enum FfiMdBlock {
     Paragraph {
         runs: Vec<FfiMdRun>,
     },
+    Image {
+        alt: String,
+        src: String,
+    },
     CodeBlock {
         lang: Option<String>,
         code: String,
@@ -547,6 +587,7 @@ impl From<MdBlock> for FfiMdBlock {
             MdBlock::Paragraph { runs } => Self::Paragraph {
                 runs: runs.into_iter().map(Into::into).collect(),
             },
+            MdBlock::Image { alt, src } => Self::Image { alt, src },
             MdBlock::CodeBlock { lang, code } => Self::CodeBlock { lang, code },
             MdBlock::BlockQuote { children } => Self::BlockQuote { children },
             MdBlock::List {
@@ -594,6 +635,13 @@ impl From<MdDocument> for FfiMdDocument {
 #[uniffi::export]
 pub fn parse_markdown(text: String) -> FfiMdDocument {
     markdown::parse_markdown(&text).into()
+}
+
+/// Extracts an optional trailing 1-based line anchor (`#L42`, `#L10-L25`, `#L10-25`,
+/// `:42`, `:42:8`, `:10-20`) from a local file link target.
+#[uniffi::export]
+pub fn parse_file_link_target(raw: String) -> FfiFileLinkTarget {
+    markdown::parse_file_link_target(&raw).into()
 }
 
 #[cfg(test)]
@@ -667,7 +715,8 @@ fn main() {}
                         assert!(runs
                             .iter()
                             .any(|r| r.text == "link"
-                                && r.link.as_deref() == Some("https://example.com")));
+                                && r.link.as_deref() == Some("https://example.com")
+                                && r.link_kind == FfiMdLinkKind::External));
                     }
                     other => panic!("expected Paragraph inside BlockQuote, got {other:?}"),
                 }

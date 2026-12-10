@@ -256,20 +256,23 @@ final class AgentAndChatTests: XCTestCase {
     func testAgentSnapshotsAndEvents() {
         let snapshot = AgentSessions.parseSnapshot(Data(#"""
         {"transcript_enabled":true,"sessions":[
-          {"agent_id":"codex","agent_session_id":"1","session":4,"state":"working","supports_transcript":true},
-          {"agent_id":"claude-code","agent_session_id":"2","session":4,"state":"waiting","pending":"q","supports_transcript":false},
+          {"agent_id":"codex","agent_session_id":"1","session":4,"state":"working","supports_transcript":true,"cwd":"/repo/work"},
+          {"agent_id":"claude-code","agent_session_id":"2","session":4,"state":"waiting","pending":"q","supports_transcript":false,"cwd":"   "},
           {"agent_id":"","agent_session_id":"x"}]}
         """#.utf8))
         XCTAssertTrue(snapshot.transcriptEnabled)
         var map = AgentSessions.replaceAll(snapshot.sessions)
         XCTAssertEqual(map.count, 2)
         XCTAssertEqual(AgentSessions.forSession(map, 4)?.agentId, "claude-code")
+        XCTAssertNil(AgentSessions.forSession(map, 4)?.cwd)
         XCTAssertEqual(AgentSessions.chatAgentFor(map, 4)?.agentId, "codex")
+        XCTAssertEqual(AgentSessions.chatAgentFor(map, 4)?.cwd, "/repo/work")
         XCTAssertTrue(AgentSessions.chatAvailable(map, 4, transcriptEnabled: true))
         XCTAssertFalse(AgentSessions.chatAvailable(map, 4, transcriptEnabled: false))
         let event = AgentSession(agentId: "codex", agentSessionId: "1", session: 4, state: .idle, detail: nil, pending: nil, supportsTranscript: nil)
         map = AgentSessions.applyEvent(map, event)
         XCTAssertEqual(map[event.key]?.supportsTranscript, true)
+        XCTAssertEqual(map[event.key]?.cwd, "/repo/work")
         var done = event; done.state = .done
         map = AgentSessions.applyEvent(map, done)
         XCTAssertNil(map[event.key])

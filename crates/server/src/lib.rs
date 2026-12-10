@@ -5,6 +5,7 @@ pub mod clipboard;
 pub mod cloud;
 pub mod config;
 pub mod conn;
+pub mod files;
 pub mod launcher;
 pub mod keyboard;
 pub mod mcp;

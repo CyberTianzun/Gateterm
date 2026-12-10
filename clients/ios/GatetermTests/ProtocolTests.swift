@@ -518,13 +518,13 @@ final class ProtocolTests: XCTestCase {
     func testMarkdownAttributedRunsStyling() {
         let palette = AppearanceCodec.dark2026.palette
         let runs = [
-            FfiMdRun(text: "both", bold: true, italic: true, strikethrough: true, code: false, link: nil),
-            FfiMdRun(text: " ", bold: false, italic: false, strikethrough: false, code: false, link: nil),
-            FfiMdRun(text: "code()", bold: false, italic: false, strikethrough: false, code: true, link: nil),
-            FfiMdRun(text: " ", bold: false, italic: false, strikethrough: false, code: false, link: nil),
-            FfiMdRun(text: "safe", bold: false, italic: false, strikethrough: false, code: false, link: "https://example.com"),
-            FfiMdRun(text: " ", bold: false, italic: false, strikethrough: false, code: false, link: nil),
-            FfiMdRun(text: "evil", bold: false, italic: false, strikethrough: false, code: false, link: "javascript:alert(1)"),
+            FfiMdRun(text: "both", bold: true, italic: true, strikethrough: true, code: false, link: nil, linkKind: .none),
+            FfiMdRun(text: " ", bold: false, italic: false, strikethrough: false, code: false, link: nil, linkKind: .none),
+            FfiMdRun(text: "code()", bold: false, italic: false, strikethrough: false, code: true, link: nil, linkKind: .none),
+            FfiMdRun(text: " ", bold: false, italic: false, strikethrough: false, code: false, link: nil, linkKind: .none),
+            FfiMdRun(text: "safe", bold: false, italic: false, strikethrough: false, code: false, link: "https://example.com", linkKind: .external),
+            FfiMdRun(text: " ", bold: false, italic: false, strikethrough: false, code: false, link: nil, linkKind: .none),
+            FfiMdRun(text: "evil", bold: false, italic: false, strikethrough: false, code: false, link: "javascript:alert(1)", linkKind: .external),
         ]
         let attr = buildMarkdownAttributedString(runs: runs, palette: palette, baseSize: 13.5)
         XCTAssertEqual(String(attr.characters), "both code() safe evil")
