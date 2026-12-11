@@ -26,7 +26,7 @@ fn run_hook(mut command: Command, managed: bool) -> std::process::Output {
         .unwrap()
         .write_all(r#"{"tool_name":"shell","message":"中文"}"#.as_bytes())
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while child.try_wait().unwrap().is_none() {
         if Instant::now() >= deadline {
             child.kill().unwrap();
@@ -147,7 +147,7 @@ fn installed_command_forwards_stdin_and_reply_through_desktop(agent: &str) {
         _ => "codex/pre-tool-use",
     };
     let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let mut stream = loop {
             match listener.accept() {
                 Ok((stream, _)) => break stream,

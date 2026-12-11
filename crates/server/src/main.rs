@@ -62,10 +62,20 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
-    let mut args = Args::parse();
     // hook 子命令要在**一切之前**处理:它由 agent 在每个事件上同步调用,必须快、
-    // 必须安静。初始化日志、读配置、起 runtime 对它都是纯负担,而任何一行多余的
-    // stdout 输出都会被 agent 当成决策读走。
+    // 必须安静。初始化日志、读配置、起 runtime 乃至 clap 解析对它都是额外负担,
+    // 而任何一行多余的 stdout 输出都会被 agent 当成决策读走。
+    {
+        let mut raw_args = std::env::args().skip(1);
+        if raw_args.next().as_deref() == Some("hook")
+            && let Some(url) = raw_args.next()
+            && !url.starts_with('-')
+            && raw_args.next().is_none()
+        {
+            std::process::exit(gateterm_server::agent::hook_cli::run(&url));
+        }
+    }
+    let mut args = Args::parse();
     match args.cmd.take() {
         Some(Cmd::Hook { url }) => std::process::exit(gateterm_server::agent::hook_cli::run(&url)),
         Some(Cmd::PurgeHooks) => std::process::exit(purge_hooks()),

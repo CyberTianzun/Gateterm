@@ -85,8 +85,9 @@ fn windows_encoded_command(exe: &str, url: &str) -> String {
     // single argument become literal \" on Windows. Keep the outer command free
     // of shell punctuation and quote the installed path inside the encoded script.
     // This also works in either shell Claude selects (Git Bash or PowerShell).
-    // Copy stdin as bytes: PowerShell's native pipeline would re-encode JSON and
-    // add a newline. Antigravity requires {} even when telemetry is unavailable.
+    // Let the child inherit stdin directly (RedirectStandardInput = $false) and copy
+    // stdout as raw bytes so PowerShell never re-encodes UTF-8 or hits broken pipes.
+    // Antigravity requires {} even when telemetry is unavailable.
     let script = format!(
         "$ErrorActionPreference = 'Stop'\n\
          $ProgressPreference = 'SilentlyContinue'\n\
@@ -96,16 +97,17 @@ fn windows_encoded_command(exe: &str, url: &str) -> String {
          $p.StartInfo.FileName = '{}'\n\
          $p.StartInfo.Arguments = 'hook ' + $url\n\
          $p.StartInfo.UseShellExecute = $false\n\
-         $p.StartInfo.RedirectStandardInput = $true\n\
          $p.StartInfo.RedirectStandardOutput = $true\n\
          $p.StartInfo.CreateNoWindow = $true\n\
          [void]$p.Start()\n\
-         [Console]::OpenStandardInput().CopyTo($p.StandardInput.BaseStream)\n\
-         $p.StandardInput.Close()\n\
-         $reply = $p.StandardOutput.ReadToEnd()\n\
+         $ms = [System.IO.MemoryStream]::new()\n\
+         $p.StandardOutput.BaseStream.CopyTo($ms)\n\
          $p.WaitForExit()\n\
-         if ([string]::IsNullOrWhiteSpace($reply)) {{ $reply = '{{}}' }}\n\
-         [Console]::Out.Write($reply)\n\
+         $b = $ms.ToArray()\n\
+         if ($b.Length -eq 0) {{ $b = [byte[]]@(123, 125) }}\n\
+         $out = [Console]::OpenStandardOutput()\n\
+         $out.Write($b, 0, $b.Length)\n\
+         $out.Flush()\n\
          exit $p.ExitCode\n",
         exe.replace('\'', "''"),
     );
@@ -215,6 +217,7 @@ fn read_stdin_bounded<R: Read>(
 
 /// 返回进程退出码。永远是 0 —— 见模块文档第 2 条。
 pub fn run(url: &str) -> i32 {
+    let debug = std::env::var_os("GATETERM_HOOK_DEBUG").is_some_and(|v| v == "1");
     let meta = hook_target_meta(url);
     let emit_fallback = || {
         if let Some(ref fb) = meta.telemetry_fallback {
@@ -232,12 +235,16 @@ pub fn run(url: &str) -> i32 {
 
     let (session, token, body) = match (env_session, env_token) {
         (Some(session), Some(token)) => {
-            let Ok(Some(body)) = read_stdin_bounded(std::io::stdin(), MAX_STDIN, MAX_STDIN_DRAIN)
-            else {
-                emit_fallback();
-                return 0;
-            };
-            (session, token, body)
+            match read_stdin_bounded(std::io::stdin(), MAX_STDIN, MAX_STDIN_DRAIN) {
+                Ok(Some(body)) => (session, token, body),
+                other => {
+                    if debug {
+                        eprintln!("hook_cli: read_stdin_bounded failed or overflowed: {}", other.is_err());
+                    }
+                    emit_fallback();
+                    return 0;
+                }
+            }
         }
         (env_session, env_token) => {
             // 共享守护进程可能最先在非 gateterm 终端里被拉起,环境中没有会话 id / 密钥。
@@ -273,13 +280,19 @@ pub fn run(url: &str) -> i32 {
         (NON_BLOCKING_CONNECT_TIMEOUT, NON_BLOCKING_READ_TIMEOUT)
     };
 
+    if debug {
+        eprintln!("hook_cli: posting {} bytes to {url} (session={session})", body.len());
+    }
     match post_with_timeouts(url, &session, &token, &body, connect_timeout, read_timeout) {
         // 原样透传响应体:决策的方言由服务端的 adapter 渲染,这里不解释它
         Ok(reply) if !reply.is_empty() => {
             let _ = std::io::stdout().write_all(&reply);
             let _ = std::io::stdout().flush();
         }
-        _ => {
+        other => {
+            if debug {
+                eprintln!("hook_cli: empty or failed post result: {other:?}");
+            }
             emit_fallback();
         }
     }

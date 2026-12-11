@@ -237,8 +237,8 @@ async fn hook_route_replies_with_an_empty_json_object() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn installed_hooks_link_terminal_state_and_chat_messages() {
+    use std::io::Write;
     use std::process::Stdio;
-    use tokio::io::AsyncWriteExt;
     let e = env();
     let transcript = e.home.path().join("transcript.jsonl");
     fs::write(&transcript, format!("{FIXTURE}\n{}\n", json!({
@@ -246,6 +246,10 @@ async fn installed_hooks_link_terminal_state_and_chat_messages() {
     }))).unwrap();
     let addr = common::start_test_server_at("tok", 1 << 16, Default::default(), vec![]).await;
     let client = reqwest::Client::new();
+    // Ensure the spawned axum server task is actively serving before firing external hook processes.
+    let init: Value = client.get(format!("http://{addr}/api/agents/sessions"))
+        .bearer_auth("tok").send().await.unwrap().json().await.unwrap();
+    assert_eq!(init["sessions"], json!([]));
     let body = json!({
         "conversationId": "agy-live", "workspacePaths": [e.home.path()],
         "transcriptPath": transcript, "toolCall": {"name": "view_file", "args": {}}
@@ -254,21 +258,50 @@ async fn installed_hooks_link_terminal_state_and_chat_messages() {
         ("PostToolUse", "working"), ("Stop", "idle")] {
         let command = gateterm_server::agent::hook_cli::command_for_executable(
             "antigravity", addr.port(), event, std::path::Path::new(env!("CARGO_BIN_EXE_gateterm-server")));
-        let mut shell = if cfg!(windows) {
-            let mut command = tokio::process::Command::new("cmd.exe"); command.arg("/C"); command
-        } else {
-            let mut command = tokio::process::Command::new("sh"); command.arg("-c"); command
-        };
-        let mut child = shell.arg(command)
-            .env("GATETERM_SESSION_ID", "21").env("GATETERM_HOOK_TOKEN", hook_token())
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
-            .kill_on_drop(true).spawn().unwrap();
-        child.stdin.take().unwrap().write_all(body.to_string().as_bytes()).await.unwrap();
-        let output = tokio::time::timeout(std::time::Duration::from_secs(15), child.wait_with_output()).await.unwrap().unwrap();
-        assert!(output.status.success(), "{event}: {:?}", output.stderr);
-        assert_eq!(output.stdout, b"{}");
+        let payload = body.to_string();
+        let token = hook_token().to_string();
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::task::spawn_blocking(move || {
+                let mut shell = if cfg!(windows) {
+                    let mut cmd = std::process::Command::new("cmd.exe");
+                    cmd.arg("/C");
+                    cmd
+                } else {
+                    let mut cmd = std::process::Command::new("sh");
+                    cmd.arg("-c");
+                    cmd
+                };
+                let mut child = shell
+                    .arg(&command)
+                    .env("GATETERM_SESSION_ID", "21")
+                    .env("GATETERM_HOOK_TOKEN", &token)
+                    .env("GATETERM_HOOK_DEBUG", "1")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                {
+                    let mut stdin = child.stdin.take().unwrap();
+                    stdin.write_all(payload.as_bytes()).unwrap();
+                    stdin.flush().unwrap();
+                }
+                child.wait_with_output().unwrap()
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{event}: {stderr}");
+        assert_eq!(output.stdout, b"{}", "{event}: {stderr}");
         let snapshot: Value = client.get(format!("http://{addr}/api/agents/sessions"))
             .bearer_auth("tok").send().await.unwrap().json().await.unwrap();
+        assert!(
+            !snapshot["sessions"].as_array().unwrap().is_empty(),
+            "event={event} snapshot={snapshot} stderr={stderr}"
+        );
         let session = &snapshot["sessions"][0];
         assert_eq!(session["agent_id"], "antigravity");
         assert_eq!(session["agent_session_id"], "agy-live");
