@@ -15,7 +15,7 @@ struct OpenPathSheet: View {
     @State private var inputText: String
     @State private var submitState = OpenPathSubmitState()
     @State private var submitTask: Task<Void, Never>?
-    @FocusState private var inputFocused: Bool
+    @State private var fieldHandle = OpenPathFieldHandle()
 
     init(
         initialText: String = "",
@@ -61,17 +61,14 @@ struct OpenPathSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 8) {
-                        TextField(
-                            L.t("open_path_title"),
+                        OpenPathTextField(
                             text: $inputText,
-                            prompt: Text(verbatim: placeholderText)
+                            placeholder: placeholderText,
+                            accessibilityLabel: L.t("open_path_title"),
+                            handle: fieldHandle,
+                            onUserEdit: { cancelInFlightOnEdit() },
+                            onSubmit: { handleSubmit() }
                         )
-                        .font(.system(.body, design: .monospaced))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .focused($inputFocused)
-                        .submitLabel(.go)
-                        .onSubmit { handleSubmit() }
                         .frame(maxWidth: .infinity)
 
                         if !inputText.isEmpty {
@@ -162,27 +159,12 @@ struct OpenPathSheet: View {
             }
         }
         .presentationDetents([.medium])
-        .onAppear {
-            inputFocused = true
-        }
-        .task {
-            if !inputFocused {
-                inputFocused = true
-            }
-        }
         .onChange(of: initialText) { _, next in
             let normalized = next.isEmpty ? "" : joinSoftWrappedPathInput(raw: next)
             if normalized != inputText {
                 cancelInFlightOnEdit()
                 inputText = normalized
-            }
-        }
-        .onChange(of: inputText) { oldValue, newValue in
-            guard newValue != oldValue else { return }
-            cancelInFlightOnEdit()
-            let normalized = RemoteFiles.normalizeOpenPathFieldInput(newValue)
-            if normalized != newValue {
-                inputText = normalized
+                fieldHandle.setText(normalized)
             }
         }
         .onDisappear {
@@ -200,23 +182,27 @@ struct OpenPathSheet: View {
 
     @MainActor
     private func handleClear() {
-        if !inputText.isEmpty {
+        let hadFieldText = !(fieldHandle.textField?.text ?? inputText).isEmpty
+        if !inputText.isEmpty || hadFieldText {
             cancelInFlightOnEdit()
             inputText = ""
         }
-        inputFocused = true
+        fieldHandle.setText("")
+        fieldHandle.focus()
     }
 
     @MainActor
     private func handlePaste() {
         if let clip = UIPasteboard.general.string, !clip.isEmpty {
             let joined = joinSoftWrappedPathInput(raw: clip)
-            if joined != inputText {
+            let currentFieldText = fieldHandle.textField?.text ?? inputText
+            if joined != inputText || joined != currentFieldText {
                 cancelInFlightOnEdit()
                 inputText = joined
             }
+            fieldHandle.setText(joined)
         }
-        inputFocused = true
+        fieldHandle.focus()
     }
 
     @MainActor
@@ -224,7 +210,7 @@ struct OpenPathSheet: View {
         submitTask?.cancel()
         submitTask = nil
         submitState.onTextEdited()
-        inputFocused = false
+        fieldHandle.blur()
         onCancel()
     }
 
@@ -232,8 +218,12 @@ struct OpenPathSheet: View {
     private func handleSubmit() {
         guard !submitState.submitting else { return }
         submitTask?.cancel()
+        let liveText = fieldHandle.commitAndReadText(fallback: inputText)
+        if liveText != inputText {
+            inputText = liveText
+        }
         let submitRevision = submitState.beginSubmit()
-        let rawSnapshot = inputText
+        let rawSnapshot = liveText
         let osSnapshot = serverOs
         let originSnapshot = origin
         let tokenSnapshot = token
@@ -252,7 +242,7 @@ struct OpenPathSheet: View {
                 guard !Task.isCancelled else { return }
                 guard submitState.finishSuccess(for: submitRevision) else { return }
                 submitTask = nil
-                inputFocused = false
+                fieldHandle.blur()
                 onResolved(resolved)
             } catch is CancellationError {
                 return
@@ -261,16 +251,259 @@ struct OpenPathSheet: View {
                 submitState.finishError(err, for: submitRevision)
                 if submitState.revision == submitRevision {
                     submitTask = nil
-                    inputFocused = true
+                    fieldHandle.focus()
                 }
             } catch {
                 guard !Task.isCancelled else { return }
                 submitState.finishError(.network(message: error.localizedDescription), for: submitRevision)
                 if submitState.revision == submitRevision {
                     submitTask = nil
-                    inputFocused = true
+                    fieldHandle.focus()
                 }
             }
+        }
+    }
+}
+
+@MainActor
+private final class OpenPathFieldHandle {
+    weak var textField: OpenPathUITextField?
+
+    nonisolated init() {}
+
+    func setText(_ newText: String) {
+        guard let tf = textField else { return }
+        if tf.markedTextRange != nil {
+            tf.unmarkText()
+        }
+        if (tf.text ?? "") != newText {
+            tf.text = newText
+        }
+        let endPos = tf.endOfDocument
+        tf.selectedTextRange = tf.textRange(from: endPos, to: endPos)
+    }
+
+    func commitAndReadText(fallback: String) -> String {
+        guard let tf = textField else { return fallback }
+        if tf.markedTextRange != nil {
+            tf.unmarkText()
+        }
+        return tf.text ?? fallback
+    }
+
+    func focus() {
+        guard let tf = textField, tf.window != nil, !tf.isFirstResponder else { return }
+        _ = tf.becomeFirstResponder()
+    }
+
+    func blur() {
+        guard let tf = textField, tf.isFirstResponder else { return }
+        _ = tf.resignFirstResponder()
+    }
+}
+
+private final class OpenPathUITextField: UITextField {
+    private var didAutoFocus = false
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard window != nil, !didAutoFocus else { return }
+        didAutoFocus = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.window != nil,
+                  !self.isFirstResponder,
+                  self.markedTextRange == nil else {
+                return
+            }
+            _ = self.becomeFirstResponder()
+        }
+    }
+}
+
+private struct OpenPathTextField: UIViewRepresentable {
+    @Binding var text: String
+    let placeholder: String
+    let accessibilityLabel: String
+    let handle: OpenPathFieldHandle
+    let onUserEdit: @MainActor () -> Void
+    let onSubmit: @MainActor () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
+    func makeUIView(context: Context) -> OpenPathUITextField {
+        let textBinding = $text
+        context.coordinator.bind(
+            text: text,
+            isComposingMarkedText: false,
+            setText: { textBinding.wrappedValue = $0 },
+            onUserEdit: onUserEdit,
+            onSubmit: onSubmit
+        )
+
+        let textField = OpenPathUITextField(frame: .zero)
+        let calloutSize = UIFont.preferredFont(forTextStyle: .callout).pointSize
+        textField.font = UIFont.monospacedSystemFont(ofSize: calloutSize, weight: .regular)
+        textField.borderStyle = .none
+        textField.backgroundColor = .clear
+        textField.textColor = .label
+        textField.placeholder = placeholder
+        textField.accessibilityLabel = accessibilityLabel
+        textField.text = text
+        textField.autocorrectionType = .no
+        textField.autocapitalizationType = .none
+        textField.smartQuotesType = .no
+        textField.smartDashesType = .no
+        textField.spellCheckingType = .no
+        textField.returnKeyType = .go
+        textField.enablesReturnKeyAutomatically = true
+        textField.clearButtonMode = .never
+        textField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        textField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        textField.setContentCompressionResistancePriority(.required, for: .vertical)
+        textField.setContentHuggingPriority(.required, for: .vertical)
+        textField.delegate = context.coordinator
+        textField.addTarget(
+            context.coordinator,
+            action: #selector(Coordinator.editingChanged(_:)),
+            for: .editingChanged
+        )
+        handle.textField = textField
+        return textField
+    }
+
+    func updateUIView(_ uiView: OpenPathUITextField, context: Context) {
+        let isComposing = uiView.markedTextRange != nil
+        let textBinding = $text
+        context.coordinator.bind(
+            text: text,
+            isComposingMarkedText: isComposing,
+            setText: { textBinding.wrappedValue = $0 },
+            onUserEdit: onUserEdit,
+            onSubmit: onSubmit
+        )
+        handle.textField = uiView
+        if uiView.placeholder != placeholder {
+            uiView.placeholder = placeholder
+        }
+        if uiView.accessibilityLabel != accessibilityLabel {
+            uiView.accessibilityLabel = accessibilityLabel
+        }
+        if !isComposing, (uiView.text ?? "") != text {
+            uiView.text = text
+            let endPos = uiView.endOfDocument
+            uiView.selectedTextRange = uiView.textRange(from: endPos, to: endPos)
+        }
+    }
+
+    static func dismantleUIView(_ uiView: OpenPathUITextField, coordinator: Coordinator) {
+        uiView.delegate = nil
+        uiView.removeTarget(
+            coordinator,
+            action: #selector(Coordinator.editingChanged(_:)),
+            for: .editingChanged
+        )
+        if uiView.isFirstResponder {
+            _ = uiView.resignFirstResponder()
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UITextFieldDelegate {
+        private var boundText = ""
+        private var lastObservedText = ""
+        private var setBoundText: (@MainActor (String) -> Void)?
+        private var onUserEdit: (@MainActor () -> Void)?
+        private var onSubmit: (@MainActor () -> Void)?
+
+        nonisolated override init() {
+            super.init()
+        }
+
+        func bind(
+            text: String,
+            isComposingMarkedText: Bool,
+            setText: @escaping @MainActor (String) -> Void,
+            onUserEdit: @escaping @MainActor () -> Void,
+            onSubmit: @escaping @MainActor () -> Void
+        ) {
+            self.boundText = text
+            if !isComposingMarkedText {
+                self.lastObservedText = text
+            }
+            self.setBoundText = setText
+            self.onUserEdit = onUserEdit
+            self.onSubmit = onSubmit
+        }
+
+        @objc func editingChanged(_ sender: UITextField) {
+            var current = sender.text ?? ""
+            if sender.markedTextRange != nil {
+                if current != lastObservedText {
+                    lastObservedText = current
+                    onUserEdit?()
+                    if boundText.isEmpty != current.isEmpty {
+                        boundText = current
+                        setBoundText?(current)
+                    }
+                }
+                return
+            }
+
+            let normalized = RemoteFiles.normalizeOpenPathFieldInput(current)
+            if normalized != current {
+                current = normalized
+                sender.text = normalized
+                let endPos = sender.endOfDocument
+                sender.selectedTextRange = sender.textRange(from: endPos, to: endPos)
+            }
+            if current != lastObservedText || current != boundText {
+                lastObservedText = current
+                onUserEdit?()
+                if boundText != current {
+                    boundText = current
+                    setBoundText?(current)
+                }
+            }
+        }
+
+        func textField(
+            _ textField: UITextField,
+            shouldChangeCharactersIn range: NSRange,
+            replacementString string: String
+        ) -> Bool {
+            if RemoteFiles.isBareReturnReplacement(string) {
+                onSubmit?()
+                return false
+            }
+            guard let edit = RemoteFiles.applyOpenPathTextReplacementWithCursor(
+                current: textField.text ?? "",
+                nsRange: range,
+                replacement: string
+            ) else {
+                return true
+            }
+            textField.text = edit.text
+            lastObservedText = edit.text
+            if let pos = textField.position(
+                from: textField.beginningOfDocument,
+                offset: edit.cursorUtf16Offset
+            ) {
+                textField.selectedTextRange = textField.textRange(from: pos, to: pos)
+            }
+            onUserEdit?()
+            if boundText != edit.text {
+                boundText = edit.text
+                setBoundText?(edit.text)
+            }
+            return false
+        }
+
+        func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+            onSubmit?()
+            return false
         }
     }
 }

@@ -1041,7 +1041,7 @@ final class RemoteFilesTests: XCTestCase {
             return (200, ["Content-Type": "application/json"], Data("{}".utf8))
         }
         let preCancelledTask = Task<FileViewerRequest, Error> {
-            withUnsafeCurrentTask { $0?.cancel() }
+            _ = withUnsafeCurrentTask { $0?.cancel() }
             return try await client.resolveManualOpenPath(
                 rawInput: "/tmp/report.html",
                 serverOs: "linux",
@@ -1155,5 +1155,134 @@ final class RemoteFilesTests: XCTestCase {
             XCTAssertFalse(msg.isEmpty)
             XCTAssertFalse(msg.hasPrefix("file_viewer_error_"), "Unresolved i18n key: \(msg)")
         }
+    }
+
+    func testApplyOpenPathTextReplacementInterceptsMultilinePasteAndLeavesSingleLineTypingNative() {
+        // Normal single-line typing, backspace, spaces, CJK/IME commit, and single-line paste return nil
+        XCTAssertNil(
+            RemoteFiles.applyOpenPathTextReplacement(
+                current: "/Users/me/",
+                nsRange: NSRange(location: 10, length: 0),
+                replacement: "a"
+            )
+        )
+        XCTAssertNil(
+            RemoteFiles.applyOpenPathTextReplacement(
+                current: "/Users/me/方案",
+                nsRange: NSRange(location: 12, length: 0),
+                replacement: " "
+            )
+        )
+        XCTAssertNil(
+            RemoteFiles.applyOpenPathTextReplacement(
+                current: "/Users/me/方案",
+                nsRange: NSRange(location: 11, length: 1),
+                replacement: ""
+            )
+        )
+        XCTAssertNil(
+            RemoteFiles.applyOpenPathTextReplacement(
+                current: "",
+                nsRange: NSRange(location: 0, length: 0),
+                replacement: "/tmp/single-line.md"
+            )
+        )
+
+        // Multi-line soft-wrapped POSIX path pasted into empty field joins without injecting spaces
+        let posixEmpty = RemoteFiles.applyOpenPathTextReplacementWithCursor(
+            current: "",
+            nsRange: NSRange(location: 0, length: 0),
+            replacement: "/Users/hiro/very/long/\n  path/report.html"
+        )
+        XCTAssertEqual(
+            posixEmpty,
+            OpenPathTextReplacement(
+                text: "/Users/hiro/very/long/path/report.html",
+                cursorUtf16Offset: "/Users/hiro/very/long/path/report.html".utf16.count
+            )
+        )
+        XCTAssertEqual(
+            RemoteFiles.applyOpenPathTextReplacement(
+                current: "",
+                nsRange: NSRange(location: 0, length: 0),
+                replacement: "/Users/hiro/very/long/\n  path/report.html"
+            ),
+            "/Users/hiro/very/long/path/report.html"
+        )
+
+        // Multi-line Windows & TUI-boxed path with CRLF / CR pasted into empty field
+        XCTAssertEqual(
+            RemoteFiles.applyOpenPathTextReplacement(
+                current: "",
+                nsRange: NSRange(location: 0, length: 0),
+                replacement: "│ D:\\online\\Octoterm\\out\\ │\r\n│ report.html             │"
+            ),
+            #"D:\online\Octoterm\out\report.html"#
+        )
+        XCTAssertEqual(
+            RemoteFiles.applyOpenPathTextReplacement(
+                current: "",
+                nsRange: NSRange(location: 0, length: 0),
+                replacement: "C:\\Users\\admin\\very\\\r  deep\\file.rs:42"
+            ),
+            #"C:\Users\admin\very\deep\file.rs:42"#
+        )
+
+        // Multi-line paste spliced into a partial range selection preserves prefix/suffix & computes UTF-16 caret
+        let partial = RemoteFiles.applyOpenPathTextReplacementWithCursor(
+            current: "查看 OLD:42",
+            nsRange: NSRange(location: 3, length: 3),
+            replacement: "/Users/me/我的文档/\n  方案 v2.md"
+        )
+        let expectedInserted = "/Users/me/我的文档/方案 v2.md"
+        XCTAssertEqual(
+            partial,
+            OpenPathTextReplacement(
+                text: "查看 \(expectedInserted):42",
+                cursorUtf16Offset: "查看 ".utf16.count + expectedInserted.utf16.count
+            )
+        )
+
+        // Bare Return key inputs ("\n", "\r", "\r\n") are recognized and never wipe selected path text
+        XCTAssertTrue(RemoteFiles.isBareReturnReplacement("\n"))
+        XCTAssertTrue(RemoteFiles.isBareReturnReplacement("\r"))
+        XCTAssertTrue(RemoteFiles.isBareReturnReplacement("\r\n"))
+        XCTAssertFalse(RemoteFiles.isBareReturnReplacement("/tmp/a.md\n"))
+        XCTAssertFalse(RemoteFiles.isBareReturnReplacement(""))
+
+        XCTAssertEqual(
+            RemoteFiles.applyOpenPathTextReplacement(
+                current: "/tmp/report.html",
+                nsRange: NSRange(location: 0, length: 16),
+                replacement: "\n"
+            ),
+            "/tmp/report.html"
+        )
+        XCTAssertEqual(
+            RemoteFiles.applyOpenPathTextReplacement(
+                current: "/tmp/report.html",
+                nsRange: NSRange(location: 16, length: 0),
+                replacement: "\r"
+            ),
+            "/tmp/report.html"
+        )
+
+        // Out-of-bounds or NSNotFound NSRange falls back gracefully without trapping
+        XCTAssertEqual(
+            RemoteFiles.applyOpenPathTextReplacement(
+                current: "/tmp/",
+                nsRange: NSRange(location: NSNotFound, length: 99),
+                replacement: "sub/\n  doc.md"
+            ),
+            "/tmp/sub/doc.md"
+        )
+        XCTAssertEqual(
+            RemoteFiles.applyOpenPathTextReplacement(
+                current: "/tmp/",
+                nsRange: NSRange(location: -4, length: 999),
+                replacement: "/var/log/\n  app.log"
+            ),
+            "/var/log/app.log"
+        )
     }
 }

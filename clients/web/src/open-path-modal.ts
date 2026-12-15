@@ -137,6 +137,7 @@ export function createOpenPathModal(opts: CreateOpenPathModalOptions): OpenPathM
   let activeAbort: AbortController | null = null;
   let submitEpoch = 0;
   let submitting = false;
+  let lastInputValue = "";
   let currentServerOs = "";
   let currentBaseCwd: string | null = null;
   let activeNotice: InlineNotice = null;
@@ -148,6 +149,14 @@ export function createOpenPathModal(opts: CreateOpenPathModalOptions): OpenPathM
     if (activeAbort) {
       activeAbort.abort();
       activeAbort = null;
+    }
+  }
+
+  function cancelInFlightOnEdit(): void {
+    if (submitting || activeAbort) {
+      submitEpoch++;
+      abortInFlight();
+      setSubmitting(false);
     }
   }
 
@@ -205,6 +214,10 @@ export function createOpenPathModal(opts: CreateOpenPathModalOptions): OpenPathM
   });
 
   input.addEventListener("input", () => {
+    if (input.value !== lastInputValue) {
+      lastInputValue = input.value;
+      cancelInFlightOnEdit();
+    }
     if (activeNotice) setNotice(null);
     syncClearButton();
   });
@@ -218,7 +231,12 @@ export function createOpenPathModal(opts: CreateOpenPathModalOptions): OpenPathM
     const cur = input.value;
     const start = typeof input.selectionStart === "number" ? input.selectionStart : cur.length;
     const end = typeof input.selectionEnd === "number" ? input.selectionEnd : start;
-    input.value = cur.slice(0, start) + joined + cur.slice(end);
+    const nextValue = cur.slice(0, start) + joined + cur.slice(end);
+    if (nextValue !== cur) {
+      cancelInFlightOnEdit();
+      input.value = nextValue;
+      lastInputValue = nextValue;
+    }
     const caret = start + joined.length;
     try {
       input.setSelectionRange?.(caret, caret);
@@ -244,15 +262,24 @@ export function createOpenPathModal(opts: CreateOpenPathModalOptions): OpenPathM
       .then(
         (text) => {
           if (!dialog.open || openEpoch !== submitEpoch) return;
-          setNotice(null);
-          input.value = joinSoftWrappedPathInput(text);
-          syncClearButton();
-          input.focus();
-          try {
-            input.setSelectionRange?.(input.value.length, input.value.length);
-          } catch {
-            // Ignore in minimal mock DOMs
+          if (text.length > 0) {
+            const joined = joinSoftWrappedPathInput(text);
+            if (joined !== input.value) {
+              cancelInFlightOnEdit();
+              input.value = joined;
+              lastInputValue = joined;
+            }
+            setNotice(null);
+            syncClearButton();
+            try {
+              input.setSelectionRange?.(input.value.length, input.value.length);
+            } catch {
+              // Ignore in minimal mock DOMs
+            }
+          } else if (activeNotice?.kind === "clipboard") {
+            setNotice(null);
           }
+          input.focus();
         },
         () => {
           if (!dialog.open || openEpoch !== submitEpoch) return;
@@ -263,7 +290,11 @@ export function createOpenPathModal(opts: CreateOpenPathModalOptions): OpenPathM
   });
 
   clearBtn.addEventListener("click", () => {
-    input.value = "";
+    if (input.value.length > 0) {
+      cancelInFlightOnEdit();
+      input.value = "";
+      lastInputValue = "";
+    }
     setNotice(null);
     syncClearButton();
     input.focus();
@@ -279,6 +310,7 @@ export function createOpenPathModal(opts: CreateOpenPathModalOptions): OpenPathM
   });
 
   async function submit(): Promise<void> {
+    if (submitting) return;
     const epoch = ++submitEpoch;
     abortInFlight();
     const abort = new AbortController();
@@ -351,6 +383,7 @@ export function createOpenPathModal(opts: CreateOpenPathModalOptions): OpenPathM
     currentServerOs = opts.getServerOs?.() ?? "";
     currentBaseCwd = opts.getBaseCwd?.() || null;
     input.value = initialText ? joinSoftWrappedPathInput(initialText) : "";
+    lastInputValue = input.value;
     syncClearButton();
     syncLabels();
 

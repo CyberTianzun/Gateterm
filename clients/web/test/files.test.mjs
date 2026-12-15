@@ -2037,3 +2037,181 @@ test("createOpenPathModal restores focus synchronously before onResolved and doe
   assert.equal(doc.activeElement, viewerFocusTarget);
   assert.equal(onCloseCalls, 0);
 });
+
+test("createOpenPathModal cancels in-flight meta check on edit, clear, paste event, or Paste button and blocks duplicate Enter submits", async (t) => {
+  const { createOpenPathModal } = await loadModule("open-path-modal.ts");
+  const prevDoc = globalThis.document;
+  const doc = makeViewerMockDom();
+  globalThis.document = doc;
+  t.after(() => {
+    globalThis.document = prevDoc;
+  });
+
+  const pendingCalls = [];
+  const resolved = [];
+  let clipboardText = "/repo/from-paste-btn.md:7";
+  const mockFetch = (url, init) =>
+    new Promise((resolve, reject) => {
+      pendingCalls.push({ url, signal: init.signal, resolve, reject });
+    });
+
+  const modal = createOpenPathModal({
+    getToken: () => "tok",
+    getServerOs: () => "linux",
+    getBaseCwd: () => "/repo",
+    fetch: mockFetch,
+    readClipboardText: async () => clipboardText,
+    onResolved: (req) => resolved.push(req),
+  });
+
+  modal.open("/repo/slow-1.md");
+  const dialog = doc.body.find((n) => n.tagName === "DIALOG" && n.classList.contains("open-path-modal"));
+  const input = dialog.find((n) => n.tagName === "INPUT");
+  const openBtn = dialog.find((n) => n.tagName === "BUTTON" && n.classList.contains("open-path-submit"));
+  const clearBtn = dialog.find((n) => n.tagName === "BUTTON" && n.classList.contains("open-path-clear"));
+  const pasteBtn = dialog.find((n) => n.tagName === "BUTTON" && n.classList.contains("open-path-paste"));
+  const alertEl = dialog.find((n) => n.getAttribute("role") === "alert");
+
+  // 1. Pressing Enter while already submitting must NOT abort or fire a duplicate meta request
+  input.dispatch("keydown", { key: "Enter" });
+  assert.equal(openBtn.disabled, true);
+  assert.equal(pendingCalls.length, 1);
+  assert.equal(pendingCalls[0].signal.aborted, false);
+
+  const dupEnter = input.dispatch("keydown", { key: "Enter" });
+  assert.equal(dupEnter.defaultPrevented, true);
+  openBtn.click();
+  assert.equal(pendingCalls.length, 1);
+  assert.equal(pendingCalls[0].signal.aborted, false);
+  assert.equal(openBtn.disabled, true);
+
+  // 2. Typing (input event) while in-flight immediately aborts #1, re-enables openBtn, and ignores stale 200
+  input.value = "/repo/edited.md";
+  input.dispatch("input");
+  assert.equal(pendingCalls[0].signal.aborted, true);
+  assert.equal(openBtn.disabled, false);
+
+  pendingCalls[0].resolve(
+    makeResponse({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        path: "/repo/slow-1.md",
+        name: "slow-1.md",
+        kind: "markdown",
+        mime: "text/markdown",
+        size: 10,
+        modified_at: 1,
+        previewable: true,
+        reason: null,
+      }),
+    }),
+  );
+  await flushMicrotasks();
+  assert.equal(modal.isOpen, true);
+  assert.equal(resolved.length, 0);
+  assert.equal(alertEl.hidden, true);
+  assert.equal(openBtn.disabled, false);
+
+  // Updated path can be submitted immediately; then Clear button while in-flight aborts #2 and ignores stale error
+  openBtn.click();
+  assert.equal(pendingCalls.length, 2);
+  assert.ok(pendingCalls[1].url.includes("path=%2Frepo%2Fedited.md"));
+  assert.equal(openBtn.disabled, true);
+
+  clearBtn.click();
+  assert.equal(input.value, "");
+  assert.equal(pendingCalls[1].signal.aborted, true);
+  assert.equal(openBtn.disabled, false);
+
+  pendingCalls[1].resolve(
+    makeResponse({
+      status: 404,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ error: "not_found", message: "stale missing" }),
+    }),
+  );
+  await flushMicrotasks();
+  assert.equal(modal.isOpen, true);
+  assert.equal(alertEl.hidden, true);
+  assert.equal(resolved.length, 0);
+
+  // 3. Direct paste event while #3 is in-flight aborts #3, re-enables openBtn, and ignores stale network rejection
+  input.value = "/repo/slow-3.md";
+  input.dispatch("input");
+  input.dispatch("keydown", { key: "Enter" });
+  assert.equal(pendingCalls.length, 3);
+  assert.equal(openBtn.disabled, true);
+
+  input.setSelectionRange(0, input.value.length);
+  input.dispatch("paste", {
+    clipboardData: {
+      getData(type) {
+        return type === "text/plain" ? "/repo/pasted/\n  direct.md" : "";
+      },
+    },
+  });
+  assert.equal(input.value, "/repo/pasted/direct.md");
+  assert.equal(pendingCalls[2].signal.aborted, true);
+  assert.equal(openBtn.disabled, false);
+
+  pendingCalls[2].reject(new Error("stale network failure"));
+  await flushMicrotasks();
+  assert.equal(modal.isOpen, true);
+  assert.equal(alertEl.hidden, true);
+  assert.equal(resolved.length, 0);
+
+  // 4. Paste button while #4 is in-flight aborts #4, re-enables openBtn, and allows immediate submit of #5
+  openBtn.click();
+  assert.equal(pendingCalls.length, 4);
+  assert.ok(pendingCalls[3].url.includes("path=%2Frepo%2Fpasted%2Fdirect.md"));
+  assert.equal(openBtn.disabled, true);
+
+  pasteBtn.click();
+  await flushMicrotasks();
+  assert.equal(input.value, "/repo/from-paste-btn.md:7");
+  assert.equal(pendingCalls[3].signal.aborted, true);
+  assert.equal(openBtn.disabled, false);
+
+  pendingCalls[3].resolve(
+    makeResponse({
+      status: 403,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ error: "outside_allowed_roots", message: "stale forbidden" }),
+    }),
+  );
+  await flushMicrotasks();
+  assert.equal(alertEl.hidden, true);
+  assert.equal(modal.isOpen, true);
+
+  // Submit #5 succeeds cleanly with the Paste-button path
+  input.dispatch("keydown", { key: "Enter" });
+  assert.equal(pendingCalls.length, 5);
+  assert.ok(pendingCalls[4].url.includes("path=%2Frepo%2Ffrom-paste-btn.md"));
+  pendingCalls[4].resolve(
+    makeResponse({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        path: "/repo/from-paste-btn.md",
+        name: "from-paste-btn.md",
+        kind: "markdown",
+        mime: "text/markdown",
+        size: 32,
+        modified_at: 1,
+        previewable: true,
+        reason: null,
+      }),
+    }),
+  );
+  await flushMicrotasks();
+  assert.equal(modal.isOpen, false);
+  assert.deepEqual(resolved, [
+    {
+      rawPath: "/repo/from-paste-btn.md",
+      baseCwd: "/repo",
+      lineStart: 7,
+      lineEnd: null,
+    },
+  ]);
+});

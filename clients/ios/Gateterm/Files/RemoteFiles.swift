@@ -454,6 +454,11 @@ struct OpenPathSubmitState: Equatable, Sendable {
     }
 }
 
+struct OpenPathTextReplacement: Equatable, Sendable {
+    let text: String
+    let cursorUtf16Offset: Int
+}
+
 enum RemoteFiles {
     static func isSvgMime(_ mime: String?) -> Bool {
         let lower = mime?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
@@ -595,6 +600,56 @@ enum RemoteFiles {
             return raw
         }
         return joinSoftWrappedPathInput(raw: raw)
+    }
+
+    static func isBareReturnReplacement(_ replacement: String) -> Bool {
+        replacement == "\n" || replacement == "\r" || replacement == "\r\n"
+    }
+
+    /// Pure `UITextFieldDelegate` replacement helper: intercepts ONLY when `replacement`
+    /// contains `\n` or `\r` (`0x0A` / `0x0D`), returning `nil` for normal single-line typing
+    /// and IME composition so UIKit handles keystrokes, cursor movement, and marked text natively.
+    static func applyOpenPathTextReplacement(
+        current: String,
+        nsRange: NSRange,
+        replacement: String
+    ) -> String? {
+        applyOpenPathTextReplacementWithCursor(
+            current: current,
+            nsRange: nsRange,
+            replacement: replacement
+        )?.text
+    }
+
+    static func applyOpenPathTextReplacementWithCursor(
+        current: String,
+        nsRange: NSRange,
+        replacement: String
+    ) -> OpenPathTextReplacement? {
+        guard replacement.utf8.contains(where: { $0 == 0x0A || $0 == 0x0D }) else {
+            return nil
+        }
+
+        let utf16Count = current.utf16.count
+        let clampedLocation = min(max(0, nsRange.location), utf16Count)
+        let clampedLength = min(max(0, nsRange.length), utf16Count - clampedLocation)
+
+        if isBareReturnReplacement(replacement) {
+            return OpenPathTextReplacement(
+                text: current,
+                cursorUtf16Offset: clampedLocation + clampedLength
+            )
+        }
+
+        let clampedNsRange = NSRange(location: clampedLocation, length: clampedLength)
+        let range = Range(clampedNsRange, in: current) ?? (current.endIndex..<current.endIndex)
+
+        let prefix = current[..<range.lowerBound]
+        let suffix = current[range.upperBound...]
+        let joined = joinSoftWrappedPathInput(raw: replacement)
+        let updated = String(prefix) + joined + String(suffix)
+        let cursorOffset = prefix.utf16.count + joined.utf16.count
+        return OpenPathTextReplacement(text: updated, cursorUtf16Offset: cursorOffset)
     }
 
     static func localizedErrorMessage(_ error: RemoteFileError) -> String {
