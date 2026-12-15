@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod graphics;
 pub mod keyboard;
+pub mod manual_path;
 pub mod markdown;
 pub mod term;
 

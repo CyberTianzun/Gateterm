@@ -6,7 +6,8 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post, put};
 use gateterm_cloud_ffi::{
     CloudAccount, CloudFfiError, FfiClipboardEvent, FfiFileLinkTarget, FfiMdBlock, FfiMdLinkKind,
-    Purpose, TermEngine, parse_file_link_target, parse_markdown,
+    Purpose, TermEngine, join_soft_wrapped_path_input, normalize_manual_file_input,
+    parse_file_link_target, parse_markdown,
 };
 use serde_json::{Value, json};
 
@@ -396,4 +397,42 @@ see ![inline](./b.png) and [doc](docs/spec.md#L10-L20) and [web](https://example
     );
     assert_eq!(engine.hyperlink_at(2, 0), None);
     assert_eq!(engine.hyperlink_at(3, 0), None);
+}
+
+#[test]
+fn normalizes_manual_file_input_and_soft_wrap_over_ffi() {
+    let wrapped = "│ /Users/hiro/very/long/re │\r\n│ port.html                │";
+    assert_eq!(
+        join_soft_wrapped_path_input(wrapped.into()),
+        "/Users/hiro/very/long/report.html"
+    );
+
+    assert_eq!(
+        normalize_manual_file_input("查看 `/tmp/src/main.rs`:42:8。".into(), "linux".into()),
+        vec![FfiFileLinkTarget {
+            raw_path: "/tmp/src/main.rs".into(),
+            line_start: Some(42),
+            line_end: None,
+        }]
+    );
+
+    assert_eq!(
+        normalize_manual_file_input(r"C:\Program Files\App\out.png (240KB)".into(), "windows".into()),
+        vec![
+            FfiFileLinkTarget {
+                raw_path: r"C:\Program Files\App\out.png (240KB)".into(),
+                line_start: None,
+                line_end: None,
+            },
+            FfiFileLinkTarget {
+                raw_path: r"C:\Program Files\App\out.png".into(),
+                line_start: None,
+                line_end: None,
+            },
+        ]
+    );
+
+    assert!(
+        normalize_manual_file_input("https://evil.com/a.html".into(), "linux".into()).is_empty()
+    );
 }

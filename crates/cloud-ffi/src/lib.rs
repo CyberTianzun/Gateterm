@@ -13,6 +13,7 @@ use gateterm_client_core::clipboard::{
 };
 use gateterm_client_core::graphics::ViewportImage;
 use gateterm_client_core::keyboard::{KeyEventKind, KeyInput};
+use gateterm_client_core::manual_path;
 use gateterm_client_core::markdown::{
     self, FileLinkTarget, MdAlign, MdBlock, MdDocument, MdLinkKind, MdListItem, MdRun, MdTableCell,
 };
@@ -642,6 +643,21 @@ pub fn parse_markdown(text: String) -> FfiMdDocument {
 #[uniffi::export]
 pub fn parse_file_link_target(raw: String) -> FfiFileLinkTarget {
     markdown::parse_file_link_target(&raw).into()
+}
+
+/// Joins multi-line soft-wrapped terminal or TUI box path text into a single-line candidate.
+#[uniffi::export]
+pub fn join_soft_wrapped_path_input(raw: String) -> String {
+    manual_path::join_soft_wrapped_path_input(&raw)
+}
+
+/// Normalizes manually pasted or selected path text into 0, 1, or 2 candidate targets.
+#[uniffi::export]
+pub fn normalize_manual_file_input(raw: String, server_os: String) -> Vec<FfiFileLinkTarget> {
+    manual_path::normalize_manual_file_input(&raw, &server_os)
+        .into_iter()
+        .map(Into::into)
+        .collect()
 }
 
 #[cfg(test)]

@@ -8,7 +8,11 @@ set -euo pipefail
 IOS="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT="$(cd "$IOS/../.." && pwd)"
 export PATH="$HOME/.cargo/bin:$PATH"
-[ -f "$IOS/Generated/gateterm_cloud_ffi.swift" ] || "$ROOT/scripts/build-ios-ffi.sh"
+if [ ! -f "$IOS/Generated/gateterm_cloud_ffi.swift" ] \
+  || [ "$ROOT/crates/cloud-ffi/src/lib.rs" -nt "$IOS/Generated/gateterm_cloud_ffi.swift" ] \
+  || [ "$ROOT/crates/client-core/src/manual_path.rs" -nt "$IOS/Generated/gateterm_cloud_ffi.swift" ]; then
+  "$ROOT/scripts/build-ios-ffi.sh"
+fi
 cargo build -q -p gateterm-cloud-ffi --lib --manifest-path "$ROOT/Cargo.toml"
 TARGET_DIR="$(cargo metadata --no-deps --format-version 1 --manifest-path "$ROOT/Cargo.toml" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 
