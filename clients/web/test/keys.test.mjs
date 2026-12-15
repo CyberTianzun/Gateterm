@@ -301,3 +301,22 @@ test("sanitizePasteText strips nested ESC/CSI breakouts and pasteRequiresConfirm
   assert.equal(cleaned.includes("\x9b"), false);
   assert.equal(cleaned, "safe[20[201~1~201~; rm -rf /\n");
 });
+
+test("Ctrl+Shift+O and Cmd+Shift+O bypass xterm PTY encoding as workbench browser shortcuts while plain Ctrl+O still encodes", () => {
+  const ctrlShiftO = key({ key: "O", code: "KeyO", ctrlKey: true, shiftKey: true });
+  const cmdShiftO = key({ key: "o", code: "KeyO", metaKey: true, shiftKey: true });
+  assert.equal(browserShortcut(ctrlShiftO, false), true);
+  assert.equal(browserShortcut(cmdShiftO, false), true);
+
+  const adapter = new KeyboardAdapter();
+  assert.equal(adapter.encode(ctrlShiftO, "windows", false, true), null);
+  assert.equal(adapter.encode(cmdShiftO, "windows", false, true), null);
+
+  adapter.pushKittyFlags(3);
+  assert.equal(adapter.encode(ctrlShiftO, "linux", false, false), null);
+  assert.equal(adapter.encode(cmdShiftO, "macos", false, false), null);
+
+  // Plain Ctrl+O (no Shift) must still encode normally for terminal editors (nano, bash)
+  assert.equal(browserShortcut(key({ key: "o", code: "KeyO", ctrlKey: true }), false), false);
+  assert.equal(decode(encode({ key: "o", code: "KeyO", ctrlKey: true })).char, 15);
+});

@@ -43,6 +43,7 @@ import {
 } from "./chat";
 import { buildChatHistoryHeader, renderMessages } from "./chat-view";
 import { createFileViewer } from "./file-viewer";
+import { createOpenPathModal } from "./open-path-modal";
 import {
   LocalImageCache,
   classifyTerminalHyperlink,
@@ -162,6 +163,7 @@ applyLocale();
 // Resolve once per page. WebSocket, background refreshes and user actions all
 // share this value, including when the user cancels or browser storage is blocked.
 const authToken = readToken(t("app.tokenPrompt"));
+let serverConnected = false;
 const fileViewer = createFileViewer({
   getToken: token,
   onCopyPath: writeClipboard,
@@ -171,6 +173,47 @@ const fileViewer = createFileViewer({
     }
   },
 });
+const openPathModal = createOpenPathModal({
+  getToken: token,
+  getServerOs: () => serverOs,
+  getBaseCwd: activeCwd,
+  onResolved: (req) => fileViewer.open(req),
+  onClose: () => {
+    if (viewMode === "terminal" && attachedId !== null && !terminalSuspended && !fileViewer.isOpen) {
+      term?.focus();
+    }
+  },
+});
+
+function isOpenPathShortcut(ev: {
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  key: string;
+}): boolean {
+  return (ev.ctrlKey || ev.metaKey) && ev.shiftKey && !ev.altKey && ev.key.toLowerCase() === "o";
+}
+
+function syncOpenPathButton(): void {
+  const btn = $("open-file-path") as HTMLButtonElement;
+  const label = `${t("openPath.title")} (Ctrl+Shift+O)`;
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+  btn.disabled = !serverConnected;
+}
+
+function openManualPathModal(): void {
+  if (!serverConnected) return;
+  let prefill: string | undefined;
+  if (viewMode === "terminal" && attachedId !== null && term) {
+    const sel = term.getSelection();
+    if (sel.length >= 1 && sel.length <= 2048) {
+      prefill = sel;
+    }
+  }
+  openPathModal.open(prefill);
+}
 
 const historyImageCache = new LocalImageCache();
 mountHistory(
@@ -268,6 +311,7 @@ function setBanner(render: (() => string) | null) {
 // 设置面板和新建会话菜单各自订阅了自己的那部分。
 subscribe(() => {
   applyStaticText();
+  syncOpenPathButton();
   syncSidebarPosition();
   renderSidebar();
   setConn(connKey);
@@ -563,6 +607,7 @@ function openTerminal(id: number) {
     if (term === terminal) releaseKeyboard();
   });
   terminal.attachCustomKeyEventHandler((ev) => {
+    if (isOpenPathShortcut(ev)) return false;
     const selected = terminal.hasSelection();
     const seq = adapter.encode(ev, serverOs, selected, win32InputMode);
     if (seq === null) {
@@ -806,7 +851,16 @@ $("back-to-list").addEventListener("click", () => {
   closeTerminal();
 });
 $("scrim").addEventListener("click", () => setDrawer(false));
+$("open-file-path").addEventListener("click", () => openManualPathModal());
 $("open-settings").addEventListener("click", () => settings.open());
+window.addEventListener("keydown", (ev) => {
+  if (ev.isComposing || ev.keyCode === 229 || ev.repeat) return;
+  if (!isOpenPathShortcut(ev)) return;
+  if (!serverConnected) return;
+  if (document.querySelector("dialog[open]")) return;
+  ev.preventDefault();
+  openManualPathModal();
+});
 
 /**
  * 新建会话:选一个启动项就建,关掉菜单就是取消。
@@ -827,6 +881,8 @@ mountNewSessionMenu($("new-session"), {
 });
 
 client.onOpen = () => {
+  serverConnected = true;
+  syncOpenPathButton();
   cloudStatus.setOnline(true);
   updateStatus.setOnline(true);
   agentRevision++;
@@ -838,8 +894,11 @@ client.onOpen = () => {
   if (attachedId !== null && !terminalSuspended && viewMode === "terminal") {
     scheduleRefit();
   }
+  if (viewMode === "chat") renderChat();
 };
 client.onReconnecting = () => {
+  serverConnected = false;
+  syncOpenPathButton();
   cloudStatus.setOnline(false);
   updateStatus.setOnline(false);
   agentRevision++;
@@ -851,6 +910,8 @@ client.onReconnecting = () => {
   setConn("conn.reconnecting");
 };
 client.onFatal = (message) => {
+  serverConnected = false;
+  syncOpenPathButton();
   cloudStatus.setOnline(false);
   updateStatus.setOnline(false);
   agentRevision++;
@@ -1099,6 +1160,7 @@ function renderChat(prepend = false, keepBottomIfAtBottom = false) {
         baseCwd: activeCwd(),
       });
     },
+    onOpenPathModal: serverConnected ? () => openManualPathModal() : undefined,
   });
 }
 
@@ -1597,6 +1659,7 @@ client.onControl = (msg) => {
 applyUiColors(config);
 syncFont(config.font.family);
 applyStaticText();
+syncOpenPathButton();
 syncSidebarPosition();
 setConn(connKey);
 client.connect(wsUrl(), authToken);

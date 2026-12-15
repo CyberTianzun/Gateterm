@@ -30,6 +30,12 @@ const ICONS = {
     { tag: "path", attrs: { d: "M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" } },
     { tag: "path", attrs: { d: "M3 3v5h5M12 7v5l4 2" } },
   ],
+  "file-search": [
+    { tag: "path", attrs: { d: "M10.5 22H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8l6 6v3" } },
+    { tag: "path", attrs: { d: "M14 2v4a2 2 0 0 0 2 2h4" } },
+    { tag: "circle", attrs: { cx: "16.5", cy: "16.5", r: "3" } },
+    { tag: "path", attrs: { d: "m18.6 18.6 2.4 2.4" } },
+  ],
   grid: [
     { tag: "rect", attrs: { x: "3", y: "3", width: "7", height: "7", rx: "1" } },
     { tag: "rect", attrs: { x: "14", y: "3", width: "7", height: "7", rx: "1" } },

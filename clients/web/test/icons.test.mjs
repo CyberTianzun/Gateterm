@@ -102,6 +102,7 @@ function makeSimpleDom(withNS = true) {
 }
 
 const STATIC_HTML_ICON_BUTTONS = [
+  ["open-file-path", "file-search"],
   ["open-history", "history"],
   ["back-to-list", "grid"],
   ["open-settings", "settings"],
@@ -123,7 +124,7 @@ test("UI icon buttons in index.html use inline SVG matching icons.ts instead of 
 });
 
 test("no Unicode symbol glyphs remain in web UI icon sources or i18n strings", () => {
-  const files = ["index.html", "main.ts", "modal.ts", "chat-view.ts", "settings.ts", "update.ts", "i18n.ts"];
+  const files = ["index.html", "main.ts", "modal.ts", "open-path-modal.ts", "chat-view.ts", "settings.ts", "update.ts", "i18n.ts"];
   const forbidden = /[⊞⚙✎✕☰↗✓⚠]/;
 
   for (const file of files) {

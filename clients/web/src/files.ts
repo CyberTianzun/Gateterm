@@ -353,6 +353,529 @@ export function parseFileLinkTarget(raw: string): FileLinkTarget {
   return { rawPath: trimmed, lineStart: null, lineEnd: null };
 }
 
+/* ---------- Manual file path normalization & pre-validation (parity with client-core/manual_path.rs) ---------- */
+
+const MANUAL_DISALLOWED_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/;
+const UNICODE_WS_CHAR_RE = /\p{White_Space}/u;
+const LEADING_UNICODE_WS_RE = /^\p{White_Space}+/u;
+const TRAILING_UNICODE_WS_RE = /\p{White_Space}+$/u;
+const ASCII_ALNUM_ONLY_RE = /^[A-Za-z0-9]+$/;
+const ASCII_ALNUM_SINGLE_RE = /^[A-Za-z0-9]$/;
+const BOX_DRAWING_BORDERS = "│┃┆┇┊┋";
+const WRAPPER_QUOTES = "`\"'“”‘’「」『』【】《》";
+const ANCHOR_LEFT_PUNCT = ":：;；,，、。!！?？(（[{<>=|";
+const SUFFIX_NOISE_PUNCT = "。、，；！？,;!?：";
+const EXT_CLEANUP_PUNCT = ".,;!?。、，；！？：)]}）";
+const REJECTED_SCHEMES = [
+  "https://",
+  "http://",
+  "mailto:",
+  "javascript:",
+  "vbscript:",
+  "data:",
+  "about:",
+  "blob:",
+] as const;
+
+function trimUnicodeWs(s: string): string {
+  return s.replace(LEADING_UNICODE_WS_RE, "").replace(TRAILING_UNICODE_WS_RE, "");
+}
+
+function isBoxDrawingBorder(c: string): boolean {
+  return c.length === 1 && BOX_DRAWING_BORDERS.includes(c);
+}
+
+function isWrapperQuote(c: string): boolean {
+  return c.length === 1 && WRAPPER_QUOTES.includes(c);
+}
+
+function lastCodePoint(s: string): string | null {
+  if (s.length === 0) return null;
+  const lastUnit = s.charCodeAt(s.length - 1);
+  if (lastUnit >= 0xdc00 && lastUnit <= 0xdfff && s.length >= 2) {
+    const prevUnit = s.charCodeAt(s.length - 2);
+    if (prevUnit >= 0xd800 && prevUnit <= 0xdbff) {
+      return s.slice(s.length - 2);
+    }
+  }
+  return s[s.length - 1];
+}
+
+function firstCodePoint(s: string): string | null {
+  if (s.length === 0) return null;
+  const cp = s.codePointAt(0)!;
+  return String.fromCodePoint(cp);
+}
+
+function trimStartMatches(s: string, pred: (ch: string) => boolean): string {
+  let idx = 0;
+  while (idx < s.length) {
+    const ch = String.fromCodePoint(s.codePointAt(idx)!);
+    if (!pred(ch)) break;
+    idx += ch.length;
+  }
+  return idx === 0 ? s : s.slice(idx);
+}
+
+function trimEndMatches(s: string, pred: (ch: string) => boolean): string {
+  let end = s.length;
+  while (end > 0) {
+    const ch = lastCodePoint(s.slice(0, end))!;
+    if (!pred(ch)) break;
+    end -= ch.length;
+  }
+  return end === s.length ? s : s.slice(0, end);
+}
+
+function trimMatches(s: string, pred: (ch: string) => boolean): string {
+  return trimEndMatches(trimStartMatches(s, pred), pred);
+}
+
+function stripMultilineBoxBorders(s: string): string {
+  while (true) {
+    const prevLen = s.length;
+    s = trimUnicodeWs(s);
+    if (s.length >= 2 && s.startsWith("|") && s.endsWith("|")) {
+      s = trimUnicodeWs(s.slice(1, -1));
+    }
+    s = trimUnicodeWs(trimMatches(s, isBoxDrawingBorder));
+    if (s.length === prevLen) return s;
+  }
+}
+
+function startsFreshPathAnchor(s: string): boolean {
+  return (
+    startsWithIgnoreAsciiCase(s, "file://") ||
+    s.startsWith("~/") ||
+    s.startsWith("~\\") ||
+    s.startsWith("./") ||
+    s.startsWith("../") ||
+    s.startsWith("/") ||
+    isWindowsAbsPath(s)
+  );
+}
+
+function lastSegmentHasAsciiExt(s: string): boolean {
+  const sep = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  const seg = sep >= 0 ? s.slice(sep + 1) : s;
+  const colonOrHash = seg.search(/[:#]/);
+  const base = colonOrHash >= 0 ? seg.slice(0, colonOrHash) : seg;
+  const cleaned = trimEndMatches(base, (c) => isWrapperQuote(c) || (c.length === 1 && EXT_CLEANUP_PUNCT.includes(c)));
+  const dotIdx = cleaned.lastIndexOf(".");
+  if (dotIdx < 0) return false;
+  const stem = cleaned.slice(0, dotIdx);
+  const ext = cleaned.slice(dotIdx + 1);
+  return (
+    stem.length > 0 &&
+    !/^\.+$/.test(stem) &&
+    ext.length > 0 &&
+    ASCII_ALNUM_ONLY_RE.test(ext)
+  );
+}
+
+/**
+ * Joins multi-line soft-wrapped terminal or TUI box path text into a single-line candidate.
+ */
+export function joinSoftWrappedPathInput(raw: string): string {
+  if (!raw.includes("\r") && !raw.includes("\n")) {
+    return trimUnicodeWs(raw);
+  }
+  const normalized = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = normalized
+    .split("\n")
+    .map(stripMultilineBoxBorders)
+    .filter((line) => line.length > 0);
+  if (lines.length === 0) return "";
+
+  let acc = lines[0];
+  for (let i = 1; i < lines.length; i++) {
+    const next = lines[i];
+    const trailingSep = acc.endsWith("/") || acc.endsWith("\\");
+    if (
+      !trailingSep &&
+      (startsFreshPathAnchor(next) || (lastSegmentHasAsciiExt(acc) && UNICODE_WS_CHAR_RE.test(next)))
+    ) {
+      break;
+    }
+    acc += next;
+  }
+  return acc;
+}
+
+function stripQuoteWrappers(s: string): string {
+  while (true) {
+    const next = trimUnicodeWs(trimMatches(trimUnicodeWs(s), isWrapperQuote));
+    if (next.length === s.length) return next;
+    s = next;
+  }
+}
+
+function stripOuterWrappers(s: string): string {
+  while (true) {
+    const prevLen = s.length;
+    s = stripQuoteWrappers(s);
+    if (s.length >= 2 && s.startsWith("|") && s.endsWith("|")) {
+      s = trimUnicodeWs(s.slice(1, -1));
+    } else {
+      const first = firstCodePoint(s);
+      const last = lastCodePoint(s);
+      if (
+        first !== null &&
+        last !== null &&
+        s.length >= first.length + last.length &&
+        isBoxDrawingBorder(first) &&
+        isBoxDrawingBorder(last)
+      ) {
+        s = trimUnicodeWs(trimMatches(s, isBoxDrawingBorder));
+      }
+    }
+    if (s.length === prevLen) return s;
+  }
+}
+
+function isAnchorLeftBoundary(prev: string | null): boolean {
+  if (prev === null) return true;
+  return (
+    UNICODE_WS_CHAR_RE.test(prev) ||
+    isWrapperQuote(prev) ||
+    isBoxDrawingBorder(prev) ||
+    (prev.length === 1 && ANCHOR_LEFT_PUNCT.includes(prev))
+  );
+}
+
+function isDriveOrSchemeLeftBoundary(prev: string | null): boolean {
+  if (prev === null) return true;
+  return !ASCII_ALNUM_SINGLE_RE.test(prev) && prev !== "_" && prev !== "/" && prev !== "\\";
+}
+
+function startsWithRejectedScheme(rest: string): boolean {
+  for (const scheme of REJECTED_SCHEMES) {
+    if (startsWithIgnoreAsciiCase(rest, scheme)) return true;
+  }
+  if (rest.length === 0) return false;
+  const c0 = rest.charCodeAt(0);
+  const isAlpha = (c0 >= 0x41 && c0 <= 0x5a) || (c0 >= 0x61 && c0 <= 0x7a);
+  if (!isAlpha) return false;
+
+  let schemeLen = 0;
+  while (schemeLen < rest.length) {
+    const code = rest.charCodeAt(schemeLen);
+    const ok =
+      (code >= 0x41 && code <= 0x5a) ||
+      (code >= 0x61 && code <= 0x7a) ||
+      (code >= 0x30 && code <= 0x39) ||
+      code === 0x2b ||
+      code === 0x2d ||
+      code === 0x2e;
+    if (!ok) break;
+    schemeLen++;
+  }
+  if (schemeLen >= 2 && rest.slice(schemeLen).startsWith("://")) {
+    return rest.slice(0, schemeLen).toLowerCase() !== "file";
+  }
+  return false;
+}
+
+function containsWindowsDriveAnchor(s: string): boolean {
+  let prev: string | null = null;
+  for (let idx = 0; idx < s.length; ) {
+    const rest = s.slice(idx);
+    if (isDriveOrSchemeLeftBoundary(prev)) {
+      if (startsWithRejectedScheme(rest) || startsWithIgnoreAsciiCase(rest, "file://")) {
+        return false;
+      }
+      if (isWindowsAbsPath(rest)) return true;
+    }
+    const ch = String.fromCodePoint(s.codePointAt(idx)!);
+    prev = ch;
+    idx += ch.length;
+  }
+  return false;
+}
+
+function normalizeWindowsDoubleBackslashes(s: string): string {
+  if (s.slice(2, 4) !== "\\\\") return s;
+  return s.replace(/\\+/g, "\\");
+}
+
+function extractPrefixedCandidate(s: string, isWindows: boolean): string | null {
+  let prev: string | null = null;
+  let winHomeOrRel: number | null = null;
+
+  for (let idx = 0; idx < s.length; ) {
+    const rest = s.slice(idx);
+
+    if (isDriveOrSchemeLeftBoundary(prev)) {
+      if (startsWithRejectedScheme(rest)) return null;
+      if (startsWithIgnoreAsciiCase(rest, "file://")) {
+        return isSafeLocalFileUri(rest) ? rest : null;
+      }
+    }
+
+    if (
+      isAnchorLeftBoundary(prev) &&
+      (rest.startsWith("\\\\") || rest.startsWith("//") || rest.startsWith("/\\"))
+    ) {
+      return null;
+    }
+
+    if (isWindows) {
+      if (isDriveOrSchemeLeftBoundary(prev) && isWindowsAbsPath(rest)) {
+        return normalizeWindowsDoubleBackslashes(rest);
+      }
+      if (
+        winHomeOrRel === null &&
+        isAnchorLeftBoundary(prev) &&
+        (rest.startsWith("~/") ||
+          rest.startsWith("~\\") ||
+          rest.startsWith("./") ||
+          rest.startsWith(".\\") ||
+          rest.startsWith("../") ||
+          rest.startsWith("..\\"))
+      ) {
+        winHomeOrRel = idx;
+      }
+    } else if (
+      isAnchorLeftBoundary(prev) &&
+      (rest.startsWith("~/") || rest.startsWith("./") || rest.startsWith("../") || rest.startsWith("/"))
+    ) {
+      return rest;
+    }
+
+    const ch = String.fromCodePoint(s.codePointAt(idx)!);
+    prev = ch;
+    idx += ch.length;
+  }
+
+  if (winHomeOrRel !== null) {
+    return s.slice(winHomeOrRel);
+  }
+
+  if (
+    s.startsWith("//") ||
+    s.startsWith("\\") ||
+    s.startsWith("/\\") ||
+    s.startsWith("#") ||
+    s.startsWith("?")
+  ) {
+    return null;
+  }
+
+  return s;
+}
+
+function matchingOpenBracket(close: string): string | null {
+  switch (close) {
+    case ")":
+      return "(";
+    case "]":
+      return "[";
+    case "}":
+      return "{";
+    case "）":
+      return "（";
+    default:
+      return null;
+  }
+}
+
+function countChar(s: string, needle: string): number {
+  let count = 0;
+  let pos = 0;
+  while (true) {
+    const hit = s.indexOf(needle, pos);
+    if (hit < 0) return count;
+    count++;
+    pos = hit + needle.length;
+  }
+}
+
+function stripSuffixNoise(s: string): string {
+  while (true) {
+    s = trimUnicodeWs(s);
+    const last = lastCodePoint(s);
+    if (last === null) return s;
+
+    let strip = false;
+    if (isWrapperQuote(last) || (last.length === 1 && SUFFIX_NOISE_PUNCT.includes(last))) {
+      strip = true;
+    } else if (last === ".") {
+      const sep = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+      const lastSeg = sep >= 0 ? s.slice(sep + 1) : s;
+      strip = lastSeg !== "." && lastSeg !== "..";
+    } else if (last === ":") {
+      const c0 = s.charCodeAt(0);
+      const isDriveOnly = s.length === 2 && ((c0 >= 0x41 && c0 <= 0x5a) || (c0 >= 0x61 && c0 <= 0x7a));
+      strip = !isDriveOnly;
+    } else {
+      const open = matchingOpenBracket(last);
+      if (open !== null) {
+        strip = countChar(s, last) > countChar(s, open);
+      }
+    }
+
+    if (strip) {
+      s = s.slice(0, s.length - last.length);
+    } else {
+      return s;
+    }
+  }
+}
+
+function stripInnerPathWrappers(s: string): string {
+  while (true) {
+    const prevLen = s.length;
+    s = stripQuoteWrappers(s);
+    const last = lastCodePoint(s);
+    if (last !== null) {
+      const open = matchingOpenBracket(last);
+      if (open !== null && countChar(s, last) > countChar(s, open)) {
+        s = trimUnicodeWs(s.slice(0, s.length - last.length));
+      }
+    }
+    if (s.length === prevLen) return s;
+  }
+}
+
+function parseAndValidateCandidate(rawCandidate: string): { cleaned: string; target: FileLinkTarget } | null {
+  const cleaned = stripSuffixNoise(rawCandidate);
+  if (!cleaned) return null;
+
+  const parsed = parseFileLinkTarget(cleaned);
+  const inner = stripInnerPathWrappers(parsed.rawPath);
+  const target: FileLinkTarget = inner.length !== parsed.rawPath.length ? { ...parsed, rawPath: inner } : parsed;
+
+  const path = target.rawPath;
+  if (!path) return null;
+  if (startsWithIgnoreAsciiCase(path, "file://")) {
+    return isSafeLocalFileUri(path) ? { cleaned, target } : null;
+  }
+  if (
+    path.startsWith("//") ||
+    path.startsWith("\\") ||
+    path.startsWith("/\\") ||
+    path.startsWith("#") ||
+    path.startsWith("?") ||
+    startsWithRejectedScheme(path)
+  ) {
+    return null;
+  }
+  if (!path.startsWith("/") && !isWindowsAbsPath(path)) {
+    const delimIdx = path.search(/[/?#\\]/);
+    const firstDelim = delimIdx >= 0 ? delimIdx : path.length;
+    if (path.slice(0, firstDelim).includes(":")) return null;
+  }
+  return { cleaned, target };
+}
+
+function buildWhitespaceFallback(cleaned: string, primary: FileLinkTarget): FileLinkTarget | null {
+  if (!UNICODE_WS_CHAR_RE.test(primary.rawPath)) return null;
+
+  const wsRuns: number[] = [];
+  let inWs = false;
+  for (let idx = 0; idx < cleaned.length; ) {
+    const ch = String.fromCodePoint(cleaned.codePointAt(idx)!);
+    if (UNICODE_WS_CHAR_RE.test(ch)) {
+      if (!inWs && idx > 0) wsRuns.push(idx);
+      inWs = true;
+    } else {
+      inWs = false;
+    }
+    idx += ch.length;
+  }
+  if (wsRuns.length === 0) return null;
+
+  const primaryHasExt = lastSegmentHasAsciiExt(primary.rawPath);
+  const extWsIdx = wsRuns.find((idx) => lastSegmentHasAsciiExt(cleaned.slice(0, idx)));
+  let cutIdx: number;
+  if (extWsIdx !== undefined) {
+    cutIdx = extWsIdx;
+  } else {
+    if (primaryHasExt) return null;
+    const lastWsIdx = wsRuns[wsRuns.length - 1];
+    const tail = cleaned.slice(lastWsIdx);
+    if (tail.includes("/") || tail.includes("\\")) return null;
+    cutIdx = lastWsIdx;
+  }
+
+  const parsed = parseAndValidateCandidate(cleaned.slice(0, cutIdx));
+  if (!parsed || parsed.target.rawPath === primary.rawPath) return null;
+  return parsed.target;
+}
+
+/**
+ * Normalizes manually pasted or selected path text into 0, 1, or 2 `FileLinkTarget` candidates.
+ */
+export function normalizeManualFileInput(raw: string, serverOs: string): FileLinkTarget[] {
+  if (MANUAL_DISALLOWED_CONTROL_RE.test(raw)) {
+    return [];
+  }
+
+  const sanitized = raw.includes("\t") ? raw.replace(/\t/g, " ") : raw;
+  const joined = joinSoftWrappedPathInput(sanitized);
+  const unwrapped = stripOuterWrappers(joined);
+  if (!unwrapped) return [];
+
+  const osTrimmed = serverOs.trim();
+  const isWindows = osTrimmed
+    ? osTrimmed.toLowerCase() === "windows"
+    : containsWindowsDriveAnchor(unwrapped);
+
+  const prefixed = extractPrefixedCandidate(unwrapped, isWindows);
+  if (prefixed === null) return [];
+
+  const validated = parseAndValidateCandidate(prefixed);
+  if (!validated) return [];
+
+  const { cleaned, target: primary } = validated;
+  const fallback = buildWhitespaceFallback(cleaned, primary);
+  return fallback ? [primary, fallback] : [primary];
+}
+
+export async function resolveManualFilePath(
+  input: string,
+  token: string,
+  opts: FileApiOptions & { serverOs: string; baseCwd?: string | null },
+): Promise<FileViewerRequest> {
+  const candidates = normalizeManualFileInput(input, opts.serverOs);
+  if (candidates.length === 0) {
+    throw new FileApiError("invalid_path", 400, "Invalid file path");
+  }
+
+  const baseCwd = opts.baseCwd ?? null;
+  const toRequest = (target: FileLinkTarget): FileViewerRequest => ({
+    rawPath: target.rawPath,
+    baseCwd,
+    lineStart: target.lineStart,
+    lineEnd: target.lineEnd,
+  });
+
+  const primary = candidates[0];
+  try {
+    await fetchFileMeta(token, { rawPath: primary.rawPath, baseCwd }, opts);
+    return toRequest(primary);
+  } catch (err) {
+    if (
+      !opts.signal?.aborted &&
+      err instanceof FileApiError &&
+      err.code === "not_found" &&
+      candidates.length > 1
+    ) {
+      const fallback = candidates[1];
+      try {
+        await fetchFileMeta(token, { rawPath: fallback.rawPath, baseCwd }, opts);
+        return toRequest(fallback);
+      } catch (fallbackErr) {
+        if (fallbackErr instanceof FileApiError && fallbackErr.code === "not_found") {
+          throw err;
+        }
+        throw fallbackErr;
+      }
+    }
+    throw err;
+  }
+}
+
 /* ---------- Navigation history stack ---------- */
 
 export interface FileHistoryEntry {

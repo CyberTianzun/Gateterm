@@ -27,6 +27,9 @@ const {
   classifyTerminalHyperlink,
   isSafeLocalFileUri,
   parseFileLinkTarget,
+  joinSoftWrappedPathInput,
+  normalizeManualFileInput,
+  resolveManualFilePath,
   FileHistoryStack,
   FileApiError,
   parseFileApiError,
@@ -80,6 +83,10 @@ function makeViewerMockDom() {
       this.open = false;
       this.title = "";
       this.type = "";
+      this.value = "";
+      this.placeholder = "";
+      this.selectionStart = null;
+      this.selectionEnd = null;
       this.scrollIntoViewCalls = [];
       this.focused = false;
       this.isConnected = false;
@@ -223,6 +230,14 @@ function makeViewerMockDom() {
     focus() {
       this.focused = true;
       doc.activeElement = this;
+    }
+    select() {
+      this.selectionStart = 0;
+      this.selectionEnd = String(this.value).length;
+    }
+    setSelectionRange(start, end) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
     }
     scrollIntoView(opts) {
       this.scrollIntoViewCalls.push(opts);
@@ -1261,4 +1276,764 @@ test("createFileViewer shows dedicated permissionDenied error message for 403 pe
   assert.match(title.textContent, /permission/i);
   assert.doesNotMatch(title.textContent, /disabled|allowed roots/i);
   viewer.close();
+});
+
+/* ---------- 5. Manual open-file-path normalization & pre-validation (Task 2 parity with Rust manual_path.rs) ---------- */
+
+test("normalizeManualFileInput handles POSIX prefix/suffix cleanup and balanced parentheses", () => {
+  assert.equal(typeof normalizeManualFileInput, "function");
+  assert.deepEqual(normalizeManualFileInput("文件已保存到：/tmp/out/report.html。", "linux"), [
+    { rawPath: "/tmp/out/report.html", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("(见 /tmp/shot (1).png)", "macos"), [
+    { rawPath: "/tmp/shot (1).png", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("查看 `/tmp/src/main.rs`:42:8。", "linux"), [
+    { rawPath: "/tmp/src/main.rs", lineStart: 42, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("- ./docs/spec.md#L10-L20,", "linux"), [
+    { rawPath: "./docs/spec.md", lineStart: 10, lineEnd: 20 },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("路径: ~/notes/todo.md:", "macos"), [
+    { rawPath: "~/notes/todo.md", lineStart: null, lineEnd: null },
+  ]);
+});
+
+test("normalizeManualFileInput handles Windows drive anchor glued to CJK and double backslash normalization", () => {
+  assert.equal(typeof normalizeManualFileInput, "function");
+  assert.deepEqual(normalizeManualFileInput("文件保存在D:\\\\online\\\\Octoterm\\\\docs\\\\a.md", "windows"), [
+    { rawPath: "D:\\online\\Octoterm\\docs\\a.md", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput('Saved `"C:/Users/admin/a.rs"`:10-20.', "windows"), [
+    { rawPath: "C:/Users/admin/a.rs", lineStart: 10, lineEnd: 20 },
+  ]);
+});
+
+test("joinSoftWrappedPathInput joins soft-wrapped box borders without merging distinct paths", () => {
+  assert.equal(typeof joinSoftWrappedPathInput, "function");
+  const wrapped = "│ /Users/hiro/very/long/re │\r\n│ port.html                │";
+  assert.equal(joinSoftWrappedPathInput(wrapped), "/Users/hiro/very/long/report.html");
+  const twoFiles = "/tmp/first.png\n/tmp/second.png";
+  assert.equal(joinSoftWrappedPathInput(twoFiles), "/tmp/first.png");
+  assert.equal(joinSoftWrappedPathInput("  /tmp/single.png  "), "/tmp/single.png");
+  assert.equal(
+    joinSoftWrappedPathInput("/Users/hiro/very/long/\n  path/to/report.html"),
+    "/Users/hiro/very/long/path/to/report.html",
+  );
+  assert.deepEqual(
+    normalizeManualFileInput("| D:\\online\\Octoterm\\\n| docs\\protocol.md |", "windows"),
+    [{ rawPath: "D:\\online\\Octoterm\\docs\\protocol.md", lineStart: null, lineEnd: null }],
+  );
+  assert.equal(joinSoftWrappedPathInput("/tmp/report.html\nGenerated in 1.2s"), "/tmp/report.html");
+
+  for (const second of [
+    "file:///tmp/second.png",
+    "~/second.png",
+    "~\\second.png",
+    "./second.png",
+    "../second.png",
+    "D:\\second.png",
+    "C:/second.png",
+  ]) {
+    assert.equal(
+      joinSoftWrappedPathInput(`/tmp/first.png\n${second}`),
+      "/tmp/first.png",
+      `should not merge fresh anchor ${JSON.stringify(second)}`,
+    );
+  }
+});
+
+test("normalizeManualFileInput generates at most one whitespace fallback while preserving Program Files", () => {
+  assert.equal(typeof normalizeManualFileInput, "function");
+  assert.deepEqual(normalizeManualFileInput("/tmp/report.html 已生成完毕", "linux"), [
+    { rawPath: "/tmp/report.html 已生成完毕", lineStart: null, lineEnd: null },
+    { rawPath: "/tmp/report.html", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("C:\\Program Files\\App\\out.png (240KB)", "windows"), [
+    { rawPath: "C:\\Program Files\\App\\out.png (240KB)", lineStart: null, lineEnd: null },
+    { rawPath: "C:\\Program Files\\App\\out.png", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("C:\\Program Files\\app\\out.png (240 KB)", "windows"), [
+    { rawPath: "C:\\Program Files\\app\\out.png (240 KB)", lineStart: null, lineEnd: null },
+    { rawPath: "C:\\Program Files\\app\\out.png", lineStart: null, lineEnd: null },
+  ]);
+});
+
+test("normalizeManualFileInput rejects external URLs, remote file URIs, UNC paths, and control chars", () => {
+  assert.equal(typeof normalizeManualFileInput, "function");
+  for (const bad of [
+    "",
+    "   ",
+    "https://evil.com/a.html",
+    "See http://example.com/a.png",
+    "mailto:D:/secret",
+    "file://evil.com/share/a.txt",
+    "file:////evil/share/a.txt",
+    "\\\\evil\\share\\a.txt",
+    "See \\\\evil\\share\\a.txt",
+    "//evil/share/a.txt",
+    "See //evil/share/a.txt",
+    "https://example.com/?next=file:///etc/passwd",
+    "javascript:alert(1)",
+    "ftp://evil.com/a.txt",
+    "file:///tmp/bad%00.txt",
+    "/tmp/bad\0path.txt",
+  ]) {
+    assert.deepEqual(normalizeManualFileInput(bad, "windows"), [], `expected empty on windows for ${JSON.stringify(bad)}`);
+    assert.deepEqual(normalizeManualFileInput(bad, "linux"), [], `expected empty on linux for ${JSON.stringify(bad)}`);
+  }
+});
+
+test("normalizeManualFileInput handles CJK wrappers, balanced brackets, relative paths, file URIs, and empty serverOs", () => {
+  assert.equal(typeof normalizeManualFileInput, "function");
+  assert.deepEqual(normalizeManualFileInput("「/tmp/out/report.html」", "linux"), [
+    { rawPath: "/tmp/out/report.html", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("『/tmp/a.md』:15", "linux"), [
+    { rawPath: "/tmp/a.md", lineStart: 15, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("See [/app/routes/[id]/page.tsx]", "linux"), [
+    { rawPath: "/app/routes/[id]/page.tsx", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("（见 /tmp/结果 (v1).html）", "linux"), [
+    { rawPath: "/tmp/结果 (v1).html", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("docs/protocol.md:20", "linux"), [
+    { rawPath: "docs/protocol.md", lineStart: 20, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("crates\\server\\Cargo.toml", "windows"), [
+    { rawPath: "crates\\server\\Cargo.toml", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("文档/方案.md", "linux"), [
+    { rawPath: "文档/方案.md", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("结果: E:\\tmp\\report.html:25", ""), [
+    { rawPath: "E:\\tmp\\report.html", lineStart: 25, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("Output -> /tmp/out/report.html.", ""), [
+    { rawPath: "/tmp/out/report.html", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("See file:///tmp/report.html#L12.", "linux"), [
+    { rawPath: "file:///tmp/report.html", lineStart: 12, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("file:///,", "linux"), []);
+  assert.deepEqual(normalizeManualFileInput("..", "linux"), [
+    { rawPath: "..", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("modified:\t/tmp/report.html", "linux"), [
+    { rawPath: "/tmp/report.html", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("(见 /tmp/shot (1).png):42", "macos"), [
+    { rawPath: "/tmp/shot (1).png", lineStart: 42, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("/Users/me/我的文档/方案 v2.md", "macos"), [
+    { rawPath: "/Users/me/我的文档/方案 v2.md", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("C:\\Program Files\\app\\shot (1).png", "windows"), [
+    { rawPath: "C:\\Program Files\\app\\shot (1).png", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("`/tmp/a.rs`:42-50。", "linux"), [
+    { rawPath: "/tmp/a.rs", lineStart: 42, lineEnd: 50 },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("/tmp/a.html.", "linux"), [
+    { rawPath: "/tmp/a.html", lineStart: null, lineEnd: null },
+  ]);
+  assert.deepEqual(normalizeManualFileInput("/tmp/a.md，", "linux"), [
+    { rawPath: "/tmp/a.md", lineStart: null, lineEnd: null },
+  ]);
+});
+
+test("resolveManualFilePath rejects empty, external, and UNC inputs with invalid_path without calling fetch", async () => {
+  assert.equal(typeof resolveManualFilePath, "function");
+  let fetchCalls = 0;
+  const neverFetch = async () => {
+    fetchCalls++;
+    throw new Error("fetch must not be called");
+  };
+
+  for (const invalid of ["", "   ", "https://evil.com/a.html", "\\\\evil\\share\\a.txt", "//evil/share/a.txt"]) {
+    await assert.rejects(
+      () => resolveManualFilePath(invalid, "tok", { serverOs: "windows", baseCwd: "D:\\repo", fetch: neverFetch }),
+      (err) => err instanceof FileApiError && err.code === "invalid_path" && err.status === 400,
+    );
+  }
+  assert.equal(fetchCalls, 0);
+});
+
+test("resolveManualFilePath resolves primary 200 (including non-previewable binary) in 1 fetch call", async () => {
+  assert.equal(typeof resolveManualFilePath, "function");
+  const seen = [];
+  const mockFetch = async (url) => {
+    seen.push(url);
+    return makeResponse({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        path: "/repo/archive.zip",
+        name: "archive.zip",
+        kind: "binary",
+        mime: "application/zip",
+        size: 8192,
+        modified_at: 1,
+        previewable: false,
+        reason: "binary",
+      }),
+    });
+  };
+
+  const req = await resolveManualFilePath("Saved `./archive.zip#L3-L9`.", "tok", {
+    serverOs: "linux",
+    baseCwd: "/repo",
+    fetch: mockFetch,
+  });
+  assert.equal(seen.length, 1);
+  assert.deepEqual(req, {
+    rawPath: "./archive.zip",
+    baseCwd: "/repo",
+    lineStart: 3,
+    lineEnd: 9,
+  });
+});
+
+test("resolveManualFilePath retries whitespace fallback once on JSON 404 not_found and resolves fallback on 200", async () => {
+  assert.equal(typeof resolveManualFilePath, "function");
+  const queriedPaths = [];
+  const mockFetch = async (url) => {
+    const u = new URL(url, "http://localhost");
+    const p = u.searchParams.get("path");
+    queriedPaths.push(p);
+    if (p === "/tmp/report.html 已生成") {
+      return makeResponse({
+        status: 404,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ error: "not_found", message: "missing" }),
+      });
+    }
+    if (p === "/tmp/report.html") {
+      return makeResponse({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          path: "/tmp/report.html",
+          name: "report.html",
+          kind: "html",
+          mime: "text/html; charset=utf-8",
+          size: 512,
+          modified_at: 1,
+          previewable: true,
+          reason: null,
+        }),
+      });
+    }
+    throw new Error(`unexpected path: ${p}`);
+  };
+
+  const req = await resolveManualFilePath("/tmp/report.html 已生成", "tok", {
+    serverOs: "linux",
+    baseCwd: "/work",
+    fetch: mockFetch,
+  });
+  assert.deepEqual(queriedPaths, ["/tmp/report.html 已生成", "/tmp/report.html"]);
+  assert.deepEqual(req, {
+    rawPath: "/tmp/report.html",
+    baseCwd: "/work",
+    lineStart: null,
+    lineEnd: null,
+  });
+
+  // If fallback also fails with not_found, rethrow primary not_found; if fallback returns is_directory, throw is_directory
+  await assert.rejects(
+    () =>
+      resolveManualFilePath("/tmp/missing.html 已生成", "tok", {
+        serverOs: "linux",
+        fetch: async (url) => {
+          const p = new URL(url, "http://localhost").searchParams.get("path");
+          return makeResponse({
+            status: 404,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ error: "not_found", message: `missing:${p}` }),
+          });
+        },
+      }),
+    (err) => err instanceof FileApiError && err.code === "not_found" && err.message === "missing:/tmp/missing.html 已生成",
+  );
+
+  await assert.rejects(
+    () =>
+      resolveManualFilePath("/tmp/dir.html 已生成", "tok", {
+        serverOs: "linux",
+        fetch: async (url) => {
+          const p = new URL(url, "http://localhost").searchParams.get("path");
+          if (p === "/tmp/dir.html 已生成") {
+            return makeResponse({
+              status: 404,
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ error: "not_found", message: "not found" }),
+            });
+          }
+          return makeResponse({
+            status: 400,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ error: "is_directory", message: "target is directory" }),
+          });
+        },
+      }),
+    (err) => err instanceof FileApiError && err.code === "is_directory",
+  );
+});
+
+test("resolveManualFilePath does NOT try fallback on unsupported_server 404, 403 outside_allowed_roots, or 400 is_directory", async () => {
+  assert.equal(typeof resolveManualFilePath, "function");
+
+  for (const [resp, expectedCode] of [
+    [makeResponse({ status: 404, headers: { "content-type": "text/plain" }, body: "404 Not Found" }), "unsupported_server"],
+    [
+      makeResponse({
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+        body: "<!doctype html><html>SPA</html>",
+      }),
+      "unsupported_server",
+    ],
+    [
+      makeResponse({
+        status: 403,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ error: "outside_allowed_roots", message: "outside roots" }),
+      }),
+      "forbidden",
+    ],
+    [
+      makeResponse({
+        status: 400,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ error: "is_directory", message: "dir" }),
+      }),
+      "is_directory",
+    ],
+  ]) {
+    let calls = 0;
+    await assert.rejects(
+      () =>
+        resolveManualFilePath("/tmp/report.html 已生成", "tok", {
+          serverOs: "linux",
+          fetch: async () => {
+            calls++;
+            return resp;
+          },
+        }),
+      (err) => err instanceof FileApiError && err.code === expectedCode,
+    );
+    assert.equal(calls, 1, `expected 1 fetch call for ${expectedCode}`);
+  }
+});
+
+test("resolveManualFilePath aborts cleanly when opts.signal is aborted during in-flight fetch", async () => {
+  assert.equal(typeof resolveManualFilePath, "function");
+  const controller = new AbortController();
+  let calls = 0;
+  const hangingFetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      calls++;
+      init.signal.addEventListener("abort", () => {
+        const abortErr = new Error("Aborted");
+        abortErr.name = "AbortError";
+        reject(abortErr);
+      });
+    });
+
+  const pending = resolveManualFilePath("/tmp/report.html 已生成", "tok", {
+    serverOs: "linux",
+    signal: controller.signal,
+    fetch: hangingFetch,
+  });
+  controller.abort();
+
+  await assert.rejects(
+    () => pending,
+    (err) => err instanceof Error && err.name === "AbortError",
+  );
+  assert.equal(calls, 1);
+});
+
+/* ---------- 6. Open File Path Modal (open-path-modal.ts) ---------- */
+
+test("createOpenPathModal pre-fills joined text, renders OS placeholder + baseCwd, and joins multi-line paste at selection range", async (t) => {
+  const { createOpenPathModal } = await loadModule("open-path-modal.ts");
+  const prevDoc = globalThis.document;
+  const doc = makeViewerMockDom();
+  globalThis.document = doc;
+  t.after(() => {
+    globalThis.document = prevDoc;
+  });
+
+  let os = "windows";
+  let cwd = "D:\\online\\Octoterm";
+  const modal = createOpenPathModal({
+    getToken: () => "tok",
+    getServerOs: () => os,
+    getBaseCwd: () => cwd,
+    onResolved: () => {},
+  });
+
+  const triggerBtn = doc.createElement("button");
+  doc.body.appendChild(triggerBtn);
+  triggerBtn.focus();
+
+  modal.open("│ D:\\online\\Octoterm\\out\\ │\r\n│ report.html             │");
+  assert.equal(modal.isOpen, true);
+
+  const dialog = doc.body.find((n) => n.tagName === "DIALOG" && n.classList.contains("open-path-modal"));
+  assert.ok(dialog && dialog.open);
+  const input = dialog.find((n) => n.tagName === "INPUT");
+  assert.ok(input);
+  assert.equal(input.getAttribute("spellcheck"), "false");
+  assert.equal(input.getAttribute("autocomplete"), "off");
+  assert.match(input.placeholder, /D:\\|C:\\/i);
+  assert.equal(input.value, "D:\\online\\Octoterm\\out\\report.html");
+  assert.equal(doc.activeElement, input);
+  assert.equal(input.selectionStart, 0);
+  assert.equal(input.selectionEnd, input.value.length);
+
+  const cwdCaption = dialog.find((n) => n.classList.contains("open-path-cwd"));
+  assert.ok(cwdCaption && !cwdCaption.hidden);
+  assert.ok(cwdCaption.textContent.includes("D:\\online\\Octoterm"));
+
+  // Multi-line paste replaces selectionStart..selectionEnd with soft-wrap joined text
+  input.value = "See :42";
+  input.setSelectionRange(4, 4);
+  const pasteEv = input.dispatch("paste", {
+    clipboardData: {
+      getData(type) {
+        return type === "text/plain" ? "/Users/hiro/very/long/\n  path/doc.md" : "";
+      },
+    },
+  });
+  assert.equal(pasteEv.defaultPrevented, true);
+  assert.equal(input.value, "See /Users/hiro/very/long/path/doc.md:42");
+
+  // Re-opening on POSIX without baseCwd hides caption and updates placeholder
+  modal.close();
+  assert.equal(modal.isOpen, false);
+  assert.equal(doc.activeElement, triggerBtn);
+
+  os = "linux";
+  cwd = null;
+  modal.open();
+  assert.equal(input.value, "");
+  assert.match(input.placeholder, /\/tmp\/|docs\//);
+  assert.equal(cwdCaption.hidden, true);
+  modal.close();
+});
+
+test("createOpenPathModal Paste button reads clipboard with graceful denial fallback and Clear button resets input", async (t) => {
+  const { createOpenPathModal } = await loadModule("open-path-modal.ts");
+  const prevDoc = globalThis.document;
+  const doc = makeViewerMockDom();
+  globalThis.document = doc;
+  t.after(() => {
+    globalThis.document = prevDoc;
+  });
+
+  let clipMode = "ok";
+  const modal = createOpenPathModal({
+    getToken: () => "tok",
+    getServerOs: () => "linux",
+    getBaseCwd: () => "/repo",
+    readClipboardText: async () => {
+      if (clipMode === "deny") throw new Error("NotAllowedError");
+      return "│ /repo/docs/ │\n│ guide.md    │";
+    },
+    onResolved: () => {},
+  });
+
+  modal.open();
+  const dialog = doc.body.find((n) => n.tagName === "DIALOG" && n.classList.contains("open-path-modal"));
+  const input = dialog.find((n) => n.tagName === "INPUT");
+  const pasteBtn = dialog.find((n) => n.tagName === "BUTTON" && n.classList.contains("open-path-paste"));
+  const clearBtn = dialog.find((n) => n.tagName === "BUTTON" && n.classList.contains("open-path-clear"));
+  const alertEl = dialog.find((n) => n.getAttribute("role") === "alert");
+
+  assert.ok(pasteBtn && clearBtn && alertEl);
+  assert.equal(clearBtn.hidden, true);
+
+  pasteBtn.click();
+  await flushMicrotasks();
+  assert.equal(input.value, "/repo/docs/guide.md");
+  assert.equal(clearBtn.hidden, false);
+  assert.equal(alertEl.hidden, true);
+  assert.equal(doc.activeElement, input);
+
+  clearBtn.click();
+  assert.equal(input.value, "");
+  assert.equal(clearBtn.hidden, true);
+
+  // Permission rejection shows graceful inline notice and keeps input focused
+  clipMode = "deny";
+  pasteBtn.click();
+  await flushMicrotasks();
+  assert.equal(alertEl.hidden, false);
+  assert.match(alertEl.textContent, /Ctrl\+V|剪贴板/);
+  assert.equal(doc.activeElement, input);
+
+  // Typing clears inline notice
+  input.value = "/tmp/a.md";
+  input.dispatch("input");
+  assert.equal(alertEl.hidden, true);
+  modal.close();
+});
+
+test("createOpenPathModal shows inline errors on invalid/failed paths and hands resolved request to onResolved after restoring focus", async (t) => {
+  const { createOpenPathModal } = await loadModule("open-path-modal.ts");
+  const prevDoc = globalThis.document;
+  const doc = makeViewerMockDom();
+  globalThis.document = doc;
+  t.after(() => {
+    globalThis.document = prevDoc;
+  });
+
+  const resolved = [];
+  let focusAtResolve = null;
+  let fetchCalls = 0;
+  const mockFetch = async (url) => {
+    fetchCalls++;
+    const p = new URL(url, "http://localhost").searchParams.get("path");
+    if (p === "/etc/shadow") {
+      return makeResponse({
+        status: 403,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ error: "outside_allowed_roots", message: "outside" }),
+      });
+    }
+    if (p === "/repo/out.html 已生成") {
+      return makeResponse({
+        status: 404,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ error: "not_found", message: "missing" }),
+      });
+    }
+    if (p === "/repo/out.html") {
+      return makeResponse({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          path: "/repo/out.html",
+          name: "out.html",
+          kind: "html",
+          mime: "text/html; charset=utf-8",
+          size: 120,
+          modified_at: 1,
+          previewable: true,
+          reason: null,
+        }),
+      });
+    }
+    throw new Error(`unexpected path ${p}`);
+  };
+
+  const triggerBtn = doc.createElement("button");
+  doc.body.appendChild(triggerBtn);
+  triggerBtn.focus();
+
+  const modal = createOpenPathModal({
+    getToken: () => "tok",
+    getServerOs: () => "linux",
+    getBaseCwd: () => "/repo",
+    fetch: mockFetch,
+    onResolved: (req) => {
+      focusAtResolve = doc.activeElement;
+      resolved.push(req);
+    },
+  });
+
+  modal.open("https://evil.com/x.html");
+  const dialog = doc.body.find((n) => n.tagName === "DIALOG" && n.classList.contains("open-path-modal"));
+  const input = dialog.find((n) => n.tagName === "INPUT");
+  const openBtn = dialog.find((n) => n.tagName === "BUTTON" && n.classList.contains("open-path-submit"));
+  const alertEl = dialog.find((n) => n.getAttribute("role") === "alert");
+
+  // 1. Invalid URL -> inline error, 0 network calls, modal remains open
+  openBtn.click();
+  await flushMicrotasks();
+  assert.equal(fetchCalls, 0);
+  assert.equal(modal.isOpen, true);
+  assert.equal(alertEl.hidden, false);
+  assert.equal(resolved.length, 0);
+
+  // 2. Editing clears error; 403 outside_allowed_roots shows localized outsideRoots error in modal
+  input.value = "/etc/shadow";
+  input.dispatch("input");
+  assert.equal(alertEl.hidden, true);
+  input.dispatch("keydown", { key: "Enter" });
+  await flushMicrotasks();
+  assert.equal(fetchCalls, 1);
+  assert.equal(modal.isOpen, true);
+  assert.equal(alertEl.hidden, false);
+  assert.match(alertEl.textContent, /allowed roots|白名单/);
+  assert.equal(resolved.length, 0);
+
+  // 3. Valid path with trailing prose -> 404 primary + 200 fallback -> closes modal, restores trigger focus, calls onResolved
+  input.value = "/repo/out.html 已生成";
+  input.dispatch("input");
+  openBtn.click();
+  await flushMicrotasks();
+  assert.equal(modal.isOpen, false);
+  assert.equal(focusAtResolve, triggerBtn);
+  assert.deepEqual(resolved, [
+    {
+      rawPath: "/repo/out.html",
+      baseCwd: "/repo",
+      lineStart: null,
+      lineEnd: null,
+    },
+  ]);
+});
+
+test("createOpenPathModal aborts in-flight fetch on close or re-submit and guards stale completions with submitEpoch", async (t) => {
+  const { createOpenPathModal } = await loadModule("open-path-modal.ts");
+  const prevDoc = globalThis.document;
+  const doc = makeViewerMockDom();
+  globalThis.document = doc;
+  t.after(() => {
+    globalThis.document = prevDoc;
+  });
+
+  const pendingCalls = [];
+  const resolved = [];
+  const mockFetch = (url, init) =>
+    new Promise((resolve) => {
+      pendingCalls.push({ url, signal: init.signal, resolve });
+    });
+
+  const modal = createOpenPathModal({
+    getToken: () => "tok",
+    getServerOs: () => "linux",
+    getBaseCwd: () => "/repo",
+    fetch: mockFetch,
+    onResolved: (req) => resolved.push(req),
+  });
+
+  modal.open("/repo/first.md");
+  const dialog = doc.body.find((n) => n.tagName === "DIALOG" && n.classList.contains("open-path-modal"));
+  const input = dialog.find((n) => n.tagName === "INPUT");
+  const openBtn = dialog.find((n) => n.tagName === "BUTTON" && n.classList.contains("open-path-submit"));
+
+  // Submit #1
+  openBtn.click();
+  assert.equal(openBtn.disabled, true);
+  assert.equal(pendingCalls.length, 1);
+  assert.equal(pendingCalls[0].signal.aborted, false);
+
+  // Re-submit #2 via Enter on edited input -> aborts #1 immediately
+  input.value = "/repo/second.md:12";
+  input.dispatch("input");
+  input.dispatch("keydown", { key: "Enter" });
+  assert.equal(pendingCalls.length, 2);
+  assert.equal(pendingCalls[0].signal.aborted, true);
+  assert.equal(pendingCalls[1].signal.aborted, false);
+
+  // Stale #1 resolving anyway must NEVER call onResolved or re-enable openBtn prematurely
+  pendingCalls[0].resolve(
+    makeResponse({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        path: "/repo/first.md",
+        name: "first.md",
+        kind: "markdown",
+        mime: "text/markdown",
+        size: 10,
+        modified_at: 1,
+        previewable: true,
+        reason: null,
+      }),
+    }),
+  );
+  await flushMicrotasks();
+  assert.equal(resolved.length, 0);
+  assert.equal(modal.isOpen, true);
+  assert.equal(openBtn.disabled, true);
+
+  // Closing modal aborts #2; stale #2 resolving after close must NEVER call onResolved
+  modal.close();
+  assert.equal(pendingCalls[1].signal.aborted, true);
+  pendingCalls[1].resolve(
+    makeResponse({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        path: "/repo/second.md",
+        name: "second.md",
+        kind: "markdown",
+        mime: "text/markdown",
+        size: 10,
+        modified_at: 1,
+        previewable: true,
+        reason: null,
+      }),
+    }),
+  );
+  await flushMicrotasks();
+  assert.equal(resolved.length, 0);
+});
+
+test("createOpenPathModal restores focus synchronously before onResolved and does not steal focus on async dialog close event", async (t) => {
+  const { createOpenPathModal } = await loadModule("open-path-modal.ts");
+  const prevDoc = globalThis.document;
+  const doc = makeViewerMockDom();
+  globalThis.document = doc;
+  t.after(() => {
+    globalThis.document = prevDoc;
+  });
+
+  const triggerBtn = doc.createElement("button");
+  const viewerFocusTarget = doc.createElement("button");
+  doc.body.append(triggerBtn, viewerFocusTarget);
+  triggerBtn.focus();
+
+  let focusSeenByViewer = null;
+  let onCloseCalls = 0;
+  const modal = createOpenPathModal({
+    getToken: () => "tok",
+    getServerOs: () => "linux",
+    fetch: async () =>
+      makeResponse({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          path: "/tmp/a.md",
+          name: "a.md",
+          kind: "markdown",
+          mime: "text/markdown",
+          size: 5,
+          modified_at: 1,
+          previewable: true,
+          reason: null,
+        }),
+      }),
+    onClose: () => {
+      onCloseCalls++;
+    },
+    onResolved: () => {
+      focusSeenByViewer = doc.activeElement;
+      viewerFocusTarget.focus();
+    },
+  });
+
+  modal.open("/tmp/a.md");
+  const dialog = doc.body.find((n) => n.tagName === "DIALOG" && n.classList.contains("open-path-modal"));
+  // Simulate HTML Standard HTMLDialogElement.close(): sets open=false synchronously, queues "close" event asynchronously
+  dialog.close = function () {
+    if (!this.open) return;
+    this.open = false;
+    setTimeout(() => this.dispatch("close"), 0);
+  };
+
+  const openBtn = dialog.find((n) => n.tagName === "BUTTON" && n.classList.contains("open-path-submit"));
+  openBtn.click();
+  await flushMicrotasks();
+
+  assert.equal(focusSeenByViewer, triggerBtn);
+  assert.equal(doc.activeElement, viewerFocusTarget);
+  assert.equal(onCloseCalls, 0);
 });

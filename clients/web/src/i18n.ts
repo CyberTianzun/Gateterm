@@ -333,6 +333,18 @@ const zh = {
   "fv.error.imageDecode": "浏览器无法解码此图片格式。",
   "fv.error.loadFailed": "无法读取远程文件，请检查连接后重试。",
 
+  /* ---------- 手动打开文件路径小弹窗 ---------- */
+  "openPath.title": "打开文件路径",
+  "openPath.placeholderUnix": "/tmp/report.html 或 docs/spec.md#L10",
+  "openPath.placeholderWin": "D:\\project\\out\\report.html:42",
+  "openPath.paste": "粘贴",
+  "openPath.clear": "清空",
+  "openPath.open": "打开",
+  "openPath.opening": "正在打开…",
+  "openPath.cancel": "取消",
+  "openPath.baseCwd": "相对路径基准：{cwd}",
+  "openPath.clipboardDenied": "无法读取剪贴板，请直接按 Ctrl+V / Cmd+V 粘贴。",
+
   /* ---------- 枚举值 ---------- */
   "cursor.block": "方块",
   "cursor.underline": "下划线",
@@ -661,6 +673,18 @@ const en: Record<MsgKey, string> = {
   "fv.error.unauthorized": "Authentication failed; please check your access token.",
   "fv.error.imageDecode": "The browser could not decode this image format.",
   "fv.error.loadFailed": "Could not load the remote file. Check the connection and try again.",
+
+  /* ---------- Manual open file path modal ---------- */
+  "openPath.title": "Open File Path",
+  "openPath.placeholderUnix": "/tmp/report.html or docs/spec.md#L10",
+  "openPath.placeholderWin": "D:\\project\\out\\report.html:42",
+  "openPath.paste": "Paste",
+  "openPath.clear": "Clear",
+  "openPath.open": "Open",
+  "openPath.opening": "Opening…",
+  "openPath.cancel": "Cancel",
+  "openPath.baseCwd": "Relative to: {cwd}",
+  "openPath.clipboardDenied": "Clipboard access denied. Press Ctrl+V or Cmd+V to paste.",
 
   "cursor.block": "Block",
   "cursor.underline": "Underline",

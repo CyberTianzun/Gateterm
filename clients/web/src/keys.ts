@@ -103,7 +103,7 @@ export function browserShortcut(ev: KeyLike, hasSelection: boolean): boolean {
     const key = ev.key.toLowerCase();
     if (key === "v" || (key === "c" && (ev.shiftKey || hasSelection)) || ev.key === "Insert") return true;
     // xterm 原来让这些 Ctrl+Shift 浏览器命令穿过,适配层也不截获。
-    if (ev.shiftKey && ["i", "j", "r", "n", "t", "w", "p"].includes(key)) return true;
+    if (ev.shiftKey && ["i", "j", "r", "n", "t", "w", "p", "o"].includes(key)) return true;
   }
   return ev.shiftKey && !ev.ctrlKey && !ev.altKey && ev.key === "Insert";
 }

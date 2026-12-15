@@ -1186,3 +1186,33 @@ test("buildChatHistoryHeader renders load, loading, retry, and beginning states 
   assert.equal(beginning.firstElementChild, null);
   assert.ok(beginning.textContent.length > 0);
 });
+
+test("renderMessages mounts chat-open-path-btn in toolbar only when onOpenPathModal is provided", (t) => {
+  const prevDoc = globalThis.document;
+  const { doc } = makeChatDom();
+  globalThis.document = doc;
+  t.after(() => {
+    globalThis.document = prevDoc;
+  });
+
+  const box = doc.createElement("div");
+  const messages = [{ id: "u1", role: "user", ts: null, blocks: [{ kind: "text", text: "Hello" }] }];
+
+  renderMessages(box, messages, "s-no-open", box, {
+    onToggleUserOnly: () => {},
+  });
+  assert.equal(box.querySelectorAll(".chat-open-path-btn").length, 0);
+
+  let opened = 0;
+  renderMessages(box, messages, "s-with-open", box, {
+    onToggleUserOnly: () => {},
+    onOpenPathModal: () => {
+      opened++;
+    },
+  });
+  const btns = box.querySelectorAll(".chat-open-path-btn");
+  assert.equal(btns.length, 1);
+  assert.equal(btns[0].firstElementChild?.tagName, "SVG");
+  btns[0].click();
+  assert.equal(opened, 1);
+});

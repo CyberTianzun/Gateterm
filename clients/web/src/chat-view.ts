@@ -21,6 +21,7 @@ export interface RenderMessagesOptions {
   jumpToId?: string | null;
   onOpenFile?: (target: FileLinkTarget) => void;
   loadLocalImage?: (src: string) => Promise<string | null>;
+  onOpenPathModal?: () => void;
 }
 
 /** 构建聊天与历史预览共用的顶部「加载更早消息 / 已到开头」状态栏。 */
@@ -60,31 +61,52 @@ function clearFilterButton(onToggle: () => void): HTMLButtonElement {
   return clear;
 }
 
-function buildToolbar(userOnly: boolean, count: number, onToggle: () => void): { toolbar: HTMLElement; filterBtn: HTMLButtonElement } {
+function buildToolbar(
+  userOnly: boolean,
+  count: number,
+  onToggle?: () => void,
+  onOpenPathModal?: () => void,
+): { toolbar: HTMLElement; filterBtn: HTMLButtonElement | null; openPathBtn: HTMLButtonElement | null } {
   const toolbar = document.createElement("div");
   toolbar.className = "chat-toolbar";
 
-  const filterBtn = document.createElement("button");
-  filterBtn.type = "button";
-  filterBtn.className = "chat-filter-btn";
-  filterBtn.setAttribute("aria-pressed", String(userOnly));
-  const label = document.createElement("span");
-  label.textContent = t("chat.filterUser");
-  const badge = document.createElement("span");
-  badge.className = "chat-filter-count";
-  badge.textContent = `(${count})`;
-  filterBtn.append(createIcon("filter"), label, badge);
-  filterBtn.addEventListener("click", onToggle);
-  toolbar.appendChild(filterBtn);
+  let filterBtn: HTMLButtonElement | null = null;
+  if (onToggle) {
+    filterBtn = document.createElement("button");
+    filterBtn.type = "button";
+    filterBtn.className = "chat-filter-btn";
+    filterBtn.setAttribute("aria-pressed", String(userOnly));
+    const label = document.createElement("span");
+    label.textContent = t("chat.filterUser");
+    const badge = document.createElement("span");
+    badge.className = "chat-filter-count";
+    badge.textContent = `(${count})`;
+    filterBtn.append(createIcon("filter"), label, badge);
+    filterBtn.addEventListener("click", onToggle);
+    toolbar.appendChild(filterBtn);
 
-  if (userOnly) {
-    const hint = document.createElement("span");
-    hint.className = "chat-filter-hint";
-    hint.textContent = t("chat.filterBanner", { count });
-    toolbar.append(hint, clearFilterButton(onToggle));
+    if (userOnly) {
+      const hint = document.createElement("span");
+      hint.className = "chat-filter-hint";
+      hint.textContent = t("chat.filterBanner", { count });
+      toolbar.append(hint, clearFilterButton(onToggle));
+    }
   }
 
-  return { toolbar, filterBtn };
+  let openPathBtn: HTMLButtonElement | null = null;
+  if (onOpenPathModal) {
+    openPathBtn = document.createElement("button");
+    openPathBtn.type = "button";
+    openPathBtn.className = "chat-open-path-btn";
+    const openLabel = `${t("openPath.title")} (Ctrl+Shift+O)`;
+    openPathBtn.title = openLabel;
+    openPathBtn.setAttribute("aria-label", openLabel);
+    openPathBtn.appendChild(createIcon("file-search"));
+    openPathBtn.addEventListener("click", onOpenPathModal);
+    toolbar.appendChild(openPathBtn);
+  }
+
+  return { toolbar, filterBtn, openPathBtn };
 }
 
 function excerpt(text: string): string {
@@ -225,12 +247,17 @@ export function renderMessages(
   savedExpanded.set(box, { scope, keys: expanded });
 
   const activeEl = document.activeElement as HTMLElement | null;
-  const wasFilterFocused =
+  const activeInBox =
     sameScope &&
     activeEl !== null &&
     typeof box.contains === "function" &&
-    box.contains(activeEl) &&
+    box.contains(activeEl);
+  const wasFilterFocused =
+    activeInBox &&
+    activeEl !== null &&
     (activeEl.classList.contains("chat-filter-btn") || activeEl.classList.contains("chat-filter-clear"));
+  const wasOpenPathFocused =
+    activeInBox && activeEl !== null && activeEl.classList.contains("chat-open-path-btn");
 
   const userPrompts = options.onToggleUserOnly || userOnly ? filterUserPromptMessages(messages) : [];
   const visible = userOnly ? userPrompts : messages;
@@ -238,10 +265,12 @@ export function renderMessages(
   const content = document.createDocumentFragment();
   let toolbarEl: HTMLElement | null = null;
   let filterBtnEl: HTMLButtonElement | null = null;
-  if (options.onToggleUserOnly) {
-    const built = buildToolbar(userOnly, userPrompts.length, options.onToggleUserOnly);
+  let openPathBtnEl: HTMLButtonElement | null = null;
+  if (options.onToggleUserOnly || options.onOpenPathModal) {
+    const built = buildToolbar(userOnly, userPrompts.length, options.onToggleUserOnly, options.onOpenPathModal);
     toolbarEl = built.toolbar;
     filterBtnEl = built.filterBtn;
+    openPathBtnEl = built.openPathBtn;
     content.appendChild(toolbarEl);
   }
   if (options.header) content.appendChild(options.header);
@@ -280,6 +309,7 @@ export function renderMessages(
   box.dataset.chatUserOnly = userOnly ? "true" : "false";
   if (focusTarget) (focusTarget as HTMLElement).focus({ preventScroll: true });
   else if (wasFilterFocused && filterBtnEl) filterBtnEl.focus({ preventScroll: true });
+  else if (wasOpenPathFocused && openPathBtnEl) openPathBtnEl.focus({ preventScroll: true });
 
   if (jumpId && jumpTarget) {
     const toolbarHeight = toolbarEl ? toolbarEl.getBoundingClientRect().height : 0;
