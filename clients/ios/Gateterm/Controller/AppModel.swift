@@ -666,6 +666,13 @@ final class AppModel {
         post(.copied)
     }
 
+    func selectedViewportText(maxChars: Int = 2048) -> String? {
+        guard maxChars > 0,
+              let open = attachedId.flatMap({ opens[$0] }),
+              let selection else { return nil }
+        return RemoteFiles.sanitizeViewportSelection(open.term.copyViewport(selection), maxChars: maxChars)
+    }
+
     func pasteClipboard() {
         guard let open = attachedId.flatMap({ opens[$0] }), let text = UIPasteboard.general.string, !text.isEmpty else { return }
         open.term.scrollToBottom()

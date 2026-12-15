@@ -18,6 +18,9 @@ struct TerminalScreen: View {
     @State private var topBarRevealTick = 0
     @State private var chatUserOnly = false
     @State private var activeFileRequest: FileViewerRequest?
+    @State private var openPathSheetPresented = false
+    @State private var openPathInitialText = ""
+    @State private var pendingOpenPathRequest: FileViewerRequest?
 
     private var softModifiers: KeyModifiers { KeyModifiers(shift: shift, ctrl: ctrl, alt: alt) }
     private var agentId: String? { AgentKeyboardLayouts.agentForTerminal(model.agents, sessionId) }
@@ -100,8 +103,8 @@ struct TerminalScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(topBarVisible || model.chatOpen ? .visible : .hidden, for: .navigationBar)
         .toolbar { toolbar }
-        .task(id: "\(sessionId)|\(topBarVisible)|\(topBarRevealTick)|\(model.chatOpen)") {
-            guard topBarVisible && !model.chatOpen else { return }
+        .task(id: "\(sessionId)|\(topBarVisible)|\(topBarRevealTick)|\(model.chatOpen)|\(openPathSheetPresented)") {
+            guard topBarVisible && !model.chatOpen && !openPathSheetPresented else { return }
             try? await Task.sleep(for: .milliseconds(Self.topBarAutoHideMs))
             guard !Task.isCancelled else { return }
             hideTopBar()
@@ -116,10 +119,44 @@ struct TerminalScreen: View {
             topBarVisible = true
             topBarRevealTick &+= 1
             chatUserOnly = false
+            openPathSheetPresented = false
+            openPathInitialText = ""
+            pendingOpenPathRequest = nil
             activeFileRequest = nil
         }
         .onChange(of: model.chatOpen) { _, open in
             if !open { chatUserOnly = false }
+        }
+        .onChange(of: canFetchRemoteFiles) { _, available in
+            if !available {
+                pendingOpenPathRequest = nil
+                openPathSheetPresented = false
+            }
+        }
+        .sheet(
+            isPresented: $openPathSheetPresented,
+            onDismiss: {
+                if let req = pendingOpenPathRequest {
+                    pendingOpenPathRequest = nil
+                    openFileViewer(req)
+                }
+            }
+        ) {
+            OpenPathSheet(
+                initialText: openPathInitialText,
+                serverOs: model.serverOS,
+                origin: remoteOrigin,
+                token: remoteToken,
+                baseCwd: model.chatOpen ? chatCwd : sessionCwd,
+                onCancel: {
+                    pendingOpenPathRequest = nil
+                    openPathSheetPresented = false
+                },
+                onResolved: { req in
+                    pendingOpenPathRequest = req
+                    openPathSheetPresented = false
+                }
+            )
         }
         .fullScreenCover(item: $activeFileRequest) { req in
             FileViewerSheet(
@@ -189,7 +226,18 @@ struct TerminalScreen: View {
                 .accessibilityLabel(L.t(model.chatOpen ? "chat_back_to_terminal_desc" : "chat_open_desc"))
             }
             Menu {
+                Button {
+                    pendingOpenPathRequest = nil
+                    openPathInitialText = model.chatOpen ? "" : (model.selectedViewportText() ?? "")
+                    handle.blur()
+                    clearModifiers()
+                    openPathSheetPresented = true
+                } label: {
+                    Label(L.t("open_path_title"), systemImage: "doc.text.magnifyingglass")
+                }
+                .disabled(!canFetchRemoteFiles)
                 if let session = model.attachedSession {
+                    Divider()
                     Section(L.t("settings_touch_mode")) {
                         Button { model.setTouchMode(.touch) } label: {
                             Label(

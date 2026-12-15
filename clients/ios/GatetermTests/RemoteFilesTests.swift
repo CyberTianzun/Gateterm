@@ -469,6 +469,29 @@ final class RemoteFilesTests: XCTestCase {
             value += 1
             return value
         }
+
+        var current: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+    }
+
+    private final class LockedRecorder<T>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [T] = []
+
+        func append(_ item: T) {
+            lock.lock()
+            defer { lock.unlock() }
+            items.append(item)
+        }
+
+        var values: [T] {
+            lock.lock()
+            defer { lock.unlock() }
+            return items
+        }
     }
 
     func testRemoteFilesClientFetchesMetaContentAndMintsFreshPreviewTickets() async throws {
@@ -694,10 +717,443 @@ final class RemoteFilesTests: XCTestCase {
             "file_viewer_error_unauthorized",
             "file_viewer_error_image_decode",
             "file_viewer_error_load_failed",
+            "open_path_title",
+            "open_path_hint_unix",
+            "open_path_hint_win",
+            "open_path_base_cwd",
+            "open_path_open",
+            "open_path_opening",
+            "open_path_paste",
+            "open_path_clear",
         ]
         for key in requiredKeys {
             XCTAssertNotNil(AndroidStrings.zh[key], "Missing zh string key: \(key)")
             XCTAssertNotNil(AndroidStrings.en[key], "Missing en string key: \(key)")
+        }
+        XCTAssertEqual(AndroidStrings.zh["open_path_hint_win"], #"D:\project\out\report.html:42"#)
+        XCTAssertEqual(AndroidStrings.en["open_path_hint_win"], #"D:\project\out\report.html:42"#)
+    }
+
+    private func makeMockClient() -> RemoteFilesClient {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockRemoteFilesURLProtocol.self]
+        return RemoteFilesClient(session: URLSession(configuration: config))
+    }
+
+    func testUniffiManualFileNormalizationAndSoftWrapJoinRoundTrip() {
+        XCTAssertEqual(
+            joinSoftWrappedPathInput(raw: "/Users/hiro/very/long/\n  path/to/report.html"),
+            "/Users/hiro/very/long/path/to/report.html"
+        )
+        XCTAssertEqual(
+            joinSoftWrappedPathInput(raw: "│ D:\\online\\Octoterm\\ │\n│ docs\\protocol.md │"),
+            #"D:\online\Octoterm\docs\protocol.md"#
+        )
+
+        let linuxTargets = normalizeManualFileInput(
+            raw: "文件已保存到：/tmp/out/report.html:25。",
+            serverOs: "linux"
+        )
+        XCTAssertEqual(linuxTargets.count, 1)
+        XCTAssertEqual(linuxTargets.first?.rawPath, "/tmp/out/report.html")
+        XCTAssertEqual(linuxTargets.first?.lineStart, 25)
+        XCTAssertNil(linuxTargets.first?.lineEnd)
+
+        let winTargets = normalizeManualFileInput(
+            raw: #"Saved to D:\\online\\Octoterm\\docs\\a.md#L10-L20。"#,
+            serverOs: "windows"
+        )
+        XCTAssertEqual(winTargets.count, 1)
+        XCTAssertEqual(winTargets.first?.rawPath, #"D:\online\Octoterm\docs\a.md"#)
+        XCTAssertEqual(winTargets.first?.lineStart, 10)
+        XCTAssertEqual(winTargets.first?.lineEnd, 20)
+
+        let parensTargets = normalizeManualFileInput(
+            raw: "(见 /tmp/shot (1).png)",
+            serverOs: "linux"
+        )
+        XCTAssertEqual(parensTargets.first?.rawPath, "/tmp/shot (1).png")
+
+        let backtickRangeTargets = normalizeManualFileInput(
+            raw: "`/tmp/a.rs`:42-50。",
+            serverOs: "linux"
+        )
+        XCTAssertEqual(backtickRangeTargets.first?.rawPath, "/tmp/a.rs")
+        XCTAssertEqual(backtickRangeTargets.first?.lineStart, 42)
+        XCTAssertEqual(backtickRangeTargets.first?.lineEnd, 50)
+
+        let wsTargets = normalizeManualFileInput(
+            raw: "/tmp/report.html 已生成",
+            serverOs: "linux"
+        )
+        XCTAssertEqual(wsTargets.map(\.rawPath), ["/tmp/report.html 已生成", "/tmp/report.html"])
+
+        let winWsTargets = normalizeManualFileInput(
+            raw: #"C:\Program Files\App\out.png (240KB)"#,
+            serverOs: "windows"
+        )
+        XCTAssertEqual(
+            winWsTargets.map(\.rawPath),
+            [#"C:\Program Files\App\out.png (240KB)"#, #"C:\Program Files\App\out.png"#]
+        )
+    }
+
+    func testResolveManualOpenPathRejectsInvalidAndUnsafeInputsWithZeroNetworkRequests() async throws {
+        let requestCount = AtomicCounter()
+        MockRemoteFilesURLProtocol.setHandler { _ in
+            _ = requestCount.next()
+            return (200, ["Content-Type": "application/json"], Data("{}".utf8))
+        }
+
+        let client = makeMockClient()
+        let invalidCases: [(String, String)] = [
+            ("", "linux"),
+            ("   \n\t  ", "linux"),
+            ("https://evil.com/report.html", "linux"),
+            ("http://example.com/a.md", "windows"),
+            ("mailto:user@example.com", "linux"),
+            ("file://evil.com/tmp/a.txt", "linux"),
+            (#"\\host\share\secret.txt"#, "windows"),
+            ("//host/share/secret.txt", "linux"),
+        ]
+
+        for (rawInput, serverOs) in invalidCases {
+            do {
+                _ = try await client.resolveManualOpenPath(
+                    rawInput: rawInput,
+                    serverOs: serverOs,
+                    origin: "http://127.0.0.1:7683",
+                    token: "secret-tok",
+                    baseCwd: "/repo"
+                )
+                XCTFail("Expected invalid_path error for input: \(rawInput)")
+            } catch let err as RemoteFileError {
+                XCTAssertEqual(err, .badRequest(code: "invalid_path", message: nil), "for input: \(rawInput)")
+            }
+        }
+        XCTAssertEqual(requestCount.current, 0)
+    }
+
+    func testResolveManualOpenPathReturnsPrimaryRequestOnHttp200WithSingleRequest() async throws {
+        let requestedPaths = LockedRecorder<String>()
+        let requestedCwds = LockedRecorder<String>()
+        MockRemoteFilesURLProtocol.setHandler { req in
+            guard let url = req.url,
+                  let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+                return (400, ["Content-Type": "text/plain"], Data())
+            }
+            let query = Dictionary(
+                uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") }
+            )
+            requestedPaths.append(query["path"] ?? "")
+            requestedCwds.append(query["cwd"] ?? "")
+            return (
+                200,
+                ["Content-Type": "application/json"],
+                Data(#"{"path":"/Users/me/我的文档/方案 v2.md","name":"方案 v2.md","kind":"binary","mime":"application/octet-stream","size":512,"modified_at":1765160000,"previewable":false,"reason":"binary"}"#.utf8)
+            )
+        }
+
+        let client = makeMockClient()
+        let resolved = try await client.resolveManualOpenPath(
+            rawInput: "`我的文档/方案 v2.md`:12-30",
+            serverOs: "macos",
+            origin: "http://127.0.0.1:7683",
+            token: "secret-tok",
+            baseCwd: "/Users/me"
+        )
+
+        XCTAssertEqual(requestedPaths.values, ["我的文档/方案 v2.md"])
+        XCTAssertEqual(requestedCwds.values, ["/Users/me"])
+        XCTAssertEqual(
+            resolved,
+            FileViewerRequest(
+                rawPath: "我的文档/方案 v2.md",
+                baseCwd: "/Users/me",
+                baseFile: nil,
+                lineStart: 12,
+                lineEnd: 30
+            )
+        )
+    }
+
+    func testResolveManualOpenPathRetriesFallbackCandidateOnceOnStructuredNotFound() async throws {
+        let requestedPaths = LockedRecorder<String>()
+        MockRemoteFilesURLProtocol.setHandler { req in
+            guard let url = req.url,
+                  let comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+                return (400, ["Content-Type": "text/plain"], Data())
+            }
+            let query = Dictionary(
+                uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") }
+            )
+            let path = query["path"] ?? ""
+            requestedPaths.append(path)
+            if path == "/tmp/report.html 已生成" {
+                return (
+                    404,
+                    ["Content-Type": "application/json"],
+                    Data(#"{"error":"not_found","message":"missing primary"}"#.utf8)
+                )
+            }
+            return (
+                200,
+                ["Content-Type": "application/json"],
+                Data(#"{"path":"/tmp/report.html","name":"report.html","kind":"html","mime":"text/html","size":256,"modified_at":1765160000,"previewable":true,"reason":null}"#.utf8)
+            )
+        }
+
+        let client = makeMockClient()
+        let resolved = try await client.resolveManualOpenPath(
+            rawInput: "/tmp/report.html 已生成",
+            serverOs: "linux",
+            origin: "http://127.0.0.1:7683",
+            token: "secret-tok",
+            baseCwd: "/repo"
+        )
+
+        XCTAssertEqual(requestedPaths.values, ["/tmp/report.html 已生成", "/tmp/report.html"])
+        XCTAssertEqual(
+            resolved,
+            FileViewerRequest(
+                rawPath: "/tmp/report.html",
+                baseCwd: "/repo",
+                baseFile: nil,
+                lineStart: nil,
+                lineEnd: nil
+            )
+        )
+    }
+
+    func testResolveManualOpenPathDoubleFailurePreservesPrimaryNotFoundOrSpecificFallbackError() async throws {
+        // Case 1: Both primary and fallback return 404 not_found -> rethrow primary .notFound
+        let bothMissingCount = AtomicCounter()
+        MockRemoteFilesURLProtocol.setHandler { _ in
+            let n = bothMissingCount.next()
+            let msg = (n == 1) ? "primary missing" : "fallback missing"
+            return (
+                404,
+                ["Content-Type": "application/json"],
+                Data(#"{"error":"not_found","message":"\#(msg)"}"#.utf8)
+            )
+        }
+
+        let client = makeMockClient()
+        do {
+            _ = try await client.resolveManualOpenPath(
+                rawInput: "/tmp/report.html 已生成",
+                serverOs: "linux",
+                origin: "http://127.0.0.1:7683",
+                token: "tok"
+            )
+            XCTFail("Expected primary .notFound error")
+        } catch let err as RemoteFileError {
+            XCTAssertEqual(err, .notFound(message: "primary missing"))
+        }
+        XCTAssertEqual(bothMissingCount.current, 2)
+
+        // Case 2: Primary returns 404 not_found, fallback returns 400 is_directory -> throw specific fallback error
+        let dirFallbackCount = AtomicCounter()
+        MockRemoteFilesURLProtocol.setHandler { _ in
+            let n = dirFallbackCount.next()
+            if n == 1 {
+                return (
+                    404,
+                    ["Content-Type": "application/json"],
+                    Data(#"{"error":"not_found","message":"not found"}"#.utf8)
+                )
+            }
+            return (
+                400,
+                ["Content-Type": "application/json"],
+                Data(#"{"error":"is_directory","message":"target is a directory"}"#.utf8)
+            )
+        }
+
+        do {
+            _ = try await client.resolveManualOpenPath(
+                rawInput: "/tmp/out.dir 已生成",
+                serverOs: "linux",
+                origin: "http://127.0.0.1:7683",
+                token: "tok"
+            )
+            XCTFail("Expected .badRequest(code: is_directory)")
+        } catch let err as RemoteFileError {
+            XCTAssertEqual(err, .badRequest(code: "is_directory", message: "target is a directory"))
+        }
+        XCTAssertEqual(dirFallbackCount.current, 2)
+    }
+
+    func testResolveManualOpenPathDoesNotRetryFallbackOnUnsupportedServerOrForbidden() async throws {
+        // Non-JSON 404 -> .unsupportedServer (must NOT retry candidates[1])
+        let legacyCount = AtomicCounter()
+        MockRemoteFilesURLProtocol.setHandler { _ in
+            _ = legacyCount.next()
+            return (
+                404,
+                ["Content-Type": "text/html; charset=utf-8"],
+                Data("<!doctype html><html><body>SPA</body></html>".utf8)
+            )
+        }
+
+        let client = makeMockClient()
+        do {
+            _ = try await client.resolveManualOpenPath(
+                rawInput: "/tmp/report.html 已生成",
+                serverOs: "linux",
+                origin: "http://127.0.0.1:7683",
+                token: "tok"
+            )
+            XCTFail("Expected .unsupportedServer")
+        } catch let err as RemoteFileError {
+            XCTAssertEqual(err, .unsupportedServer)
+        }
+        XCTAssertEqual(legacyCount.current, 1)
+
+        // HTTP 403 outside_allowed_roots -> .forbidden (must NOT retry candidates[1])
+        let forbiddenCount = AtomicCounter()
+        MockRemoteFilesURLProtocol.setHandler { _ in
+            _ = forbiddenCount.next()
+            return (
+                403,
+                ["Content-Type": "application/json"],
+                Data(#"{"error":"outside_allowed_roots","message":"blocked"}"#.utf8)
+            )
+        }
+
+        do {
+            _ = try await client.resolveManualOpenPath(
+                rawInput: "/tmp/report.html 已生成",
+                serverOs: "linux",
+                origin: "http://127.0.0.1:7683",
+                token: "tok"
+            )
+            XCTFail("Expected .forbidden")
+        } catch let err as RemoteFileError {
+            XCTAssertEqual(err, .forbidden(code: "outside_allowed_roots", message: "blocked"))
+        }
+        XCTAssertEqual(forbiddenCount.current, 1)
+
+        // Pre-cancelled Task -> CancellationError with 0 requests
+        let cancelledCount = AtomicCounter()
+        MockRemoteFilesURLProtocol.setHandler { _ in
+            _ = cancelledCount.next()
+            return (200, ["Content-Type": "application/json"], Data("{}".utf8))
+        }
+        let preCancelledTask = Task<FileViewerRequest, Error> {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await client.resolveManualOpenPath(
+                rawInput: "/tmp/report.html",
+                serverOs: "linux",
+                origin: "http://127.0.0.1:7683",
+                token: "tok"
+            )
+        }
+        do {
+            _ = try await preCancelledTask.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertEqual(cancelledCount.current, 0)
+    }
+
+    func testOpenPathFieldNormalizationSubmitRevisionAndErrorLocalization() {
+        // Viewport selection prefill filter: non-blank and count <= maxChars (default 2048)
+        XCTAssertNil(RemoteFiles.sanitizeViewportSelection(nil))
+        XCTAssertNil(RemoteFiles.sanitizeViewportSelection(""))
+        XCTAssertNil(RemoteFiles.sanitizeViewportSelection("   \n\t "))
+        let exact2048 = "/" + String(repeating: "a", count: 2047)
+        XCTAssertEqual(exact2048.count, 2048)
+        XCTAssertEqual(RemoteFiles.sanitizeViewportSelection(exact2048), exact2048)
+        let over2048 = "/" + String(repeating: "a", count: 2048)
+        XCTAssertEqual(over2048.count, 2049)
+        XCTAssertNil(RemoteFiles.sanitizeViewportSelection(over2048))
+        XCTAssertNil(RemoteFiles.sanitizeViewportSelection("/tmp/a.md", maxChars: 0))
+
+        let term = AlacrittyTerm(cols: 20, rows: 3)
+        term.write(Data("/tmp/very/long/\r\npath/report.html".utf8))
+        let copied = RemoteFiles.sanitizeViewportSelection(
+            term.copyViewport(TermSelection(x0: 0, y0: 0, x1: 19, y1: 1))
+        )
+        XCTAssertEqual(copied.map { joinSoftWrappedPathInput(raw: $0) }, "/tmp/very/long/path/report.html")
+
+        // Single-line typing preserves trailing/middle spaces, while LF/CR/CRLF normalizes soft wraps
+        XCTAssertEqual(RemoteFiles.normalizeOpenPathFieldInput("/Users/me/方案 "), "/Users/me/方案 ")
+        XCTAssertEqual(RemoteFiles.normalizeOpenPathFieldInput("/Users/me/方案 v2.md"), "/Users/me/方案 v2.md")
+        XCTAssertEqual(
+            RemoteFiles.normalizeOpenPathFieldInput("/Users/me/very/long/\n  report.html"),
+            "/Users/me/very/long/report.html"
+        )
+        XCTAssertEqual(
+            RemoteFiles.normalizeOpenPathFieldInput("/Users/me/very/long/\r\n  report.html"),
+            "/Users/me/very/long/report.html"
+        )
+        XCTAssertEqual(
+            RemoteFiles.normalizeOpenPathFieldInput("/Users/me/very/long/\r  report.html"),
+            "/Users/me/very/long/report.html"
+        )
+
+        // Monotonic revision invalidates in-flight submit when text is edited/pasted/cleared
+        var state = OpenPathSubmitState()
+        XCTAssertFalse(state.submitting)
+        XCTAssertNil(state.error)
+
+        let rev1 = state.beginSubmit()
+        XCTAssertTrue(state.submitting)
+        XCTAssertNil(state.error)
+
+        // User edits text while rev1 is in flight -> submitting=false, error=nil, revision increments
+        state.onTextEdited()
+        XCTAssertFalse(state.submitting)
+        XCTAssertNil(state.error)
+        XCTAssertNotEqual(state.revision, rev1)
+
+        // Stale completion or error from rev1 must be ignored
+        XCTAssertFalse(state.finishSuccess(for: rev1))
+        state.finishError(.notFound(message: "stale"), for: rev1)
+        XCTAssertFalse(state.submitting)
+        XCTAssertNil(state.error)
+
+        // Fresh submit rev2 records error and clears on next edit
+        let rev2 = state.beginSubmit()
+        state.finishError(.badRequest(code: "is_directory", message: nil), for: rev2)
+        XCTAssertFalse(state.submitting)
+        XCTAssertEqual(state.error, .badRequest(code: "is_directory", message: nil))
+
+        state.onTextEdited()
+        XCTAssertNil(state.error)
+
+        // Fresh submit rev3 completes cleanly once
+        let rev3 = state.beginSubmit()
+        XCTAssertTrue(state.finishSuccess(for: rev3))
+        XCTAssertFalse(state.submitting)
+        XCTAssertFalse(state.finishSuccess(for: rev3))
+
+        // Error localization maps every error variant to a non-empty localized message (never raw key)
+        let errors: [RemoteFileError] = [
+            .unsupportedServer,
+            .unauthorized(message: nil),
+            .notFound(message: nil),
+            .forbidden(code: "disabled", message: nil),
+            .forbidden(code: "outside_allowed_roots", message: nil),
+            .forbidden(code: "permission_denied", message: nil),
+            .forbidden(code: nil, message: nil),
+            .tooLarge(limit: 2_097_152, message: nil),
+            .tooLarge(limit: nil, message: nil),
+            .binary(message: nil),
+            .badRequest(code: "is_directory", message: nil),
+            .badRequest(code: "not_a_file", message: nil),
+            .badRequest(code: "remote_host_rejected", message: nil),
+            .badRequest(code: "missing_base_dir", message: nil),
+            .badRequest(code: "invalid_path", message: nil),
+            .network(message: "timeout"),
+            .other(status: 500, code: nil, message: nil),
+        ]
+        for err in errors {
+            let msg = RemoteFiles.localizedErrorMessage(err)
+            XCTAssertFalse(msg.isEmpty)
+            XCTAssertFalse(msg.hasPrefix("file_viewer_error_"), "Unresolved i18n key: \(msg)")
         }
     }
 }

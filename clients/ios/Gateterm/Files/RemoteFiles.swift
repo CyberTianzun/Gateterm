@@ -421,6 +421,39 @@ func buildSvgSandboxHtml(svgData: Data, backgroundHex: String = "#111111") -> St
         + "</body></html>"
 }
 
+struct OpenPathSubmitState: Equatable, Sendable {
+    private(set) var submitting = false
+    private(set) var error: RemoteFileError?
+    private(set) var revision: UInt64 = 0
+
+    mutating func onTextEdited() {
+        revision &+= 1
+        submitting = false
+        error = nil
+    }
+
+    mutating func beginSubmit() -> UInt64 {
+        revision &+= 1
+        submitting = true
+        error = nil
+        return revision
+    }
+
+    mutating func finishSuccess(for submitRevision: UInt64) -> Bool {
+        guard submitting, revision == submitRevision else { return false }
+        revision &+= 1
+        submitting = false
+        error = nil
+        return true
+    }
+
+    mutating func finishError(_ err: RemoteFileError, for submitRevision: UInt64) {
+        guard submitting, revision == submitRevision else { return }
+        submitting = false
+        error = err
+    }
+}
+
 enum RemoteFiles {
     static func isSvgMime(_ mime: String?) -> Bool {
         let lower = mime?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
@@ -544,6 +577,61 @@ enum RemoteFiles {
         return nil
     }
 
+    /// Filters terminal viewport selection text for Open Path prefill (non-blank and `count <= maxChars`).
+    static func sanitizeViewportSelection(_ raw: String?, maxChars: Int = 2048) -> String? {
+        guard maxChars > 0,
+              let raw,
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              raw.count <= maxChars else {
+            return nil
+        }
+        return raw
+    }
+
+    /// Normalizes pasted multi-line soft-wrapped path text while leaving single-line typing
+    /// (including spaces and IME composition) untouched.
+    static func normalizeOpenPathFieldInput(_ raw: String) -> String {
+        guard raw.utf8.contains(where: { $0 == 0x0A || $0 == 0x0D }) else {
+            return raw
+        }
+        return joinSoftWrappedPathInput(raw: raw)
+    }
+
+    static func localizedErrorMessage(_ error: RemoteFileError) -> String {
+        switch error {
+        case .unsupportedServer:
+            return L.t("file_viewer_error_unsupported_server")
+        case .unauthorized:
+            return L.t("file_viewer_error_unauthorized")
+        case .notFound:
+            return L.t("file_viewer_error_not_found")
+        case let .forbidden(code, _):
+            switch code {
+            case "disabled": return L.t("file_viewer_error_disabled")
+            case "outside_allowed_roots": return L.t("file_viewer_error_outside_roots")
+            case "permission_denied": return L.t("file_viewer_error_permission_denied")
+            default: return L.t("file_viewer_error_forbidden")
+            }
+        case let .tooLarge(limit, _):
+            if let limit, limit > 0 {
+                return L.t("file_viewer_error_too_large_limit", formatByteSize(limit))
+            }
+            return L.t("file_viewer_error_too_large")
+        case .binary:
+            return L.t("file_viewer_error_binary")
+        case let .badRequest(code, _):
+            switch code {
+            case "is_directory": return L.t("file_viewer_error_is_directory")
+            case "not_a_file": return L.t("file_viewer_error_not_a_file")
+            case "remote_host_rejected": return L.t("file_viewer_error_remote_host")
+            case "missing_base_dir": return L.t("file_viewer_error_missing_base_dir")
+            default: return L.t("file_viewer_error_invalid_path")
+            }
+        case .network, .other:
+            return L.t("file_viewer_error_load_failed")
+        }
+    }
+
     private static func hexVal(_ byte: UInt8) -> UInt8? {
         switch byte {
         case 0x30...0x39: byte - 0x30
@@ -568,6 +656,44 @@ final class RemoteFilesClient: Sendable {
 
     init(session: URLSession = RemoteFilesClient.defaultSession) {
         self.session = session
+    }
+
+    func resolveManualOpenPath(
+        rawInput: String,
+        serverOs: String,
+        origin: String,
+        token: String,
+        baseCwd: String? = nil
+    ) async throws -> FileViewerRequest {
+        try Task.checkCancellation()
+        let candidates = normalizeManualFileInput(raw: rawInput, serverOs: serverOs)
+        guard !candidates.isEmpty else {
+            throw RemoteFileError.badRequest(code: "invalid_path", message: nil)
+        }
+
+        let primaryRequest = makeManualRequest(target: candidates[0], baseCwd: baseCwd)
+        try Task.checkCancellation()
+        do {
+            _ = try await fetchMeta(origin: origin, token: token, request: primaryRequest)
+            try Task.checkCancellation()
+            return primaryRequest
+        } catch let primaryErr as RemoteFileError {
+            guard case .notFound = primaryErr, candidates.count > 1 else {
+                throw primaryErr
+            }
+            try Task.checkCancellation()
+            let fallbackRequest = makeManualRequest(target: candidates[1], baseCwd: baseCwd)
+            do {
+                _ = try await fetchMeta(origin: origin, token: token, request: fallbackRequest)
+                try Task.checkCancellation()
+                return fallbackRequest
+            } catch let fallbackErr as RemoteFileError {
+                if case .notFound = fallbackErr {
+                    throw primaryErr
+                }
+                throw fallbackErr
+            }
+        }
     }
 
     func fetchMeta(origin: String, token: String, request: FileViewerRequest) async throws -> RemoteFileMeta {
@@ -624,6 +750,16 @@ final class RemoteFilesClient: Sendable {
             throw RemoteFileError.unsupportedServer
         }
         return try parsePreviewJson(response.data)
+    }
+
+    private func makeManualRequest(target: FfiFileLinkTarget, baseCwd: String?) -> FileViewerRequest {
+        FileViewerRequest(
+            rawPath: target.rawPath,
+            baseCwd: baseCwd,
+            baseFile: nil,
+            lineStart: target.lineStart.map { Int($0) },
+            lineEnd: target.lineEnd.map { Int($0) }
+        )
     }
 
     private func queryItems(for request: FileViewerRequest) -> [(String, String)] {

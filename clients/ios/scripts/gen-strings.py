@@ -18,7 +18,7 @@ def load(path):
     out = {}
     for node in ET.parse(path).getroot().findall("string"):
         text = "".join(node.itertext())
-        text = text.replace("\\'", "'").replace('\\"', '"').replace("\\n", "\n")
+        text = re.sub(r"\\([\\'\"n])", lambda m: "\n" if m.group(1) == "n" else m.group(1), text)
         # Android positional `%1$s` -> Foundation `%1$@` (Swift Strings are objects).
         text = re.sub(r"%(\d+\$)?s", lambda m: "%" + (m.group(1) or "") + "@", text)
         out[node.get("name")] = text
