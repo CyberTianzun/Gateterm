@@ -6,6 +6,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import uniffi.gateterm_cloud_ffi.FfiFileLinkTarget
+import uniffi.gateterm_cloud_ffi.normalizeManualFileInput
 import uniffi.gateterm_cloud_ffi.parseFileLinkTarget
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
@@ -444,6 +446,45 @@ object RemoteFiles {
 class RemoteFilesClient(
     private val http: OkHttpClient = defaultHttpClient,
 ) {
+    fun resolveManualOpenPath(
+        rawInput: String,
+        serverOs: String,
+        origin: String,
+        token: String,
+        baseCwd: String? = null,
+    ): FileViewerRequest {
+        val candidates = normalizeManualFileInput(rawInput, serverOs)
+        if (candidates.isEmpty()) {
+            throw FileViewerError.BadRequest(code = "invalid_path")
+        }
+        val cleanBaseCwd = baseCwd?.takeIf { it.isNotBlank() }
+
+        fun toRequest(target: FfiFileLinkTarget): FileViewerRequest = FileViewerRequest(
+            rawPath = target.rawPath,
+            baseCwd = cleanBaseCwd,
+            baseFile = null,
+            lineStart = target.lineStart?.toInt(),
+            lineEnd = target.lineEnd?.toInt(),
+        )
+
+        val primaryRequest = toRequest(candidates[0])
+        return try {
+            fetchMeta(origin, token, primaryRequest)
+            primaryRequest
+        } catch (primaryErr: FileViewerError.NotFound) {
+            if (candidates.size <= 1) {
+                throw primaryErr
+            }
+            val fallbackRequest = toRequest(candidates[1])
+            try {
+                fetchMeta(origin, token, fallbackRequest)
+                fallbackRequest
+            } catch (_: FileViewerError.NotFound) {
+                throw primaryErr
+            }
+        }
+    }
+
     fun fetchMeta(origin: String, token: String, request: FileViewerRequest): FileMeta {
         val url = buildQueryUrl(origin, "/api/files/meta", request)
             ?: throw FileViewerError.BadRequest("invalid_path", "Invalid server URL")

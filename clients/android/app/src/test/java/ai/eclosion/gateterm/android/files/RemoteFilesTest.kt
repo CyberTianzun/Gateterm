@@ -2,6 +2,9 @@ package ai.eclosion.gateterm.android.files
 
 import ai.eclosion.gateterm.android.term.TerminalHyperlinkAction
 import ai.eclosion.gateterm.android.term.TerminalView
+import ai.eclosion.gateterm.android.ui.files.OpenPathUiState
+import ai.eclosion.gateterm.android.ui.files.normalizeOpenPathFieldText
+import ai.eclosion.gateterm.android.ui.files.prefillTerminalSelection
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
@@ -12,6 +15,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.gateterm_cloud_ffi.joinSoftWrappedPathInput
+import uniffi.gateterm_cloud_ffi.normalizeManualFileInput
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicInteger
@@ -493,5 +498,391 @@ class RemoteFilesTest {
             e
         }
         assertEquals(FileViewerError.UnsupportedServer, legacyErr)
+    }
+
+    @Test
+    fun uniffiManualFileNormalizationAndSoftWrapJoinWorkForWindowsLinuxAndTuiLines() {
+        assertEquals(
+            "/Users/hiro/very/long/path/to/report.html",
+            joinSoftWrappedPathInput("/Users/hiro/very/long/\n  path/to/report.html"),
+        )
+        assertEquals(
+            "D:\\online\\Octoterm\\docs\\protocol.md",
+            joinSoftWrappedPathInput("│ D:\\online\\Octoterm\\ │\n│ docs\\protocol.md │"),
+        )
+
+        val linuxTargets = normalizeManualFileInput("文件已保存到：/tmp/out/report.html:25。", "linux")
+        assertEquals(1, linuxTargets.size)
+        assertEquals("/tmp/out/report.html", linuxTargets[0].rawPath)
+        assertEquals(25u, linuxTargets[0].lineStart)
+        assertNull(linuxTargets[0].lineEnd)
+
+        val winTargets = normalizeManualFileInput(
+            "Saved to D:\\\\online\\\\Octoterm\\\\docs\\\\a.md#L10-L20。",
+            "windows",
+        )
+        assertEquals(1, winTargets.size)
+        assertEquals("D:\\online\\Octoterm\\docs\\a.md", winTargets[0].rawPath)
+        assertEquals(10u, winTargets[0].lineStart)
+        assertEquals(20u, winTargets[0].lineEnd)
+
+        val parensTargets = normalizeManualFileInput("(见 /tmp/shot (1).png)", "linux")
+        assertTrue(parensTargets.isNotEmpty())
+        assertEquals("/tmp/shot (1).png", parensTargets[0].rawPath)
+
+        val wsTargets = normalizeManualFileInput("/tmp/report.html 已生成", "linux")
+        assertEquals(2, wsTargets.size)
+        assertEquals("/tmp/report.html 已生成", wsTargets[0].rawPath)
+        assertEquals("/tmp/report.html", wsTargets[1].rawPath)
+    }
+
+    @Test
+    fun resolveManualOpenPathRejectsInvalidAndUnsafeInputsWithoutNetworkCalls() {
+        val requestCount = AtomicInteger(0)
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                requestCount.incrementAndGet()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body("{}".toResponseBody("application/json".toMediaType()))
+                    .build()
+            }
+            .build()
+        val client = RemoteFilesClient(mockHttp)
+        val origin = "http://127.0.0.1:7683"
+
+        val invalidCases = listOf(
+            "" to "linux",
+            "   \n\t  " to "linux",
+            "https://evil.com/report.html" to "linux",
+            "http://example.com/a.md" to "windows",
+            "mailto:user@example.com" to "linux",
+            "file://evil.com/tmp/a.txt" to "linux",
+            """\\host\share\secret.txt""" to "windows",
+            "//host/share/secret.txt" to "linux",
+        )
+
+        for ((rawInput, serverOs) in invalidCases) {
+            val err = try {
+                client.resolveManualOpenPath(
+                    rawInput = rawInput,
+                    serverOs = serverOs,
+                    origin = origin,
+                    token = "tok",
+                    baseCwd = "/repo",
+                )
+                null
+            } catch (e: FileViewerError) {
+                e
+            }
+            assertTrue("expected BadRequest for '$rawInput', got $err", err is FileViewerError.BadRequest)
+            assertEquals("invalid_path", (err as FileViewerError.BadRequest).code)
+        }
+        assertEquals(0, requestCount.get())
+    }
+
+    @Test
+    fun resolveManualOpenPathReturnsPrimaryRequestOnMeta200WithSingleRequest() {
+        val requestedPaths = mutableListOf<String>()
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.queryParameter("path").orEmpty()
+                requestedPaths += path
+                assertEquals("/Users/me", req.url.queryParameter("cwd"))
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(
+                        """{"path":"/Users/me/我的文档/方案 v2.md","name":"方案 v2.md","kind":"markdown","mime":"text/markdown","size":512,"modified_at":1765160000,"previewable":true,"reason":null}"""
+                            .toResponseBody("application/json".toMediaType()),
+                    )
+                    .build()
+            }
+            .build()
+
+        val client = RemoteFilesClient(mockHttp)
+        val resolved = client.resolveManualOpenPath(
+            rawInput = "`我的文档/方案 v2.md`:12-30",
+            serverOs = "macos",
+            origin = "http://127.0.0.1:7683",
+            token = "secret-tok",
+            baseCwd = "/Users/me",
+        )
+
+        assertEquals(listOf("我的文档/方案 v2.md"), requestedPaths)
+        assertEquals(
+            FileViewerRequest(
+                rawPath = "我的文档/方案 v2.md",
+                baseCwd = "/Users/me",
+                baseFile = null,
+                lineStart = 12,
+                lineEnd = 30,
+            ),
+            resolved,
+        )
+    }
+
+    @Test
+    fun resolveManualOpenPathRetriesFallbackCandidateOnceOnStructuredNotFound() {
+        val requestedPaths = mutableListOf<String>()
+        val mockHttp = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val path = req.url.queryParameter("path").orEmpty()
+                requestedPaths += path
+                if (path == "/tmp/report.html 已生成") {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(404)
+                        .message("Not Found")
+                        .body(
+                            """{"error":"not_found","message":"missing primary"}"""
+                                .toResponseBody("application/json".toMediaType()),
+                        )
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            """{"path":"/tmp/report.html","name":"report.html","kind":"html","mime":"text/html","size":256,"modified_at":1765160000,"previewable":true,"reason":null}"""
+                                .toResponseBody("application/json".toMediaType()),
+                        )
+                        .build()
+                }
+            }
+            .build()
+
+        val client = RemoteFilesClient(mockHttp)
+        val resolved = client.resolveManualOpenPath(
+            rawInput = "/tmp/report.html 已生成",
+            serverOs = "linux",
+            origin = "http://127.0.0.1:7683",
+            token = "secret-tok",
+            baseCwd = "/repo",
+        )
+
+        assertEquals(listOf("/tmp/report.html 已生成", "/tmp/report.html"), requestedPaths)
+        assertEquals(
+            FileViewerRequest(
+                rawPath = "/tmp/report.html",
+                baseCwd = "/repo",
+                baseFile = null,
+                lineStart = null,
+                lineEnd = null,
+            ),
+            resolved,
+        )
+    }
+
+    @Test
+    fun resolveManualOpenPathDoubleFailurePreservesPrimaryNotFoundOrSpecificFallbackError() {
+        // Case 1: Both primary and fallback return 404 not_found -> rethrow primary NotFound
+        val bothMissingRequests = AtomicInteger(0)
+        val bothMissingClient = RemoteFilesClient(
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val count = bothMissingRequests.incrementAndGet()
+                    val msg = if (count == 1) "primary missing" else "fallback missing"
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(404)
+                        .message("Not Found")
+                        .body("""{"error":"not_found","message":"$msg"}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build(),
+        )
+
+        val err1 = try {
+            bothMissingClient.resolveManualOpenPath(
+                rawInput = "/tmp/report.html 已生成",
+                serverOs = "linux",
+                origin = "http://127.0.0.1:7683",
+                token = "tok",
+            )
+            null
+        } catch (e: FileViewerError) {
+            e
+        }
+        assertEquals(2, bothMissingRequests.get())
+        assertTrue(err1 is FileViewerError.NotFound)
+        assertEquals("primary missing", err1?.message)
+
+        // Case 2: Primary returns 404 not_found, fallback returns 400 is_directory -> throw specific fallback error
+        val dirFallbackRequests = AtomicInteger(0)
+        val dirFallbackClient = RemoteFilesClient(
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val req = chain.request()
+                    val count = dirFallbackRequests.incrementAndGet()
+                    if (count == 1) {
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(404)
+                            .message("Not Found")
+                            .body("""{"error":"not_found","message":"not found"}""".toResponseBody("application/json".toMediaType()))
+                            .build()
+                    } else {
+                        Response.Builder()
+                            .request(req)
+                            .protocol(Protocol.HTTP_1_1)
+                            .code(400)
+                            .message("Bad Request")
+                            .body("""{"error":"is_directory","message":"target is a directory"}""".toResponseBody("application/json".toMediaType()))
+                            .build()
+                    }
+                }
+                .build(),
+        )
+
+        val err2 = try {
+            dirFallbackClient.resolveManualOpenPath(
+                rawInput = "/tmp/out.dir 已生成",
+                serverOs = "linux",
+                origin = "http://127.0.0.1:7683",
+                token = "tok",
+            )
+            null
+        } catch (e: FileViewerError) {
+            e
+        }
+        assertEquals(2, dirFallbackRequests.get())
+        assertTrue(err2 is FileViewerError.BadRequest)
+        assertEquals("is_directory", (err2 as FileViewerError.BadRequest).code)
+    }
+
+    @Test
+    fun resolveManualOpenPathDoesNotRetryFallbackOnUnsupportedServerOrForbidden() {
+        // Non-JSON 404 -> UnsupportedServer (must NOT retry candidates[1])
+        val legacyCount = AtomicInteger(0)
+        val legacyClient = RemoteFilesClient(
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    legacyCount.incrementAndGet()
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(404)
+                        .message("Not Found")
+                        .body("<!doctype html><html>SPA</html>".toResponseBody("text/html".toMediaType()))
+                        .build()
+                }
+                .build(),
+        )
+
+        val legacyErr = try {
+            legacyClient.resolveManualOpenPath(
+                rawInput = "/tmp/report.html 已生成",
+                serverOs = "linux",
+                origin = "http://127.0.0.1:7683",
+                token = "tok",
+            )
+            null
+        } catch (e: FileViewerError) {
+            e
+        }
+        assertEquals(FileViewerError.UnsupportedServer, legacyErr)
+        assertEquals(1, legacyCount.get())
+
+        // 403 outside_allowed_roots -> Forbidden (must NOT retry candidates[1])
+        val forbiddenCount = AtomicInteger(0)
+        val forbiddenClient = RemoteFilesClient(
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    forbiddenCount.incrementAndGet()
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(403)
+                        .message("Forbidden")
+                        .body(
+                            """{"error":"outside_allowed_roots","message":"blocked"}"""
+                                .toResponseBody("application/json".toMediaType()),
+                        )
+                        .build()
+                }
+                .build(),
+        )
+
+        val forbiddenErr = try {
+            forbiddenClient.resolveManualOpenPath(
+                rawInput = "/tmp/report.html 已生成",
+                serverOs = "linux",
+                origin = "http://127.0.0.1:7683",
+                token = "tok",
+            )
+            null
+        } catch (e: FileViewerError) {
+            e
+        }
+        assertTrue(forbiddenErr is FileViewerError.Forbidden)
+        assertEquals("outside_allowed_roots", (forbiddenErr as FileViewerError.Forbidden).code)
+        assertEquals(1, forbiddenCount.get())
+    }
+
+    @Test
+    fun openPathSelectionPrefillFieldNormalizationAndInFlightEditStateBehaveDeterministically() {
+        // 1..=2048 selection prefill rule + soft-wrap join
+        assertEquals("", prefillTerminalSelection(null))
+        assertEquals("", prefillTerminalSelection(""))
+        assertEquals(
+            "/tmp/very/long/path/report.html",
+            prefillTerminalSelection("/tmp/very/long/\n  path/report.html"),
+        )
+        val exact2048 = "/" + "a".repeat(2047)
+        assertEquals(2048, exact2048.length)
+        assertEquals(exact2048, prefillTerminalSelection(exact2048))
+        val over2048 = "/" + "a".repeat(2048)
+        assertEquals(2049, over2048.length)
+        assertEquals("", prefillTerminalSelection(over2048))
+
+        // Typing spaces in a single-line path preserves trailing space while typing,
+        // whereas multi-line paste containing \n or \r normalizes via joinSoftWrappedPathInput.
+        assertEquals("/Users/me/方案 ", normalizeOpenPathFieldText("/Users/me/方案 "))
+        assertEquals(
+            "/Users/me/very/long/report.html",
+            normalizeOpenPathFieldText("/Users/me/very/long/\r\n  report.html"),
+        )
+
+        // In-flight edit cancels/invalidates stale submit, resets submitting=false and error=null
+        var state = OpenPathUiState()
+        val (submitting1, epoch1) = state.beginSubmit()
+        state = submitting1
+        assertTrue(state.submitting)
+        assertNull(state.error)
+
+        // User edits text while epoch1 is in flight -> submitting resets to false, error cleared
+        state = state.onTextEdited()
+        assertFalse(state.submitting)
+        assertNull(state.error)
+
+        // Stale error or success from epoch1 cannot overwrite state
+        assertNull(state.onSubmitSuccess(epoch1))
+        state = state.onSubmitError(epoch1, FileViewerError.NotFound("stale"))
+        assertFalse(state.submitting)
+        assertNull(state.error)
+
+        // Fresh submit epoch2 records error and clears on next edit
+        val (submitting2, epoch2) = state.beginSubmit()
+        state = submitting2
+        state = state.onSubmitError(epoch2, FileViewerError.NotFound("missing"))
+        assertFalse(state.submitting)
+        assertTrue(state.error is FileViewerError.NotFound)
+
+        state = state.onTextEdited()
+        assertNull(state.error)
     }
 }

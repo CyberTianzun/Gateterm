@@ -48,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -103,6 +104,9 @@ import ai.eclosion.gateterm.android.ui.components.AgentBrandIcon
 import ai.eclosion.gateterm.android.ui.components.AppBarTitle
 import ai.eclosion.gateterm.android.ui.connections.ChatUiState
 import ai.eclosion.gateterm.android.ui.files.FileViewerSheet
+import ai.eclosion.gateterm.android.ui.files.OpenFilePathIcon
+import ai.eclosion.gateterm.android.ui.files.OpenPathDialog
+import ai.eclosion.gateterm.android.ui.files.prefillTerminalSelection
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.pow
@@ -167,6 +171,9 @@ fun TerminalScreen(
     var topMenuExpanded by remember(activeId) { mutableStateOf(false) }
     var chatUserOnly by remember(activeId, chatOpen) { mutableStateOf(false) }
     var activeFileRequest by remember(activeId) { mutableStateOf<FileViewerRequest?>(null) }
+    var openPathDialogVisible by remember(activeId) { mutableStateOf(false) }
+    var openPathInitialText by remember(activeId) { mutableStateOf("") }
+    var openPathDialogNonce by remember(activeId) { mutableIntStateOf(0) }
     var actionMenuOpen by remember(activeId) { mutableStateOf(false) }
     var menuAnchorCell by remember(activeId) { mutableStateOf<Pair<Int, Int>?>(null) }
     var menuSize by remember { mutableStateOf(IntSize.Zero) }
@@ -283,6 +290,28 @@ fun TerminalScreen(
             context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(it, 0)
         }
         activeFileRequest = req
+    }
+    fun openManualPathDialog(initialText: String = "") {
+        if (!canFetchRemoteFiles) return
+        stopInertia()
+        dismissSelectionMenu()
+        releaseKeyboard()
+        termView?.windowToken?.let {
+            context.getSystemService(InputMethodManager::class.java)?.hideSoftInputFromWindow(it, 0)
+        }
+        openPathInitialText = initialText
+        openPathDialogNonce++
+        openPathDialogVisible = true
+    }
+    fun currentTerminalSelectionPrefill(): String {
+        val sel = selection ?: return ""
+        val raw = term.copyViewport(sel.x0, sel.y0, sel.x1, sel.y1)
+        return prefillTerminalSelection(raw)
+    }
+    LaunchedEffect(canFetchRemoteFiles) {
+        if (!canFetchRemoteFiles) {
+            openPathDialogVisible = false
+        }
     }
     fun toggleChat() {
         if (!chatOpen) {
@@ -419,6 +448,8 @@ fun TerminalScreen(
                         agentId = agentId,
                         chatOpen = true,
                         chatAvailable = chatAvailable,
+                        canOpenPath = canFetchRemoteFiles,
+                        onOpenPathDialog = { openManualPathDialog("") },
                         userOnly = chatUserOnly,
                         onToggleUserOnly = { chatUserOnly = !chatUserOnly },
                         onBack = { releaseKeyboard(); onBack() },
@@ -833,6 +864,7 @@ fun TerminalScreen(
                             val hasLink = term.hyperlinkAt(linkCell.first, linkCell.second) != null
                             val canPaste = !reconnecting && clipboardHasText(context)
                             val canCopy = selection != null
+                            val canPreviewPath = canCopy && canFetchRemoteFiles
                             if (canCopy || canPaste || canSelectLine || hasLink) {
                                 val (ox, oy) = TermGeometry.origin(
                                     viewport.width.toFloat(),
@@ -857,12 +889,16 @@ fun TerminalScreen(
                                 )
                                 SelectionActionMenu(
                                     canCopy = canCopy,
+                                    canPreviewPath = canPreviewPath,
                                     canPaste = canPaste,
                                     canSelectLine = canSelectLine,
                                     hasLink = hasLink,
                                     onCopy = {
                                         dismissSelectionMenu()
                                         onCopy()
+                                    },
+                                    onPreviewPath = {
+                                        openManualPathDialog(currentTerminalSelectionPrefill())
                                     },
                                     onPaste = {
                                         dismissSelectionMenu()
@@ -914,6 +950,11 @@ fun TerminalScreen(
                             agentId = agentId,
                             chatOpen = false,
                             chatAvailable = chatAvailable,
+                            canOpenPath = canFetchRemoteFiles,
+                            onOpenPathDialog = {
+                                topMenuExpanded = false
+                                openManualPathDialog(currentTerminalSelectionPrefill())
+                            },
                             touchMode = touchMode,
                             selectionAvailable = selection != null,
                             inputEnabled = !reconnecting,
@@ -972,6 +1013,24 @@ fun TerminalScreen(
         }
     }
 
+    if (openPathDialogVisible && canFetchRemoteFiles) {
+        val activeBaseCwd = if (chatOpen) (chatCwd ?: sessionCwd) else sessionCwd
+        key(openPathDialogNonce) {
+            OpenPathDialog(
+                initialText = openPathInitialText,
+                serverOs = serverOs,
+                origin = origin,
+                token = token,
+                baseCwd = activeBaseCwd,
+                onDismiss = { openPathDialogVisible = false },
+                onResolved = { resolvedReq ->
+                    openPathDialogVisible = false
+                    openFileViewer(resolvedReq)
+                },
+            )
+        }
+    }
+
     val fileRequest = activeFileRequest
     if (fileRequest != null && canFetchRemoteFiles) {
         FileViewerSheet(
@@ -987,10 +1046,12 @@ fun TerminalScreen(
 @Composable
 private fun SelectionActionMenu(
     canCopy: Boolean,
+    canPreviewPath: Boolean,
     canPaste: Boolean,
     canSelectLine: Boolean,
     hasLink: Boolean,
     onCopy: () -> Unit,
+    onPreviewPath: () -> Unit,
     onPaste: () -> Unit,
     onSelectLine: () -> Unit,
     onOpenLink: () -> Unit,
@@ -1013,6 +1074,11 @@ private fun SelectionActionMenu(
             if (canCopy) {
                 TextButton(onClick = onCopy, contentPadding = btnPadding) {
                     Text(stringResource(R.string.term_copy))
+                }
+            }
+            if (canPreviewPath) {
+                TextButton(onClick = onPreviewPath, contentPadding = btnPadding) {
+                    Text(stringResource(R.string.term_preview_path))
                 }
             }
             if (canPaste) {
@@ -1049,6 +1115,8 @@ private fun TerminalTopBar(
     chatAvailable: Boolean,
     onBack: () -> Unit,
     onToggleChat: () -> Unit,
+    canOpenPath: Boolean = false,
+    onOpenPathDialog: () -> Unit = {},
     userOnly: Boolean = false,
     onToggleUserOnly: () -> Unit = {},
     touchMode: TerminalTouchMode = TerminalTouchMode.Default,
@@ -1087,6 +1155,15 @@ private fun TerminalTopBar(
         },
         actions = {
             if (chatOpen) {
+                IconButton(
+                    onClick = onOpenPathDialog,
+                    enabled = canOpenPath,
+                ) {
+                    Icon(
+                        imageVector = OpenFilePathIcon,
+                        contentDescription = stringResource(R.string.open_path_title),
+                    )
+                }
                 IconButton(onClick = onToggleUserOnly) {
                     Icon(
                         painterResource(R.drawable.ic_filter),
@@ -1144,6 +1221,11 @@ private fun TerminalTopBar(
                             text = { Text(stringResource(R.string.term_paste)) },
                             enabled = inputEnabled,
                             onClick = onPaste,
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.open_path_title)) },
+                            enabled = canOpenPath,
+                            onClick = onOpenPathDialog,
                         )
                     }
                 }

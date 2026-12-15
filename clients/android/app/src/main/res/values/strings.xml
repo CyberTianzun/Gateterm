@@ -101,6 +101,7 @@
     <string name="term_paste">粘贴</string>
     <string name="term_select_line">选整行</string>
     <string name="term_open_link">打开链接</string>
+    <string name="term_preview_path">预览</string>
     <string name="term_more">更多操作</string>
     <string name="term_jump_bottom">回到底部</string>
     <string name="term_tab_close">关闭</string>
@@ -407,4 +408,13 @@
     <string name="file_viewer_error_unauthorized">鉴权失败，请检查访问 Token。</string>
     <string name="file_viewer_error_image_decode">当前设备暂不支持解码此图片格式。</string>
     <string name="file_viewer_error_load_failed">无法读取远程文件，请检查连接后重试。</string>
+
+    <string name="open_path_title">打开文件路径</string>
+    <string name="open_path_hint_unix">/tmp/report.html 或 docs/spec.md#L10</string>
+    <string name="open_path_hint_win">D:\\project\\out\\report.html:42</string>
+    <string name="open_path_base_cwd">相对路径基准：%1$s</string>
+    <string name="open_path_open">打开</string>
+    <string name="open_path_opening">正在打开…</string>
+    <string name="open_path_paste">粘贴</string>
+    <string name="open_path_clear">清空</string>
 </resources>

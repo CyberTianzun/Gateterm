@@ -101,6 +101,7 @@
     <string name="term_paste">Paste</string>
     <string name="term_select_line">Select line</string>
     <string name="term_open_link">Open link</string>
+    <string name="term_preview_path">Preview</string>
     <string name="term_more">More actions</string>
     <string name="term_jump_bottom">Jump to bottom</string>
     <string name="term_tab_close">Close</string>
@@ -400,4 +401,13 @@
     <string name="file_viewer_error_unauthorized">Authentication failed; please check your access token.</string>
     <string name="file_viewer_error_image_decode">This device cannot decode this image format.</string>
     <string name="file_viewer_error_load_failed">Could not load the remote file. Check the connection and try again.</string>
+
+    <string name="open_path_title">Open file path</string>
+    <string name="open_path_hint_unix">/tmp/report.html or docs/spec.md#L10</string>
+    <string name="open_path_hint_win">D:\\project\\out\\report.html:42</string>
+    <string name="open_path_base_cwd">Relative to: %1$s</string>
+    <string name="open_path_open">Open</string>
+    <string name="open_path_opening">Opening…</string>
+    <string name="open_path_paste">Paste</string>
+    <string name="open_path_clear">Clear</string>
 </resources>
