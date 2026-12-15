@@ -8,8 +8,8 @@ extern crate gpui_kit as gpui;
 use gateterm_desktop_native::gpui_tokio;
 use gateterm_desktop_native::ui::app::{
     CloseActivePane, GatetermWorkbench, NewShellSession, OpenHistoryModal, OpenNewSessionMenu,
-    OpenSettingsModal, SplitHorizontal, SplitVertical, ToggleChatView, ToggleSidebar,
-    ToggleTerminalSearch, ToggleZoomPane,
+    OpenPathModal, OpenSettingsModal, SplitHorizontal, SplitVertical, ToggleChatView,
+    ToggleSidebar, ToggleTerminalSearch, ToggleZoomPane,
 };
 use gpui::{
     AppContext as _, Bounds, KeyBinding, TitlebarOptions, WindowBounds, WindowOptions, px, size,
@@ -83,6 +83,8 @@ fn main() {
             KeyBinding::new("cmd-shift-m", ToggleChatView, None),
             KeyBinding::new("ctrl-shift-h", OpenHistoryModal, None),
             KeyBinding::new("cmd-shift-h", OpenHistoryModal, None),
+            KeyBinding::new("ctrl-shift-o", OpenPathModal, None),
+            KeyBinding::new("cmd-shift-o", OpenPathModal, None),
             KeyBinding::new("cmd-,", OpenSettingsModal, None),
         ]);
 

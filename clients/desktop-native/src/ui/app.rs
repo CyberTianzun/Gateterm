@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
+use gateterm_client_core::manual_path::join_soft_wrapped_path_input;
 use gateterm_client_core::markdown::parse_file_link_target;
 use gateterm_protocol::{
     AgentState, AttachMode, ClientMsg, ServerMsg, SessionEventKind, SessionInfo,
@@ -19,7 +20,7 @@ use gpui::{
     div, px,
 };
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, TitleBar,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar,
     button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
@@ -38,6 +39,10 @@ use super::history_modal::{HistoryModalState, render_history_modal};
 use super::icons::GatetermIcon;
 use super::markdown::{InlineImageCache, InlineImageKey, decode_render_image};
 use super::new_session_modal::{NewSessionModalState, filtered_launchers, render_new_session_modal};
+use super::open_path_modal::{
+    OpenPathModalState, prefill_from_terminal_selection, render_open_path_modal,
+    resolve_manual_open_request,
+};
 use super::pane::{SplitAxis, TabViewMode, WorkspaceTab};
 use super::pending_banner::render_pending_banners;
 use super::server_dialog::{ServerDialogState, render_server_dialog};
@@ -75,6 +80,7 @@ actions!(
         FocusNextPane,
         ToggleChatView,
         OpenHistoryModal,
+        OpenPathModal,
         OpenSettingsModal,
         CloseActivePane,
     ]
@@ -153,6 +159,7 @@ pub struct GatetermWorkbench {
     pub server_dialog: ServerDialogState,
     pub settings_modal: SettingsModalState,
     pub update_modal: UpdateModalState,
+    pub open_path_modal: OpenPathModalState,
     pub file_viewer_modal: FileViewerModalState,
     pub inline_image_cache: RefCell<InlineImageCache>,
     pub update_download_cancel: Option<tokio::sync::watch::Sender<bool>>,
@@ -163,6 +170,7 @@ pub struct GatetermWorkbench {
     pub rename_input: Entity<InputState>,
     pub chat_prompt_input: Entity<InputState>,
     pub history_search_input: Entity<InputState>,
+    pub open_path_input: Entity<InputState>,
     pub server_name_input: Entity<InputState>,
     pub server_url_input: Entity<InputState>,
     pub server_token_input: Entity<InputState>,
@@ -222,6 +230,9 @@ impl GatetermWorkbench {
                 "按标题、目录或模型搜索历史会话…",
                 "Search history by title, directory, or model...",
             ))
+        });
+        let open_path_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(locale.open_path_placeholder(""))
         });
         let server_name_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -310,6 +321,20 @@ impl GatetermWorkbench {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.refresh_history_list(false, cx);
                 }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &open_path_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.open_path_modal.on_input_edited();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_open_path_modal(window, cx);
+                }
+                _ => {}
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -427,6 +452,7 @@ impl GatetermWorkbench {
             };
             if should_hide {
                 entity.update(cx, |wb, cx| {
+                    wb.open_path_modal.close();
                     wb.file_viewer_modal.hide_and_drop_webview(cx);
                     wb.file_viewer_modal.close();
                     wb.window_hidden_to_tray = true;
@@ -436,6 +462,7 @@ impl GatetermWorkbench {
                 false
             } else {
                 entity.update(cx, |wb, cx| {
+                    wb.open_path_modal.close();
                     wb.file_viewer_modal.hide_and_drop_webview(cx);
                     wb.file_viewer_modal.close();
                     wb.cancel_active_update_download();
@@ -470,6 +497,7 @@ impl GatetermWorkbench {
             server_dialog: ServerDialogState::default(),
             settings_modal,
             update_modal: UpdateModalState::default(),
+            open_path_modal: OpenPathModalState::default(),
             file_viewer_modal: FileViewerModalState::default().with_focus_handle(cx.focus_handle()),
             inline_image_cache: RefCell::new(InlineImageCache::default()),
             update_download_cancel: None,
@@ -479,6 +507,7 @@ impl GatetermWorkbench {
             rename_input,
             chat_prompt_input,
             history_search_input,
+            open_path_input,
             server_name_input,
             server_url_input,
             server_token_input,
@@ -965,6 +994,9 @@ impl GatetermWorkbench {
             TrayAction::OpenSettings => {
                 crate::system::window_ext::show_and_focus_window(window, cx);
                 self.restore_session_after_show(cx);
+                if self.open_path_modal.open {
+                    self.open_path_modal.close();
+                }
                 if self.file_viewer_modal.open {
                     self.file_viewer_modal.hide_and_drop_webview(cx);
                     self.file_viewer_modal.close();
@@ -1170,6 +1202,9 @@ impl GatetermWorkbench {
         self.inline_image_cache
             .borrow_mut()
             .remove_for_server(server_id);
+        if self.open_path_modal.open && self.open_path_modal.server_id == server_id {
+            self.open_path_modal.close();
+        }
         if self.file_viewer_modal.open
             && self
                 .file_viewer_modal
@@ -1243,6 +1278,9 @@ impl GatetermWorkbench {
                     conn.server_os = os.clone();
                     conn.win32_input_mode = win32_input_mode;
                     conn.cloud_server_id = cloud_server_id;
+                }
+                if self.open_path_modal.open && self.open_path_modal.server_id == server_id {
+                    self.open_path_modal.server_os = os.clone();
                 }
                 for ((srv, _), view) in &self.channel_views {
                     if srv == &server_id {
@@ -1747,6 +1785,7 @@ impl GatetermWorkbench {
     }
 
     pub fn shutdown_all_connections(&mut self, cx: &mut Context<Self>) {
+        self.open_path_modal.close();
         self.file_viewer_modal.hide_and_drop_webview(cx);
         self.file_viewer_modal.close();
         self.detach_all_tabs(cx);
@@ -2422,6 +2461,7 @@ impl GatetermWorkbench {
             || self.history_modal.open
             || self.server_dialog.open
             || self.update_modal.open
+            || self.open_path_modal.open
             || self.terminal_search_open;
         if !other_modal_open {
             if let Some(tab) = self.tabs.get(self.active_tab_idx) {
@@ -2530,6 +2570,222 @@ impl GatetermWorkbench {
                 });
                 this.inline_image_cache.borrow_mut().finish(&key, decoded);
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn active_manual_path_server_id(&self, cx: &App) -> String {
+        self.tabs
+            .get(self.active_tab_idx)
+            .map(|tab| tab.active_session_key(cx).0)
+            .unwrap_or_else(|| self.active_server_id.clone())
+    }
+
+    pub fn can_open_manual_path(&self, cx: &App) -> bool {
+        let srv_id = self.active_manual_path_server_id(cx);
+        self.servers.get(&srv_id).is_some_and(|conn| {
+            matches!(conn.state, WsConnectionState::Connected) && conn.http.is_some()
+        })
+    }
+
+    pub fn open_manual_path_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (server_id, session_id_opt, view_mode_opt, selection_opt) =
+            if let Some(tab) = self.tabs.get_mut(self.active_tab_idx) {
+                tab.sync_active_from_focus(window, cx);
+                let (srv_id, sid) = tab.active_session_key(cx);
+                let mode = tab.view_mode;
+                let selection = if mode == TabViewMode::Terminal {
+                    tab.active_terminal.read(cx).selected_text()
+                } else {
+                    None
+                };
+                (srv_id, Some(sid), Some(mode), selection)
+            } else {
+                (self.active_server_id.clone(), None, None, None)
+            };
+
+        let Some(conn) = self.servers.get(&server_id) else {
+            return;
+        };
+        if !matches!(conn.state, WsConnectionState::Connected) || conn.http.is_none() {
+            return;
+        }
+
+        let server_os = conn.server_os.clone();
+        let base_cwd = session_id_opt.and_then(|sid| {
+            let session_cwd = conn
+                .sessions
+                .iter()
+                .find(|s| s.id == sid)
+                .and_then(|s| s.cwd.as_deref());
+            let agent_info = chat_agent_for_session(&conn.agent_sessions, sid);
+            resolve_manual_open_base_cwd(
+                view_mode_opt,
+                session_cwd,
+                agent_info.as_ref().and_then(|a| a.cwd.as_deref()),
+            )
+        });
+        let prefill =
+            prefill_from_terminal_selection(selection_opt.as_deref()).unwrap_or_default();
+
+        self.open_path_modal
+            .open_for(server_id, server_os.clone(), base_cwd);
+        self.pending_focus_terminal = false;
+
+        let placeholder = self.locale.open_path_placeholder(&server_os);
+        let has_prefill = !prefill.is_empty();
+        self.open_path_input.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx);
+            state.set_value(prefill, window, cx);
+            if has_prefill {
+                state.select_all(window, cx);
+            }
+        });
+        let fh = self.open_path_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub fn close_open_path_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.open_path_modal.open {
+            return;
+        }
+        self.open_path_modal.close();
+
+        let other_modal_open = self.settings_modal.open
+            || self.new_session_modal.open
+            || self.history_modal.open
+            || self.server_dialog.open
+            || self.update_modal.open
+            || self.file_viewer_modal.open
+            || self.terminal_search_open;
+        if !other_modal_open {
+            if let Some(tab) = self.tabs.get(self.active_tab_idx) {
+                if tab.view_mode == TabViewMode::Terminal {
+                    tab.focus_active(window, cx);
+                    self.pending_focus_terminal = false;
+                } else {
+                    window.focus(&self.focus_handle, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn paste_into_open_path_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_path_modal.on_input_edited();
+        if let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|s| !s.is_empty())
+        {
+            let joined = join_soft_wrapped_path_input(&text);
+            self.open_path_input.update(cx, |state, cx| {
+                state.set_value(joined, window, cx);
+            });
+        } else {
+            self.open_path_modal.error = Some(
+                self.locale
+                    .open_path_clipboard_empty_message()
+                    .to_string(),
+            );
+        }
+        let fh = self.open_path_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub fn handle_open_path_input_paste_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+            && text.contains(['\r', '\n'])
+        {
+            let joined = join_soft_wrapped_path_input(&text);
+            self.open_path_modal.on_input_edited();
+            self.open_path_input.update(cx, |state, cx| {
+                state.replace(joined, window, cx);
+            });
+            cx.notify();
+            return;
+        }
+        self.open_path_modal.on_input_edited();
+        cx.propagate();
+    }
+
+    pub fn clear_open_path_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_path_modal.on_input_edited();
+        self.open_path_input.update(cx, |state, cx| {
+            state.set_value("", window, cx);
+        });
+        let fh = self.open_path_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    pub fn submit_open_path_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rev) = self.open_path_modal.begin_submit() else {
+            return;
+        };
+        let raw_input = self.open_path_input.read(cx).value().to_string();
+        let server_id = self.open_path_modal.server_id.clone();
+        let server_os = self.open_path_modal.server_os.clone();
+        let base_cwd = self.open_path_modal.base_cwd.clone();
+
+        let Some(http) = self.servers.get(&server_id).and_then(|s| s.http.clone()) else {
+            let msg = self.locale.file_api_error_message(&FileApiError::Network(
+                self.locale
+                    .t("服务器未连接", "Server is not connected")
+                    .to_string(),
+            ));
+            self.open_path_modal.finish_submit_error(rev, msg);
+            let fh = self.open_path_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            cx.notify();
+            return;
+        };
+
+        cx.notify();
+
+        let task = Tokio::spawn_result(cx, async move {
+            Ok(
+                resolve_manual_open_request(&http, &raw_input, &server_os, base_cwd.as_deref())
+                    .await,
+            )
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if !this.open_path_modal.open || this.open_path_modal.revision != rev {
+                    return;
+                }
+                match outcome {
+                    Ok(Ok(mut req)) => {
+                        this.open_path_modal.finish_submit_success(rev);
+                        req.server_id = server_id;
+                        this.open_file_viewer(req, window, cx);
+                    }
+                    Ok(Err(manual_err)) => {
+                        let msg = manual_err.localized_message(this.locale);
+                        this.open_path_modal.finish_submit_error(rev, msg);
+                        let fh = this.open_path_input.read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                        cx.notify();
+                    }
+                    Err(join_err) => {
+                        let msg = this
+                            .locale
+                            .file_api_error_message(&FileApiError::Network(join_err.to_string()));
+                        this.open_path_modal.finish_submit_error(rev, msg);
+                        let fh = this.open_path_input.read(cx).focus_handle(cx);
+                        window.focus(&fh, cx);
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
@@ -3133,10 +3389,16 @@ impl GatetermWorkbench {
     pub fn update_language_with_window(
         &mut self,
         lang: LanguagePref,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.update_language(lang, cx);
+        let placeholder = self
+            .locale
+            .open_path_placeholder(&self.open_path_modal.server_os);
+        self.open_path_input.update(cx, |state, cx| {
+            state.set_placeholder(placeholder, window, cx);
+        });
     }
 
     pub fn toggle_close_to_tray(&mut self, cx: &mut Context<Self>) {
@@ -3579,6 +3841,8 @@ impl GatetermWorkbench {
         let has_splits = active_tab.is_some_and(|t| t.root.terminals().len() > 1);
         let sidebar_collapsed = self.sidebar_collapsed;
         let search_open = self.terminal_search_open;
+        let can_open_path = self.can_open_manual_path(cx);
+        let open_path_active = self.open_path_modal.open;
 
         let conn = self.servers.get(&self.active_server_id);
         let dot_color = match conn.map(|c| &c.state) {
@@ -3804,6 +4068,21 @@ impl GatetermWorkbench {
                                             TabViewMode::Chat
                                         };
                                         this.set_active_tab_view_mode(next_mode, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("titlebar-open-path")
+                                    .xsmall()
+                                    .with_variant(if open_path_active {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .icon(IconName::FolderOpen)
+                                    .disabled(!can_open_path)
+                                    .tooltip(locale.open_path_tooltip())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_manual_path_modal(window, cx);
                                     })),
                             )
                             .child(
@@ -4374,6 +4653,7 @@ impl Render for GatetermWorkbench {
             && !self.history_modal.open
             && !self.server_dialog.open
             && !self.update_modal.open
+            && !self.open_path_modal.open
             && !self.file_viewer_modal.open
             && !self.terminal_search_open
         {
@@ -4463,6 +4743,7 @@ impl Render for GatetermWorkbench {
         let server_dialog = render_server_dialog(self, cx);
         let settings_modal = render_settings_modal(self, cx);
         let update_modal = render_update_modal(self, cx);
+        let open_path_modal = render_open_path_modal(self, cx);
         let file_viewer_modal = render_file_viewer_modal(self, window, cx);
 
         let main_workspace = v_flex()
@@ -4509,32 +4790,32 @@ impl Render for GatetermWorkbench {
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let key = ev.keystroke.key.to_ascii_lowercase();
                 let m = &ev.keystroke.modifiers;
-                if this.file_viewer_modal.open
-                    && key == "escape"
-                    && !m.control
-                    && !m.alt
-                    && !m.platform
-                    && !m.shift
-                {
-                    this.close_file_viewer(window, cx);
-                    window.prevent_default();
-                    cx.stop_propagation();
+                if key == "escape" && !m.control && !m.alt && !m.platform && !m.shift {
+                    if this.file_viewer_modal.open {
+                        this.close_file_viewer(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    } else if this.open_path_modal.open {
+                        this.close_open_path_modal(window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .on_action(cx.listener(move |this, _: &NewShellSession, _, cx| {
-                if this.file_viewer_modal.open {
+                if this.file_viewer_modal.open || this.open_path_modal.open {
                     return;
                 }
                 this.create_new_session(&srv_action_new, None, None, None, None, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenNewSessionMenu, window, cx| {
-                if this.file_viewer_modal.open {
+                if this.file_viewer_modal.open || this.open_path_modal.open {
                     return;
                 }
                 this.open_new_session_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                if this.file_viewer_modal.open {
+                if this.file_viewer_modal.open || this.open_path_modal.open {
                     return;
                 }
                 this.sidebar_collapsed = !this.sidebar_collapsed;
@@ -4542,13 +4823,13 @@ impl Render for GatetermWorkbench {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ToggleTerminalSearch, window, cx| {
-                if this.file_viewer_modal.open {
+                if this.file_viewer_modal.open || this.open_path_modal.open {
                     return;
                 }
                 this.toggle_terminal_search(window, cx);
             }))
             .on_action(cx.listener(move |this, _: &SplitHorizontal, _, cx| {
-                if this.file_viewer_modal.open {
+                if this.file_viewer_modal.open || this.open_path_modal.open {
                     return;
                 }
                 this.create_new_session(
@@ -4561,7 +4842,7 @@ impl Render for GatetermWorkbench {
                 );
             }))
             .on_action(cx.listener(move |this, _: &SplitVertical, _, cx| {
-                if this.file_viewer_modal.open {
+                if this.file_viewer_modal.open || this.open_path_modal.open {
                     return;
                 }
                 this.create_new_session(
@@ -4574,7 +4855,7 @@ impl Render for GatetermWorkbench {
                 );
             }))
             .on_action(cx.listener(|this, _: &ToggleZoomPane, _, cx| {
-                if this.file_viewer_modal.open {
+                if this.file_viewer_modal.open || this.open_path_modal.open {
                     return;
                 }
                 if let Some(tab) = this.tabs.get_mut(this.active_tab_idx) {
@@ -4584,7 +4865,7 @@ impl Render for GatetermWorkbench {
                 }
             }))
             .on_action(cx.listener(|this, _: &FocusNextPane, window, cx| {
-                if this.file_viewer_modal.open {
+                if this.file_viewer_modal.open || this.open_path_modal.open {
                     return;
                 }
                 if let Some(tab) = this.tabs.get_mut(this.active_tab_idx) {
@@ -4593,7 +4874,7 @@ impl Render for GatetermWorkbench {
                 }
             }))
             .on_action(cx.listener(|this, _: &ToggleChatView, window, cx| {
-                if this.file_viewer_modal.open {
+                if this.file_viewer_modal.open || this.open_path_modal.open {
                     return;
                 }
                 let next = this
@@ -4610,19 +4891,36 @@ impl Render for GatetermWorkbench {
                 this.set_active_tab_view_mode(next, window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenHistoryModal, _, cx| {
-                if this.file_viewer_modal.open {
+                if this.file_viewer_modal.open || this.open_path_modal.open {
                     return;
                 }
                 this.open_history_modal(cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenPathModal, window, cx| {
+                if this.file_viewer_modal.open
+                    || this.settings_modal.open
+                    || this.new_session_modal.open
+                    || this.history_modal.open
+                    || this.server_dialog.open
+                    || this.update_modal.open
+                {
+                    return;
+                }
+                if this.open_path_modal.open {
+                    let fh = this.open_path_input.read(cx).focus_handle(cx);
+                    window.focus(&fh, cx);
+                    return;
+                }
+                this.open_manual_path_modal(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &OpenSettingsModal, window, cx| {
-                if this.file_viewer_modal.open {
+                if this.file_viewer_modal.open || this.open_path_modal.open {
                     return;
                 }
                 this.open_settings_modal(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseActivePane, _, cx| {
-                if this.file_viewer_modal.open {
+                if this.file_viewer_modal.open || this.open_path_modal.open {
                     return;
                 }
                 let idx = this.active_tab_idx;
@@ -4635,7 +4933,22 @@ impl Render for GatetermWorkbench {
             .children(server_dialog)
             .children(settings_modal)
             .children(update_modal)
+            .children(open_path_modal)
             .children(file_viewer_modal)
+    }
+}
+
+pub fn resolve_manual_open_base_cwd(
+    view_mode: Option<TabViewMode>,
+    session_cwd: Option<&str>,
+    agent_cwd: Option<&str>,
+) -> Option<String> {
+    let sess = session_cwd.map(str::trim).filter(|s| !s.is_empty());
+    let agent = agent_cwd.map(str::trim).filter(|s| !s.is_empty());
+    match view_mode {
+        Some(TabViewMode::Chat) => agent.or(sess).map(str::to_string),
+        Some(TabViewMode::Terminal) => sess.or(agent).map(str::to_string),
+        None => None,
     }
 }
 
@@ -4664,5 +4977,37 @@ mod tests {
         assert_eq!(format_short_cwd(r"D:\online\Octoterm"), "online/Octoterm");
         assert_eq!(format_short_cwd("/home/dev/projects/gateterm/"), "projects/gateterm");
         assert_eq!(format_short_cwd("Octoterm"), "Octoterm");
+    }
+
+    #[test]
+    fn manual_open_base_cwd_prefers_agent_in_chat_and_session_in_terminal() {
+        assert_eq!(
+            resolve_manual_open_base_cwd(
+                Some(TabViewMode::Chat),
+                Some("/srv/session"),
+                Some("/srv/agent"),
+            ),
+            Some("/srv/agent".to_string())
+        );
+        assert_eq!(
+            resolve_manual_open_base_cwd(Some(TabViewMode::Chat), Some("/srv/session"), Some("  ")),
+            Some("/srv/session".to_string())
+        );
+        assert_eq!(
+            resolve_manual_open_base_cwd(
+                Some(TabViewMode::Terminal),
+                Some("/srv/session"),
+                Some("/srv/agent"),
+            ),
+            Some("/srv/session".to_string())
+        );
+        assert_eq!(
+            resolve_manual_open_base_cwd(Some(TabViewMode::Terminal), None, Some("/srv/agent")),
+            Some("/srv/agent".to_string())
+        );
+        assert_eq!(
+            resolve_manual_open_base_cwd(None, Some("/srv/session"), Some("/srv/agent")),
+            None
+        );
     }
 }

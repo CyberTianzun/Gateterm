@@ -144,6 +144,68 @@ impl Locale {
             },
         }
     }
+
+    pub fn open_path_title(self) -> &'static str {
+        self.pick("打开文件路径", "Open File Path")
+    }
+
+    pub fn open_path_tooltip(self) -> &'static str {
+        self.pick(
+            "打开文件路径 (Ctrl+Shift+O)",
+            "Open File Path (Ctrl+Shift+O)",
+        )
+    }
+
+    pub fn open_path_placeholder(self, server_os: &str) -> &'static str {
+        if server_os.trim().eq_ignore_ascii_case("windows") {
+            r"D:\project\out\report.html:42"
+        } else {
+            self.pick(
+                "/tmp/report.html 或 docs/spec.md#L10",
+                "/tmp/report.html or docs/spec.md#L10",
+            )
+        }
+    }
+
+    pub fn open_path_base_cwd_hint(self, cwd: &str) -> String {
+        match self {
+            Self::ZhCn => format!("相对路径基准：{cwd}"),
+            Self::En => format!("Relative to: {cwd}"),
+        }
+    }
+
+    pub fn open_path_paste_label(self) -> &'static str {
+        self.pick("粘贴", "Paste")
+    }
+
+    pub fn open_path_clear_label(self) -> &'static str {
+        self.pick("清空", "Clear")
+    }
+
+    pub fn open_path_cancel_label(self) -> &'static str {
+        self.pick("取消", "Cancel")
+    }
+
+    pub fn open_path_open_label(self, submitting: bool) -> &'static str {
+        if submitting {
+            self.pick("正在打开…", "Opening…")
+        } else {
+            self.pick("打开", "Open")
+        }
+    }
+
+    pub fn open_path_invalid_path_message(self) -> String {
+        self.file_api_error_message(&FileApiError::InvalidPath {
+            message: String::new(),
+        })
+    }
+
+    pub fn open_path_clipboard_empty_message(self) -> &'static str {
+        self.pick(
+            "无法读取剪贴板文本，请直接按 Ctrl+V / Cmd+V 粘贴。",
+            "No text found on clipboard. Press Ctrl+V / Cmd+V to paste.",
+        )
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -209,5 +271,22 @@ mod tests {
         );
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2.0 KiB");
+        assert_eq!(Locale::ZhCn.open_path_title(), "打开文件路径");
+        assert_eq!(Locale::En.open_path_title(), "Open File Path");
+        assert_eq!(
+            Locale::En.open_path_placeholder("windows"),
+            r"D:\project\out\report.html:42"
+        );
+        assert!(Locale::En.open_path_placeholder("linux").contains("/tmp/report.html"));
+        assert_eq!(
+            Locale::ZhCn.open_path_base_cwd_hint("/srv/app"),
+            "相对路径基准：/srv/app"
+        );
+        assert_eq!(
+            Locale::En.open_path_base_cwd_hint("/srv/app"),
+            "Relative to: /srv/app"
+        );
+        assert_eq!(Locale::En.open_path_open_label(false), "Open");
+        assert_eq!(Locale::En.open_path_open_label(true), "Opening…");
     }
 }

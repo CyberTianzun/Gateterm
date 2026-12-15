@@ -5,6 +5,7 @@ pub mod history_modal;
 pub mod icons;
 pub mod markdown;
 pub mod new_session_modal;
+pub mod open_path_modal;
 pub mod pane;
 pub mod pending_banner;
 pub mod server_dialog;

@@ -350,6 +350,17 @@ impl TerminalView {
         }
     }
 
+    pub fn selected_text(&self) -> Option<String> {
+        let (Some(a), Some(b)) = (self.selection_anchor, self.selection_head) else {
+            return None;
+        };
+        if a == b {
+            return None;
+        }
+        let text = self.term.copy_viewport(a.col, a.row, b.col, b.row);
+        (!text.is_empty()).then_some(text)
+    }
+
     pub fn clear_selection(&mut self) {
         self.selection_anchor = None;
         self.selection_head = None;
@@ -462,14 +473,7 @@ impl TerminalView {
     }
 
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        let (Some(a), Some(b)) = (self.selection_anchor, self.selection_head) else {
-            return false;
-        };
-        if a == b {
-            return false;
-        }
-        let text = self.term.copy_viewport(a.col, a.row, b.col, b.row);
-        if !text.is_empty() {
+        if let Some(text) = self.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.clear_selection();
             cx.notify();
@@ -1444,5 +1448,30 @@ mod tests {
                 "file:///tmp/%E4%B8%AD%E6%96%87.md".into()
             ))
         );
+    }
+
+    #[gpui::test]
+    fn selected_text_reads_active_non_empty_selection_without_clearing_it(
+        cx: &mut TestAppContext,
+    ) {
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        let view = terminal_view(cx, requests);
+        view.update(cx, |view, cx| {
+            view.write_output(b"/tmp/out/report.html:42", cx);
+            assert_eq!(view.selected_text(), None);
+
+            // Zero-width anchor == head is not an active selection
+            view.selection_anchor = Some(GridPoint { col: 0, row: 0 });
+            view.selection_head = Some(GridPoint { col: 0, row: 0 });
+            assert_eq!(view.selected_text(), None);
+
+            // Active selection returns non-empty text and keeps selection intact
+            view.selection_head = Some(GridPoint { col: 22, row: 0 });
+            assert_eq!(
+                view.selected_text(),
+                Some("/tmp/out/report.html:42".to_string())
+            );
+            assert!(view.has_selection());
+        });
     }
 }

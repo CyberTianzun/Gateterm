@@ -18,7 +18,7 @@ use gpui::Keystroke;
 /// - `Cmd+*` (`m.platform`) on macOS
 /// - `Ctrl+V`, `Ctrl+Shift+V`, `Shift+Insert` (Paste)
 /// - `Ctrl+Shift+C`, `Ctrl+Insert`, or `Ctrl+C` when `has_selection` is true (Copy)
-/// - Registered `Ctrl+Shift+<Key>` workbench shortcuts (`T, N, W, F, D, E, Z, B, M, H`)
+/// - Registered `Ctrl+Shift+<Key>` workbench shortcuts (`T, N, W, F, D, E, Z, B, M, H, O`)
 pub fn is_workbench_or_clipboard_shortcut(ks: &Keystroke, has_selection: bool) -> bool {
     let m = &ks.modifiers;
     if m.platform {
@@ -32,7 +32,7 @@ pub fn is_workbench_or_clipboard_shortcut(ks: &Keystroke, has_selection: bool) -
         if m.shift
             && matches!(
                 key.as_str(),
-                "t" | "n" | "w" | "f" | "d" | "e" | "z" | "b" | "m" | "h"
+                "t" | "n" | "w" | "f" | "d" | "e" | "z" | "b" | "m" | "h" | "o"
             )
         {
             return true;
@@ -429,5 +429,40 @@ mod tests {
             assert_eq!(encode_keystroke(&ks, &st, "linux", false, false), None);
             assert_eq!(encode_keystroke(&ks, &st, "windows", false, true), None);
         }
+    }
+
+    #[test]
+    fn open_path_modal_shortcuts_are_filtered_from_pty_while_ctrl_o_passes_through() {
+        let st = dummy_state();
+        let ctrl_shift_o = stroke("o", true, true, false);
+        let cmd_shift_o = Keystroke {
+            modifiers: Modifiers {
+                shift: true,
+                control: false,
+                alt: false,
+                platform: true,
+                function: false,
+            },
+            key: "o".into(),
+            key_char: None,
+        };
+
+        for ks in [&ctrl_shift_o, &cmd_shift_o] {
+            assert!(
+                is_workbench_or_clipboard_shortcut(ks, false),
+                "expected {:?} to be recognized as workbench shortcut",
+                ks
+            );
+            assert_eq!(encode_keystroke(ks, &st, "linux", false, false), None);
+            assert_eq!(encode_keystroke(ks, &st, "windows", false, true), None);
+        }
+
+        // Plain Ctrl+O must still reach the PTY/agent untouched.
+        let ctrl_o = stroke("o", false, true, false);
+        assert!(!is_workbench_or_clipboard_shortcut(&ctrl_o, false));
+        assert_eq!(
+            encode_keystroke(&ctrl_o, &st, "linux", false, false),
+            Some(vec![15])
+        );
     }
 }
