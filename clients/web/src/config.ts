@@ -20,6 +20,18 @@ import { LOCALES, type LocalePref, t } from "./i18n";
 export const CONFIG_VERSION = 1;
 export const STORAGE_KEY = "gateterm-config";
 
+export type SidebarPosition = "left" | "right" | "top" | "bottom" | "hidden";
+export const SIDEBAR_POSITIONS: readonly SidebarPosition[] = [
+  "left",
+  "right",
+  "top",
+  "bottom",
+  "hidden",
+];
+export const DEFAULT_SIDEBAR_WIDTH = 288;
+export const MIN_SIDEBAR_WIDTH = 180;
+export const MAX_SIDEBAR_WIDTH = 600;
+
 export interface GateConfig {
   version: number;
   theme: {
@@ -50,9 +62,10 @@ export interface GateConfig {
   ui: {
     /** 界面语言。"auto" = 跟随浏览器,见 i18n.resolveLocale。 */
     locale: LocalePref;
-    /** 桌面上的侧边栏位置;窄屏的 left/right 仍使用对应一侧的抽屉。 */
-    sidebarPosition: "left" | "right" | "hidden";
-    /** 侧边栏里的小终端预览。关掉能省掉每个会话一个 Terminal 实例。 */
+    /** 侧边栏/标签栏停靠位置;窄屏的 left/right 使用对应一侧的抽屉,top/bottom 为横栏。 */
+    sidebarPosition: SidebarPosition;
+    /** 左右停靠时桌面侧边栏像素宽度(180..=600)。 */
+    sidebarWidth: number;
     /** WebGL 渲染器。关掉回落到 DOM 渲染器。 */
     webgl: boolean;
   };
@@ -106,7 +119,12 @@ export function defaultConfig(prefersDark = true): GateConfig {
       minimumContrastRatio: 1,
       drawBoldTextInBrightColors: true,
     },
-    ui: { locale: "auto", sidebarPosition: "left", webgl: true },
+    ui: {
+      locale: "auto",
+      sidebarPosition: "left",
+      sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+      webgl: true,
+    },
   };
 }
 
@@ -257,7 +275,8 @@ function sanitizeRest(
     },
     ui: {
       locale: pick(u.locale, ["auto", ...LOCALES] as const, d.ui.locale, "ui.locale", warn),
-      sidebarPosition: pick(u.sidebarPosition, ["left", "right", "hidden"] as const, d.ui.sidebarPosition, "ui.sidebarPosition", warn),
+      sidebarPosition: pick(u.sidebarPosition, SIDEBAR_POSITIONS, d.ui.sidebarPosition, "ui.sidebarPosition", warn),
+      sidebarWidth: int(u.sidebarWidth, MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH, d.ui.sidebarWidth, "ui.sidebarWidth", warn),
       webgl: bool(u.webgl, d.ui.webgl, "ui.webgl", warn),
     },
   };

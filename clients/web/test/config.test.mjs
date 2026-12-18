@@ -250,6 +250,39 @@ test("older configs retain mouse support and string booleans do not accidentally
   assert.equal(sanitizeConfig({ terminal: { blockMouseEvents: "true" } }).terminal.blockMouseEvents, false);
 });
 
+test("sidebarPosition 支持 left/right/top/bottom/hidden 且 sidebarWidth 持久化并做边界收敛", () => {
+  const d = defaultConfig();
+  assert.equal(d.ui.sidebarPosition, "left");
+  assert.equal(d.ui.sidebarWidth, 288);
+
+  for (const pos of ["left", "right", "top", "bottom", "hidden"]) {
+    const w = collect();
+    const c = sanitizeConfig({ ui: { sidebarPosition: pos, sidebarWidth: 340 } }, { warn: w.warn });
+    assert.equal(c.ui.sidebarPosition, pos);
+    assert.equal(c.ui.sidebarWidth, 340);
+    assert.deepEqual(w.warnings, []);
+  }
+
+  // 旧配置缺少 sidebarWidth 时静默回退到 288,不记 warning
+  const legacyWarn = collect();
+  const legacy = sanitizeConfig({ ui: { sidebarPosition: "right" } }, { warn: legacyWarn.warn });
+  assert.equal(legacy.ui.sidebarPosition, "right");
+  assert.equal(legacy.ui.sidebarWidth, 288);
+  assert.deepEqual(legacyWarn.warnings, []);
+
+  // 非法位置与越界宽度收敛并记 warning
+  const badWarn = collect();
+  const badLow = sanitizeConfig({ ui: { sidebarPosition: "floating", sidebarWidth: 80 } }, { warn: badWarn.warn });
+  assert.equal(badLow.ui.sidebarPosition, "left");
+  assert.equal(badLow.ui.sidebarWidth, 180);
+  assert.equal(badWarn.warnings.length, 2);
+
+  const highWarn = collect();
+  const badHigh = sanitizeConfig({ ui: { sidebarWidth: 1200 } }, { warn: highWarn.warn });
+  assert.equal(badHigh.ui.sidebarWidth, 600);
+  assert.equal(highWarn.warnings.length, 1);
+});
+
 test("内置字体按需加载且内存中最多保留一个自定义字体", async () => {
   const { BUILTIN_FONTS, ensureFontLoaded, getActiveLoadedFontId, matchBuiltinFont } = await import("./.fonts.build.mjs");
   assert.equal(matchBuiltinFont('"JetBrains Mono", monospace')?.id, "jetbrains-mono");

@@ -14,9 +14,21 @@ interface SvgShape {
 }
 
 const ICONS = {
+  "sidebar-pin-left": [
+    { tag: "rect", attrs: { x: "3", y: "4", width: "18", height: "16", rx: "2" } },
+    { tag: "path", attrs: { d: "M9 4v16" } },
+  ],
   "sidebar-pin-right": [
     { tag: "rect", attrs: { x: "3", y: "4", width: "18", height: "16", rx: "2" } },
     { tag: "path", attrs: { d: "M15 4v16m-8-11 3 3-3 3" } },
+  ],
+  "sidebar-pin-top": [
+    { tag: "rect", attrs: { x: "3", y: "4", width: "18", height: "16", rx: "2" } },
+    { tag: "path", attrs: { d: "M3 9h18" } },
+  ],
+  "sidebar-pin-bottom": [
+    { tag: "rect", attrs: { x: "3", y: "4", width: "18", height: "16", rx: "2" } },
+    { tag: "path", attrs: { d: "M3 15h18" } },
   ],
   "sidebar-hide": [
     { tag: "rect", attrs: { x: "3", y: "4", width: "18", height: "16", rx: "2" } },
