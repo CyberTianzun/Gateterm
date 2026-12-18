@@ -19,6 +19,22 @@ async function loadModule(relPath) {
   );
 }
 
+async function loadCombinedBundle(code) {
+  const result = await build({
+    stdin: {
+      contents: code,
+      resolveDir: srcDir,
+      loader: "ts",
+    },
+    bundle: true,
+    format: "esm",
+    write: false,
+  });
+  return import(
+    `data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`
+  );
+}
+
 function makePopoverDom(viewportHeight = 800, viewportWidth = 1024) {
   const docListeners = new Map();
   const winListeners = new Map();
@@ -275,4 +291,49 @@ test("opening a second popover menu automatically closes the first open popover 
   btnB.dispatch("click");
   assert.equal(menus[0].hidden, true);
   assert.equal(menus[1].hidden, false);
+});
+
+test("async popover menu refreshes translated items when locale changes while open", async (t) => {
+  const { mountPopoverMenu, setLocale } = await loadCombinedBundle(
+    'export { mountPopoverMenu } from "./popover-menu"; export { setLocale } from "./i18n";'
+  );
+  const { doc, win } = makePopoverDom(800, 1024);
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.document = doc;
+  globalThis.window = win;
+  let ctrl = null;
+  t.after(() => {
+    ctrl?.close();
+    setLocale("en");
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  });
+
+  setLocale("en");
+  let lang = "en";
+  const btn = doc.createElement("button");
+  doc.body.append(btn);
+
+  ctrl = mountPopoverMenu(btn, {
+    searchable: false,
+    load: async () => [
+      {
+        value: "shell",
+        label: "Shell",
+        group: lang === "zh-CN" ? "系统默认" : "Built-in",
+      },
+    ],
+    pick: () => {},
+  });
+
+  btn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 10));
+  const menu = doc.body.querySelector(".ns-menu");
+  assert.equal(menu.querySelector(".ns-group").textContent, "Built-in");
+
+  lang = "zh-CN";
+  setLocale("zh-CN");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(menu.querySelector(".ns-group").textContent, "系统默认");
 });

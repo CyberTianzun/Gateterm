@@ -733,6 +733,7 @@ async fn open_with_env(state: AppState, headers: HeaderMap, key: Key, env: Detec
         tokio::task::spawn_blocking(move || manager.create(Some(name), Some(command), cwd)).await;
     match result {
         Ok(Ok(session)) => {
+            session.set_launch_command(None);
             state
                 .agent_sessions
                 .history

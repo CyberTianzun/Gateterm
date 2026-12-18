@@ -301,12 +301,18 @@ export function mountPopoverMenu<T>(
   subscribe(() => {
     applyStaticText();
     if (isOpen) {
+      const gen = ++generation;
       const refreshed = host.load();
       if (Array.isArray(refreshed)) {
         cached = refreshed;
         render(refreshed, false);
       } else {
         render(cached, false);
+        void refreshed.then((all) => {
+          if (!isOpen || gen !== generation) return;
+          cached = all;
+          render(all, false);
+        });
       }
     }
   });

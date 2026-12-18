@@ -990,6 +990,7 @@ narrowSidebar.addEventListener("change", () => {
   };
   resizer.addEventListener("pointerup", endDrag);
   resizer.addEventListener("pointercancel", endDrag);
+  resizer.addEventListener("lostpointercapture", endDrag);
 
   resizer.addEventListener("dblclick", () => {
     updateSidebarWidth(DEFAULT_SIDEBAR_WIDTH, true);

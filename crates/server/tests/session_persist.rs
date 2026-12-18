@@ -202,6 +202,23 @@ async fn hooked_agent_session_restores_via_adapter_resume_command_in_agent_cwd_a
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
+    // Re-snapshotting a restored Agent session must preserve the original plain-terminal
+    // fallback_command rather than overwriting it with the Agent resume command.
+    let second_snapshot = collect_snapshot(&state2.manager, &state2.agent_sessions, tmp.path());
+    assert_eq!(second_snapshot.sessions.len(), 1);
+    match &second_snapshot.sessions[0] {
+        SavedSession::Agent {
+            fallback_command, ..
+        } => {
+            assert_eq!(
+                fallback_command,
+                &common::long_lived_cmd(),
+                "second-cycle snapshot must preserve original fallback_command, not resume_cmd"
+            );
+        }
+        other => panic!("expected SavedSession::Agent on second snapshot, got {other:?}"),
+    }
+
     kill_all(&state2.manager);
 }
 
@@ -219,6 +236,19 @@ async fn corrupt_snapshot_is_deleted_and_missing_agent_directory_degrades_to_pla
     let empty = take_and_restore_snapshot_with_env(&corrupt_path, &state, env.clone()).await;
     assert!(empty.is_empty());
     assert!(!corrupt_path.exists(), "corrupt snapshot must still be deleted");
+
+    // Unsupported future schema versions must be discarded one-shot without spawning sessions
+    let future_path = tmp.path().join("future-version.json");
+    fs::write(
+        &future_path,
+        r#"{"version":99,"saved_at":100,"sessions":[{"kind":"terminal","name":"Future","manual_name":false,"command":null,"cwd":null}]}"#,
+    )
+    .unwrap();
+    let future_restored =
+        take_and_restore_snapshot_with_env(&future_path, &state, env.clone()).await;
+    assert!(future_restored.is_empty());
+    assert!(!future_path.exists(), "unsupported-version snapshot must still be deleted");
+    assert!(state.manager.list().is_empty());
 
     // Agent entry whose directory was deleted degrades to plain terminal preserving tab name
     let missing_dir = tmp.path().join("deleted-workspace");

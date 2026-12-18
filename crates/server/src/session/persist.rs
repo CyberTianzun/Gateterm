@@ -180,10 +180,14 @@ pub fn clear_snapshot(path: &Path) {
 
 /// 单次消费并恢复保存的会话,返回成功恢复的会话 ID 列表(与原顺序一致)。
 pub async fn take_and_restore_snapshot(path: &Path, state: &AppState) -> Vec<u64> {
+    if !path.exists() {
+        return Vec::new();
+    }
     let env = match tokio::task::spawn_blocking(DetectEnv::current).await {
         Ok(env) => env,
         Err(err) => {
             tracing::warn!(error = %err, "failed to probe environment for session restore");
+            clear_snapshot(path);
             return Vec::new();
         }
     };
@@ -215,6 +219,15 @@ pub async fn take_and_restore_snapshot_with_env(
             return Vec::new();
         }
     };
+    if parsed.version != SNAPSHOT_VERSION {
+        tracing::warn!(
+            path = %path.display(),
+            version = parsed.version,
+            expected = SNAPSHOT_VERSION,
+            "unsupported saved sessions snapshot version; discarding"
+        );
+        return Vec::new();
+    }
 
     let mut restored_ids = Vec::with_capacity(parsed.sessions.len());
     for entry in parsed.sessions {
@@ -259,6 +272,7 @@ pub async fn take_and_restore_snapshot_with_env(
                         .await;
                         match spawned {
                             Ok(Ok(session)) => {
+                                session.set_launch_command(fallback_command);
                                 if manual_name {
                                     session.set_manual_name(true);
                                 }

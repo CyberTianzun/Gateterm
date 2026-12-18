@@ -44,9 +44,9 @@ export function mountNewSessionMenu(
     pick: (launcher) => host.pick(launcher),
   });
 
-  // 切语言时连分组名(providerLabel)一起变,缓存里的兜底项文案也过期了,一并清掉
+  // 切语言时连分组名(providerLabel)一起变,缓存里的条目文案都过期了,统一清掉
   subscribe(() => {
-    if (lastLaunchers?.some((l) => l.id === "fallback:default")) {
+    if (lastLaunchers !== null) {
       lastLaunchers = null;
       ctrl.invalidateCache();
     }

@@ -502,14 +502,17 @@ impl GatetermWorkbench {
                     false
                 }
                 CloseDecision::PromptQuit(active) => {
+                    let fh = entity.read(cx).focus_handle.clone();
                     entity.update(cx, |wb, cx| {
                         wb.open_path_modal.close();
                         wb.file_viewer_modal.hide_and_drop_webview(cx);
                         wb.file_viewer_modal.close();
+                        wb.pending_focus_terminal = false;
                         wb.quit_confirm_modal.active_sessions = active;
                         wb.quit_confirm_modal.open = true;
                         cx.notify();
                     });
+                    window.focus(&fh, cx);
                     false
                 }
                 CloseDecision::QuitNow => {
@@ -1114,8 +1117,10 @@ impl GatetermWorkbench {
                 self.file_viewer_modal.hide_and_drop_webview(cx);
                 self.file_viewer_modal.close();
             }
+            self.pending_focus_terminal = false;
             self.quit_confirm_modal.active_sessions = active;
             self.quit_confirm_modal.open = true;
+            window.focus(&self.focus_handle, cx);
             cx.notify();
         } else {
             self.confirm_quit_with_choice(false, cx);
@@ -4910,6 +4915,13 @@ impl GatetermWorkbench {
 impl Render for GatetermWorkbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.inline_image_cache.borrow_mut().begin_render_pass();
+
+        if (self.quit_confirm_modal.open || self.hooks_onboarding_modal.open)
+            && !self.focus_handle.is_focused(window)
+        {
+            self.pending_focus_terminal = false;
+            window.focus(&self.focus_handle, cx);
+        }
 
         if self.pending_focus_terminal
             && !self.settings_modal.open

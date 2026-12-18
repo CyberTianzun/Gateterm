@@ -157,6 +157,7 @@ struct Desired {
 struct Shared {
     name: String,
     manual_name: bool,
+    launch_command: Option<Vec<String>>,
     cwd: Option<String>,
     grid: SessionGrid,
     buffer: SeqBuffer,
@@ -173,7 +174,6 @@ pub struct Session {
     /// PTY 的根进程,用来把终端内的 CLI 与共享后台进程区分开。
     pub process_id: Option<u32>,
     created_at: u64,
-    launch_command: Option<Vec<String>>,
     window_size: WindowSize,
     shared: Mutex<Shared>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
@@ -446,11 +446,11 @@ impl Session {
             id,
             process_id: child.process_id(),
             created_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-            launch_command,
             window_size,
             shared: Mutex::new(Shared {
                 name,
                 manual_name: false,
+                launch_command,
                 cwd: cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
                 grid: SessionGrid::new(cols, rows),
                 buffer: SeqBuffer::new(buffer_cap),
@@ -858,13 +858,17 @@ impl Session {
         self.shared.lock().unwrap().manual_name = locked;
     }
 
+    pub fn set_launch_command(&self, command: Option<Vec<String>>) {
+        self.shared.lock().unwrap().launch_command = command;
+    }
+
     pub fn launch_snapshot(&self) -> SessionLaunchSnapshot {
         let shared = self.shared.lock().unwrap();
         SessionLaunchSnapshot {
             id: self.id,
             name: shared.name.clone(),
             manual_name: shared.manual_name,
-            launch_command: self.launch_command.clone(),
+            launch_command: shared.launch_command.clone(),
             cwd: shared.cwd.clone(),
         }
     }
@@ -940,11 +944,11 @@ pub(crate) mod test_support {
             id: 1,
             process_id: None,
             created_at: 0,
-            launch_command: None,
             window_size: WindowSize::Latest,
             shared: Mutex::new(Shared {
                 name: "test".into(),
                 manual_name: false,
+                launch_command: None,
                 cwd: None,
                 grid: SessionGrid::new(80, 24),
                 buffer: SeqBuffer::new(1 << 20),

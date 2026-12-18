@@ -1035,11 +1035,13 @@ impl App {
     fn open_settings_at(
         &mut self,
         event_loop: &ActiveEventLoop,
-        initial_tab: crate::settings::ui::SettingsTab,
+        target_tab: Option<crate::settings::ui::SettingsTab>,
     ) {
         if self.settings_window.is_none() {
             let mut view = self.build_view();
-            view.tab = initial_tab;
+            if let Some(tab) = target_tab {
+                view.tab = tab;
+            }
             self.view = Some(view);
             match EguiWindow::open(
                 event_loop,
@@ -1056,9 +1058,9 @@ impl App {
                     self.view = None;
                 }
             }
-        } else if let Some(view) = self.view.as_mut() {
-            view.tab = initial_tab;
-            if initial_tab == crate::settings::ui::SettingsTab::Agents {
+        } else if let (Some(tab), Some(view)) = (target_tab, self.view.as_mut()) {
+            view.tab = tab;
+            if tab == crate::settings::ui::SettingsTab::Agents {
                 self.start_agents_scan(false);
             }
         }
@@ -1594,7 +1596,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if prompt_hooks_onboarding(self.locale) {
                         self.open_settings_at(
                             event_loop,
-                            crate::settings::ui::SettingsTab::Agents,
+                            Some(crate::settings::ui::SettingsTab::Agents),
                         );
                     }
                 }
@@ -1622,7 +1624,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::MenuClicked(MenuAction::Settings) => {
-                self.open_settings_at(event_loop, crate::settings::ui::SettingsTab::General);
+                self.open_settings_at(event_loop, None);
             }
             UserEvent::MenuClicked(MenuAction::CheckForUpdates) => {
                 self.start_manual_update_check(event_loop);
