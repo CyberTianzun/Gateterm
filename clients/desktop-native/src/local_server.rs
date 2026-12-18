@@ -18,6 +18,11 @@ use tokio::net::TcpListener;
 const BIND_RETRIES: usize = 10;
 const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 const DEFAULT_BUFFER_CAP: usize = 1024 * 1024;
+pub const SNAPSHOT_APP_SLUG: &str = "desktop-native";
+
+pub fn default_snapshot_path() -> Option<std::path::PathBuf> {
+    gateterm_server::session::persist::default_snapshot_path(SNAPSHOT_APP_SLUG)
+}
 
 pub fn display_host(ip: IpAddr) -> String {
     if ip.is_unspecified() {
@@ -117,6 +122,45 @@ impl LocalServerSupervisor {
 
     pub fn web_title(&self) -> Option<String> {
         self.web_title.get()
+    }
+
+    pub fn set_web_title(&self, title: Option<String>) {
+        self.web_title.set(title);
+    }
+
+    pub fn agents_install_enabled(&self) -> bool {
+        self.agents.install_enabled
+    }
+
+    fn current_app_state(&self) -> AppState {
+        AppState {
+            manager: self.manager.clone(),
+            token: self.token().to_string(),
+            launchers: self.launchers.clone(),
+            listen_port: self.listen_addr().map(|a| a.port()).unwrap_or(17683),
+            agents: self.agents,
+            agent_sessions: self.agent_sessions.clone(),
+            cloud: self.cloud.clone(),
+            web_title: self.web_title.clone(),
+            mcp: self.mcp.clone(),
+            files: self.files.clone(),
+            preview_tickets: Arc::new(gateterm_server::files::tickets::PreviewTicketStore::new()),
+        }
+    }
+
+    pub fn save_sessions_snapshot(&self, path: &std::path::Path) -> Result<()> {
+        let home = gateterm_server::agent::detect::DetectEnv::current_home();
+        let snapshot = gateterm_server::session::persist::collect_snapshot(
+            &self.manager,
+            &self.agent_sessions,
+            &home,
+        );
+        gateterm_server::session::persist::save_snapshot(path, &snapshot)
+    }
+
+    pub async fn restore_saved_sessions(&self, path: &std::path::Path) -> Vec<u64> {
+        let state = self.current_app_state();
+        gateterm_server::session::persist::take_and_restore_snapshot(path, &state).await
     }
 
     pub fn access_url(&self) -> String {
@@ -278,5 +322,62 @@ mod tests {
                 ("title".to_string(), "研发 1号+a&b=#测试".to_string()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn save_and_restore_sessions_roundtrips_and_consumes_snapshot_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap_path = dir.path().join("saved-sessions-desktop-native.json");
+
+        let mut sup = LocalServerSupervisor::start("127.0.0.1:0", "test-tok-123".to_string())
+            .await
+            .unwrap();
+        sup.set_web_title(Some("Dev Machine".to_string()));
+        assert_eq!(sup.web_title().as_deref(), Some("Dev Machine"));
+
+        #[cfg(windows)]
+        let sleep_cmd = vec![
+            "cmd.exe".to_string(),
+            "/c".to_string(),
+            "ping -n 30 127.0.0.1 > nul".to_string(),
+        ];
+        #[cfg(not(windows))]
+        let sleep_cmd = vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 30".to_string(),
+        ];
+
+        let s1 = sup
+            .manager()
+            .create(
+                Some("Native Build".to_string()),
+                Some(sleep_cmd),
+                Some(dir.path().to_string_lossy().to_string()),
+            )
+            .unwrap();
+        s1.set_manual_name(true);
+        assert_eq!(s1.launch_snapshot().name, "Native Build");
+
+        sup.save_sessions_snapshot(&snap_path).unwrap();
+        assert!(snap_path.exists());
+        sup.shutdown_all();
+
+        let mut sup2 = LocalServerSupervisor::start("127.0.0.1:0", "test-tok-123".to_string())
+            .await
+            .unwrap();
+        let restored = sup2.restore_saved_sessions(&snap_path).await;
+        assert_eq!(restored.len(), 1);
+        assert!(!snap_path.exists());
+
+        let list = sup2.manager().list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "Native Build");
+        let restored_sess = sup2.manager().get(restored[0]).unwrap();
+        assert!(restored_sess.launch_snapshot().manual_name);
+
+        let restored_again = sup2.restore_saved_sessions(&snap_path).await;
+        assert!(restored_again.is_empty());
+        sup2.shutdown_all();
     }
 }

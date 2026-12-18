@@ -1120,6 +1120,37 @@ fn render_local_server_section(
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(cx.theme().foreground)
                         .child(locale.t(
+                            "设备名称 / Web 标题 (Device Name / Web Title)",
+                            "Device Name / Web Title",
+                        )),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .child(Input::new(&workbench.embedded_web_title_input).small()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(locale.t(
+                            "留空使用默认 gateterm；设置后 Web 侧边栏、标题栏与手机扫码配对将显示该名称（点击下方「保存并应用」生效）。",
+                            "Leave blank for default gateterm. Displayed in Web sidebar, page title, and mobile QR pairing after clicking Save & Apply.",
+                        )),
+                ),
+        )
+        .child(
+            v_flex()
+                .w_full()
+                .min_w(px(0.0))
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(cx.theme().foreground)
+                        .child(locale.t(
                             "监听地址 (Host:Port，如 127.0.0.1:17683 或 0.0.0.0:17683)",
                             "Listen Address (Host:Port, e.g. 127.0.0.1:17683 or 0.0.0.0:17683)",
                         )),

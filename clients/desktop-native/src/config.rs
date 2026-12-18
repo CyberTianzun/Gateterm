@@ -208,6 +208,8 @@ pub struct DesktopClientConfig {
     #[serde(default = "default_embedded_token")]
     pub embedded_token: String,
     #[serde(default)]
+    pub hooks_prompted: bool,
+    #[serde(default)]
     pub servers: Vec<ServerProfile>,
 }
 
@@ -256,6 +258,7 @@ impl Default for DesktopClientConfig {
             start_embedded_server: true,
             embedded_listen: listen.clone(),
             embedded_token: token.clone(),
+            hooks_prompted: false,
             servers: vec![ServerProfile {
                 id: BUILTIN_LOCAL_SERVER_ID.to_string(),
                 name: "Local Gateterm".to_string(),
@@ -495,5 +498,23 @@ mod tests {
         let loaded = DesktopClientConfig::load_from(&path).unwrap();
         assert_eq!(loaded.font_size, 16.0);
         assert!(loaded.servers.iter().any(|s| s.is_embedded));
+    }
+
+    #[test]
+    fn hooks_prompted_defaults_false_for_legacy_toml_and_roundtrips_true() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.toml");
+        fs::write(
+            &path,
+            "font_size = 15.0\nembedded_listen = \"127.0.0.1:17683\"\nembedded_token = \"legacytok\"\n",
+        )
+        .unwrap();
+        let mut loaded = DesktopClientConfig::load_from(&path).unwrap();
+        assert!(!loaded.hooks_prompted);
+
+        loaded.hooks_prompted = true;
+        loaded.save_to(&path).unwrap();
+        let reloaded = DesktopClientConfig::load_from(&path).unwrap();
+        assert!(reloaded.hooks_prompted);
     }
 }

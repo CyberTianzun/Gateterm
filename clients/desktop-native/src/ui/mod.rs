@@ -3,6 +3,7 @@ pub mod chat_view;
 pub mod file_viewer_modal;
 pub mod history_modal;
 pub mod icons;
+pub mod lifecycle_modals;
 pub mod markdown;
 pub mod new_session_modal;
 pub mod open_path_modal;

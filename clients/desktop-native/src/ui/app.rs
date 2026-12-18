@@ -37,6 +37,10 @@ use super::file_viewer_modal::{
 };
 use super::history_modal::{HistoryModalState, render_history_modal};
 use super::icons::GatetermIcon;
+use super::lifecycle_modals::{
+    HooksOnboardingModalState, OnboardingDecision, QuitConfirmModalState,
+    decide_hooks_onboarding, render_hooks_onboarding_modal, render_quit_confirm_modal,
+};
 use super::markdown::{InlineImageCache, InlineImageKey, decode_render_image};
 use super::new_session_modal::{NewSessionModalState, filtered_launchers, render_new_session_modal};
 use super::open_path_modal::{
@@ -161,6 +165,8 @@ pub struct GatetermWorkbench {
     pub update_modal: UpdateModalState,
     pub open_path_modal: OpenPathModalState,
     pub file_viewer_modal: FileViewerModalState,
+    pub hooks_onboarding_modal: HooksOnboardingModalState,
+    pub quit_confirm_modal: QuitConfirmModalState,
     pub inline_image_cache: RefCell<InlineImageCache>,
     pub update_download_cancel: Option<tokio::sync::watch::Sender<bool>>,
     pub update_daily_task: Option<tokio::task::JoinHandle<()>>,
@@ -175,6 +181,7 @@ pub struct GatetermWorkbench {
     pub server_url_input: Entity<InputState>,
     pub server_token_input: Entity<InputState>,
     pub font_family_input: Entity<InputState>,
+    pub embedded_web_title_input: Entity<InputState>,
     pub embedded_listen_input: Entity<InputState>,
     pub embedded_token_input: Entity<InputState>,
     pub cloud_password_input: Entity<InputState>,
@@ -184,6 +191,8 @@ pub struct GatetermWorkbench {
     pub system_tray: Option<crate::system::tray::SystemTray>,
     pub quitting: bool,
     pub window_hidden_to_tray: bool,
+    pub initial_embedded_boot_done: bool,
+    pub restored_local_session_ids: Vec<u64>,
     pub last_viewport_size: (u16, u16),
     pub last_remembered_session: Option<(String, u64)>,
     pub pending_focus_terminal: bool,
@@ -413,8 +422,22 @@ impl GatetermWorkbench {
         settings_modal.pairing = crate::system::pairing::PairingState::new(
             init_listen,
             Some(config.embedded_token.as_str()),
-            None,
+            settings_modal.server_summary.web_title.as_deref(),
         );
+        let embedded_web_title_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(
+                    settings_modal
+                        .server_summary
+                        .web_title
+                        .clone()
+                        .unwrap_or_default(),
+                )
+                .placeholder(locale.t(
+                    "例如：主力工作站 / Mac Studio（留空默认 gateterm）",
+                    "e.g. Main Workstation / Mac Studio (blank for gateterm)",
+                ))
+        });
 
         let (tray_tx, mut tray_rx) = mpsc::unbounded_channel();
         let system_tray = match crate::system::tray::SystemTray::new(tray_tx, locale) {
@@ -446,32 +469,68 @@ impl GatetermWorkbench {
             let Some(entity) = weak_for_close.upgrade() else {
                 return true;
             };
-            let should_hide = {
+            enum CloseDecision {
+                HideToTray,
+                PromptQuit(usize),
+                QuitNow,
+            }
+            let decision = {
                 let wb = entity.read(cx);
-                !wb.quitting && wb.config.close_to_tray && wb.system_tray.is_some()
-            };
-            if should_hide {
-                entity.update(cx, |wb, cx| {
-                    wb.open_path_modal.close();
-                    wb.file_viewer_modal.hide_and_drop_webview(cx);
-                    wb.file_viewer_modal.close();
-                    wb.window_hidden_to_tray = true;
-                    wb.detach_all_tabs(cx);
-                });
-                crate::system::window_ext::hide_window_to_tray(window, cx);
-                false
-            } else {
-                entity.update(cx, |wb, cx| {
-                    wb.open_path_modal.close();
-                    wb.file_viewer_modal.hide_and_drop_webview(cx);
-                    wb.file_viewer_modal.close();
-                    wb.cancel_active_update_download();
-                    if let Some(daily) = wb.update_daily_task.take() {
-                        daily.abort();
+                if !wb.quitting && wb.config.close_to_tray && wb.system_tray.is_some() {
+                    CloseDecision::HideToTray
+                } else if !wb.quitting {
+                    let active = wb.active_local_session_count();
+                    if active > 0 {
+                        CloseDecision::PromptQuit(active)
+                    } else {
+                        CloseDecision::QuitNow
                     }
-                    wb.shutdown_all_connections(cx);
-                });
-                true
+                } else {
+                    CloseDecision::QuitNow
+                }
+            };
+            match decision {
+                CloseDecision::HideToTray => {
+                    entity.update(cx, |wb, cx| {
+                        wb.open_path_modal.close();
+                        wb.file_viewer_modal.hide_and_drop_webview(cx);
+                        wb.file_viewer_modal.close();
+                        wb.window_hidden_to_tray = true;
+                        wb.detach_all_tabs(cx);
+                    });
+                    crate::system::window_ext::hide_window_to_tray(window, cx);
+                    false
+                }
+                CloseDecision::PromptQuit(active) => {
+                    entity.update(cx, |wb, cx| {
+                        wb.open_path_modal.close();
+                        wb.file_viewer_modal.hide_and_drop_webview(cx);
+                        wb.file_viewer_modal.close();
+                        wb.quit_confirm_modal.active_sessions = active;
+                        wb.quit_confirm_modal.open = true;
+                        cx.notify();
+                    });
+                    false
+                }
+                CloseDecision::QuitNow => {
+                    entity.update(cx, |wb, cx| {
+                        if !wb.quitting
+                            && let Some(snap_path) = crate::local_server::default_snapshot_path()
+                        {
+                            gateterm_server::session::persist::clear_snapshot(&snap_path);
+                        }
+                        wb.quitting = true;
+                        wb.open_path_modal.close();
+                        wb.file_viewer_modal.hide_and_drop_webview(cx);
+                        wb.file_viewer_modal.close();
+                        wb.cancel_active_update_download();
+                        if let Some(daily) = wb.update_daily_task.take() {
+                            daily.abort();
+                        }
+                        wb.shutdown_all_connections(cx);
+                    });
+                    true
+                }
             }
         });
 
@@ -499,6 +558,8 @@ impl GatetermWorkbench {
             update_modal: UpdateModalState::default(),
             open_path_modal: OpenPathModalState::default(),
             file_viewer_modal: FileViewerModalState::default().with_focus_handle(cx.focus_handle()),
+            hooks_onboarding_modal: HooksOnboardingModalState::default(),
+            quit_confirm_modal: QuitConfirmModalState::default(),
             inline_image_cache: RefCell::new(InlineImageCache::default()),
             update_download_cancel: None,
             update_daily_task: None,
@@ -512,6 +573,7 @@ impl GatetermWorkbench {
             server_url_input,
             server_token_input,
             font_family_input,
+            embedded_web_title_input,
             embedded_listen_input,
             embedded_token_input,
             cloud_password_input,
@@ -520,6 +582,8 @@ impl GatetermWorkbench {
             system_tray,
             quitting: false,
             window_hidden_to_tray: false,
+            initial_embedded_boot_done: false,
+            restored_local_session_ids: Vec::new(),
             last_viewport_size: (100, 30),
             last_remembered_session: None,
             pending_focus_terminal: true,
@@ -835,6 +899,17 @@ impl GatetermWorkbench {
                         if let Some(daily) = this.update_daily_task.take() {
                             daily.abort();
                         }
+                        if let Some(sup) = &this.local_supervisor
+                            && sup.session_count() > 0
+                            && let Some(snap_path) = crate::local_server::default_snapshot_path()
+                        {
+                            if let Err(err) = sup.save_sessions_snapshot(&snap_path) {
+                                tracing::warn!(
+                                    error = %format!("{err:#}"),
+                                    "Failed to save sessions snapshot before self-update restart"
+                                );
+                            }
+                        }
                         this.shutdown_all_connections(cx);
                         match gateterm_updater::spawn_apply_helper(
                             &staged,
@@ -1012,15 +1087,135 @@ impl GatetermWorkbench {
                 self.open_log_file();
             }
             TrayAction::Quit => {
-                self.cancel_active_update_download();
-                if let Some(daily) = self.update_daily_task.take() {
-                    daily.abort();
-                }
-                self.quitting = true;
-                self.shutdown_all_connections(cx);
-                cx.quit();
+                self.request_quit_application(window, cx);
             }
         }
+    }
+
+    pub fn active_local_session_count(&self) -> usize {
+        self.local_supervisor
+            .as_ref()
+            .map(|s| s.session_count())
+            .unwrap_or(0)
+    }
+
+    pub fn request_quit_application(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quitting {
+            return;
+        }
+        let active = self.active_local_session_count();
+        if active > 0 {
+            crate::system::window_ext::show_and_focus_window(window, cx);
+            self.restore_session_after_show(cx);
+            if self.open_path_modal.open {
+                self.open_path_modal.close();
+            }
+            if self.file_viewer_modal.open {
+                self.file_viewer_modal.hide_and_drop_webview(cx);
+                self.file_viewer_modal.close();
+            }
+            self.quit_confirm_modal.active_sessions = active;
+            self.quit_confirm_modal.open = true;
+            cx.notify();
+        } else {
+            self.confirm_quit_with_choice(false, cx);
+        }
+    }
+
+    pub fn close_quit_confirm_modal(&mut self, cx: &mut Context<Self>) {
+        self.quit_confirm_modal.open = false;
+        self.pending_focus_terminal = true;
+        cx.notify();
+    }
+
+    pub fn confirm_quit_with_choice(&mut self, save_sessions: bool, cx: &mut Context<Self>) {
+        self.quit_confirm_modal.open = false;
+        if let Some(snap_path) = crate::local_server::default_snapshot_path() {
+            if save_sessions {
+                if let Some(sup) = &self.local_supervisor
+                    && let Err(err) = sup.save_sessions_snapshot(&snap_path)
+                {
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "Failed to save sessions snapshot on quit"
+                    );
+                }
+            } else {
+                gateterm_server::session::persist::clear_snapshot(&snap_path);
+            }
+        }
+        self.cancel_active_update_download();
+        if let Some(daily) = self.update_daily_task.take() {
+            daily.abort();
+        }
+        self.quitting = true;
+        self.shutdown_all_connections(cx);
+        cx.quit();
+    }
+
+    pub fn close_hooks_onboarding_modal(&mut self, cx: &mut Context<Self>) {
+        self.hooks_onboarding_modal.open = false;
+        self.pending_focus_terminal = true;
+        cx.notify();
+    }
+
+    pub fn accept_hooks_onboarding_to_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hooks_onboarding_modal.open = false;
+        self.settings_modal.section = super::settings_modal::SettingsSection::AgentHooks;
+        self.open_settings_modal(window, cx);
+    }
+
+    fn maybe_check_hooks_onboarding(&mut self, cx: &mut Context<Self>) {
+        if self.config.hooks_prompted
+            || std::env::var("GATETERM_SKIP_ONBOARDING").ok().as_deref() == Some("1")
+        {
+            return;
+        }
+        let Some((listen_port, install_enabled)) = self.local_supervisor.as_ref().and_then(|sup| {
+            sup.listen_addr()
+                .map(|addr| (addr.port(), sup.agents_install_enabled()))
+        }) else {
+            return;
+        };
+
+        let task = Tokio::spawn_result(cx, async move {
+            tokio::task::spawn_blocking(move || {
+                let env = gateterm_server::agent::detect::DetectEnv::current();
+                let statuses = gateterm_server::agent::scan(&env, listen_port);
+                decide_hooks_onboarding(false, install_enabled, &statuses)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Agent hooks onboarding scan panicked: {e}"))
+        });
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(decision) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.config.hooks_prompted || this.quitting {
+                        return;
+                    }
+                    match decision {
+                        OnboardingDecision::SkipAlreadyPrompted
+                        | OnboardingDecision::SkipDisabled => {}
+                        OnboardingDecision::MarkSilentInstalled => {
+                            this.config.hooks_prompted = true;
+                            let _ = this.config.save();
+                        }
+                        OnboardingDecision::PromptUser => {
+                            this.config.hooks_prompted = true;
+                            let _ = this.config.save();
+                            this.hooks_onboarding_modal.open = true;
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn refresh_tray_status(&mut self) {
@@ -1086,6 +1281,9 @@ impl GatetermWorkbench {
             .parse()
             .unwrap_or_else(|_| "127.0.0.1:17683".parse().unwrap());
         let token = self.config.embedded_token.clone();
+        let configured_title = self.settings_modal.server_summary.web_title.clone();
+        let is_initial_boot = !self.initial_embedded_boot_done;
+        self.initial_embedded_boot_done = true;
         let prev = self.local_supervisor.take();
 
         if let Some(conn) = self.servers.get_mut(LOCAL_SERVER_ID) {
@@ -1094,18 +1292,39 @@ impl GatetermWorkbench {
         cx.notify();
 
         let task = Tokio::spawn_result(cx, async move {
-            let mut sup = prev.unwrap_or_else(LocalServerSupervisor::from_system_config);
+            let mut sup = match prev {
+                Some(existing) => existing,
+                None => {
+                    let fresh = LocalServerSupervisor::from_system_config();
+                    if configured_title.is_some() {
+                        fresh.set_web_title(configured_title);
+                    }
+                    fresh
+                }
+            };
             sup.start_or_rebind(listen_addr, token).await?;
-            Ok(sup)
+            let restored_ids = if is_initial_boot {
+                if let Some(snap_path) = crate::local_server::default_snapshot_path() {
+                    sup.restore_saved_sessions(&snap_path).await
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            Ok((sup, restored_ids))
         });
 
         cx.spawn(async move |this, cx| {
             match task.await {
-                Ok(supervisor) => {
+                Ok((supervisor, restored_ids)) => {
                     let base_url = supervisor.base_url();
                     let token = supervisor.token().to_string();
                     let _ = this.update(cx, |this, cx| {
                         this.local_supervisor = Some(supervisor);
+                        if !restored_ids.is_empty() {
+                            this.restored_local_session_ids = restored_ids;
+                        }
                         if let Some(conn) = this.servers.get_mut(LOCAL_SERVER_ID) {
                             conn.profile.base_url = base_url;
                             conn.profile.token = token;
@@ -1119,6 +1338,9 @@ impl GatetermWorkbench {
                         this.refresh_pairing_from_supervisor();
                         this.refresh_tray_status();
                         this.connect_server(LOCAL_SERVER_ID, cx);
+                        if is_initial_boot {
+                            this.maybe_check_hooks_onboarding(cx);
+                        }
                         if this.settings_modal.open
                             && this.settings_modal.section
                                 == super::settings_modal::SettingsSection::Mcp
@@ -1324,7 +1546,16 @@ impl GatetermWorkbench {
                         && server_id == self.active_server_id
                         && self.tabs.is_empty()
                     {
-                        if let Some(first) = conn.sessions.first() {
+                        if server_id == LOCAL_SERVER_ID
+                            && !self.restored_local_session_ids.is_empty()
+                        {
+                            let restored = std::mem::take(&mut self.restored_local_session_ids);
+                            conn.auto_created_initial = true;
+                            first_session_to_open = restored
+                                .into_iter()
+                                .find(|id| conn.sessions.iter().any(|s| s.id == *id))
+                                .or_else(|| conn.sessions.first().map(|s| s.id));
+                        } else if let Some(first) = conn.sessions.first() {
                             first_session_to_open = Some(first.id);
                         } else if !conn.auto_created_initial {
                             conn.auto_created_initial = true;
@@ -3130,6 +3361,15 @@ impl GatetermWorkbench {
         self.settings_modal.autostart_enabled =
             crate::system::autostart::is_enabled().unwrap_or(false);
         self.settings_modal.server_summary = crate::system::configfile::load_server_summary();
+        let active_web_title = self
+            .local_supervisor
+            .as_ref()
+            .and_then(|s| s.web_title())
+            .or_else(|| self.settings_modal.server_summary.web_title.clone())
+            .unwrap_or_default();
+        self.embedded_web_title_input.update(cx, |s, cx| {
+            s.set_value(active_web_title, window, cx);
+        });
         self.settings_modal.local_cloud_account = crate::system::cloud::status_from_local_creds();
         self.settings_modal.mcp_reveal_token = false;
         self.settings_modal.mcp_copied_key = None;
@@ -3449,6 +3689,7 @@ impl GatetermWorkbench {
                     &path,
                     addr,
                     Some(&self.config.embedded_token),
+                    self.settings_modal.server_summary.web_title.as_deref(),
                     self.config.language,
                 );
             }
@@ -3670,17 +3911,28 @@ impl GatetermWorkbench {
             raw_token
         };
 
+        let raw_web_title = self.embedded_web_title_input.read(cx).value().to_string();
+        let normalized_title = gateterm_server::config::normalize_web_title(Some(raw_web_title));
+
         self.config.embedded_listen = normalized_listen.clone();
         self.config.embedded_token = token.clone();
         self.embedded_listen_input.update(cx, |s, cx| {
             s.set_value(normalized_listen, window, cx);
         });
+        self.embedded_web_title_input.update(cx, |s, cx| {
+            s.set_value(normalized_title.clone().unwrap_or_default(), window, cx);
+        });
+        self.settings_modal.server_summary.web_title = normalized_title.clone();
+        if let Some(sup) = &self.local_supervisor {
+            sup.set_web_title(normalized_title.clone());
+        }
         let _ = self.config.save();
         if let Ok(path) = crate::system::configfile::default_path() {
             let _ = crate::system::configfile::save_shared_server_config(
                 &path,
                 listen_sock,
                 Some(&token),
+                normalized_title.as_deref(),
                 self.config.language,
             );
         }
@@ -3854,7 +4106,7 @@ impl GatetermWorkbench {
             _ => cx.theme().muted_foreground,
         };
         let srv_name: SharedString = conn
-            .map(|c| c.profile.name.clone())
+            .map(|c| self.server_display_name(c))
             .unwrap_or_else(|| "Gateterm".to_string())
             .into();
 
@@ -4200,6 +4452,18 @@ impl GatetermWorkbench {
         )
     }
 
+    fn server_display_name(&self, conn: &ServerConnection) -> String {
+        if conn.profile.is_embedded {
+            self.local_supervisor
+                .as_ref()
+                .and_then(|s| s.web_title())
+                .or_else(|| self.settings_modal.server_summary.web_title.clone())
+                .unwrap_or_else(|| conn.profile.name.clone())
+        } else {
+            conn.profile.name.clone()
+        }
+    }
+
     #[inline(never)]
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let locale = self.locale;
@@ -4257,7 +4521,7 @@ impl GatetermWorkbench {
                                     gpui::FontWeight::NORMAL
                                 })
                                 .text_color(cx.theme().foreground)
-                                .child(SharedString::from(conn.profile.name.clone())),
+                                .child(SharedString::from(self.server_display_name(conn))),
                         ),
                 )
                 .child({
@@ -4655,6 +4919,8 @@ impl Render for GatetermWorkbench {
             && !self.update_modal.open
             && !self.open_path_modal.open
             && !self.file_viewer_modal.open
+            && !self.hooks_onboarding_modal.open
+            && !self.quit_confirm_modal.open
             && !self.terminal_search_open
         {
             if let Some(tab) = self.tabs.get(self.active_tab_idx) {
@@ -4745,6 +5011,8 @@ impl Render for GatetermWorkbench {
         let update_modal = render_update_modal(self, cx);
         let open_path_modal = render_open_path_modal(self, cx);
         let file_viewer_modal = render_file_viewer_modal(self, window, cx);
+        let hooks_onboarding_modal = render_hooks_onboarding_modal(self, cx);
+        let quit_confirm_modal = render_quit_confirm_modal(self, cx);
 
         let main_workspace = v_flex()
             .size_full()
@@ -4791,7 +5059,15 @@ impl Render for GatetermWorkbench {
                 let key = ev.keystroke.key.to_ascii_lowercase();
                 let m = &ev.keystroke.modifiers;
                 if key == "escape" && !m.control && !m.alt && !m.platform && !m.shift {
-                    if this.file_viewer_modal.open {
+                    if this.quit_confirm_modal.open {
+                        this.close_quit_confirm_modal(cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    } else if this.hooks_onboarding_modal.open {
+                        this.close_hooks_onboarding_modal(cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    } else if this.file_viewer_modal.open {
                         this.close_file_viewer(window, cx);
                         window.prevent_default();
                         cx.stop_propagation();
@@ -4903,6 +5179,8 @@ impl Render for GatetermWorkbench {
                     || this.history_modal.open
                     || this.server_dialog.open
                     || this.update_modal.open
+                    || this.hooks_onboarding_modal.open
+                    || this.quit_confirm_modal.open
                 {
                     return;
                 }
@@ -4935,6 +5213,8 @@ impl Render for GatetermWorkbench {
             .children(update_modal)
             .children(open_path_modal)
             .children(file_viewer_modal)
+            .children(hooks_onboarding_modal)
+            .children(quit_confirm_modal)
     }
 }
 
