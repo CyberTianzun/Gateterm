@@ -383,7 +383,7 @@ pub(super) async fn resolve_session(
     .flatten()
 }
 
-pub(super) async fn watch_agent(
+pub(crate) async fn watch_agent(
     state: &AppState,
     adapter: &dyn super::AgentAdapter,
     session: &AgentSession,

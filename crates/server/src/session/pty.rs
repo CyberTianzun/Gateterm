@@ -173,6 +173,7 @@ pub struct Session {
     /// PTY 的根进程,用来把终端内的 CLI 与共享后台进程区分开。
     pub process_id: Option<u32>,
     created_at: u64,
+    launch_command: Option<Vec<String>>,
     window_size: WindowSize,
     shared: Mutex<Shared>,
     writer: Mutex<Option<Box<dyn Write + Send>>>,
@@ -288,6 +289,16 @@ pub struct Launch {
     pub cwd: Option<String>,
 }
 
+/// 供退出保存与启动恢复读取的会话启动快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionLaunchSnapshot {
+    pub id: u64,
+    pub name: String,
+    pub manual_name: bool,
+    pub launch_command: Option<Vec<String>>,
+    pub cwd: Option<String>,
+}
+
 /// Returns clipboard-trigger env overrides to inject into a spawned PTY without overwriting
 /// variables already inherited from the host environment.
 pub(crate) fn clipboard_env_overrides(
@@ -340,6 +351,7 @@ impl Session {
         clipboard: ClipboardConfig,
         server_id: Option<&str>,
     ) -> Result<Arc<Session>> {
+        let launch_command = launch.command.clone();
         // 只有 Windows 分支会改写 argv
         #[allow(unused_mut)]
         let mut argv = launch
@@ -434,6 +446,7 @@ impl Session {
             id,
             process_id: child.process_id(),
             created_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            launch_command,
             window_size,
             shared: Mutex::new(Shared {
                 name,
@@ -841,6 +854,21 @@ impl Session {
         self.shared.lock().unwrap().manual_name
     }
 
+    pub fn set_manual_name(&self, locked: bool) {
+        self.shared.lock().unwrap().manual_name = locked;
+    }
+
+    pub fn launch_snapshot(&self) -> SessionLaunchSnapshot {
+        let shared = self.shared.lock().unwrap();
+        SessionLaunchSnapshot {
+            id: self.id,
+            name: shared.name.clone(),
+            manual_name: shared.manual_name,
+            launch_command: self.launch_command.clone(),
+            cwd: shared.cwd.clone(),
+        }
+    }
+
     pub fn terminal_title_state(&self) -> Option<TitleState> {
         self.shared.lock().unwrap().grid.current_title_state()
     }
@@ -912,6 +940,7 @@ pub(crate) mod test_support {
             id: 1,
             process_id: None,
             created_at: 0,
+            launch_command: None,
             window_size: WindowSize::Latest,
             shared: Mutex::new(Shared {
                 name: "test".into(),

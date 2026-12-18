@@ -457,13 +457,18 @@ impl AgentSessionStore {
     }
 
     pub fn active_agent_for_session(&self, session_id: u64) -> Option<(String, String)> {
+        self.active_agent_snapshot_for_session(session_id)
+            .map(|s| (s.agent_id, s.agent_session_id))
+    }
+
+    pub fn active_agent_snapshot_for_session(&self, session_id: u64) -> Option<AgentSession> {
         self.sessions
             .lock()
             .unwrap()
             .values()
             .filter(|s| s.session == Some(session_id) && s.state != AgentState::Done)
             .max_by_key(|s| s.revision)
-            .map(|s| (s.agent_id.clone(), s.agent_session_id.clone()))
+            .cloned()
     }
 
     pub fn apply_auto_title(

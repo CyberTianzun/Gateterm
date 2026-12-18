@@ -27,6 +27,7 @@ const SHELL_PROBE_GUARD_ENV: &str = "GATETERM_PATH_PROBE";
 
 /// 检测所依赖的外部环境。**PATH 必须显式传入**,不在函数里读全局环境 ——
 /// 否则单测会读到开发机上真实存在的 `claude`,把「没装」的用例全部染成「装了」。
+#[derive(Debug, Clone)]
 pub struct DetectEnv {
     pub home: PathBuf,
     pub path: Option<OsString>,

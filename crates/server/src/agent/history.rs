@@ -50,7 +50,7 @@ pub struct Catalog {
     pub(crate) entries: Vec<Entry>,
     truncated: bool,
     skipped: usize,
-    pub(super) launched: HashMap<(String, String), u64>,
+    pub(crate) launched: HashMap<(String, String), u64>,
     agents: Vec<Value>,
 }
 
@@ -360,16 +360,20 @@ pub fn scan(env: &DetectEnv) -> Catalog {
     catalog
 }
 
-fn resume_command(entry: &Entry, env: &DetectEnv) -> Result<Vec<String>, &'static str> {
-    if !safe_id(&entry.agent_session_id) {
+pub(crate) fn build_resume_command(
+    agent_id: &str,
+    agent_session_id: &str,
+    cwd: Option<&str>,
+    transcript_path: Option<&Path>,
+    env: &DetectEnv,
+) -> Result<Vec<String>, &'static str> {
+    if !safe_id(agent_session_id) {
         return Err("not-found");
     }
-    let spec = super::find(&entry.agent_id)
+    let spec = super::find(agent_id)
         .and_then(|a| a.resume_spec())
         .ok_or("unsupported-agent")?;
-    let cwd = entry
-        .cwd
-        .as_deref()
+    let cwd = cwd
         .filter(|p| Path::new(p).is_dir())
         .ok_or("missing-directory")?;
     if cwd.is_empty() {
@@ -377,8 +381,12 @@ fn resume_command(entry: &Entry, env: &DetectEnv) -> Result<Vec<String>, &'stati
     }
     let executable = detect::on_path(env, spec.cli).ok_or("missing-cli")?;
     let target = match spec.target {
-        ResumeTarget::SessionId => entry.agent_session_id.clone(),
-        ResumeTarget::TranscriptPath => entry.path.to_string_lossy().into_owned(),
+        ResumeTarget::SessionId => agent_session_id.to_string(),
+        ResumeTarget::TranscriptPath => transcript_path
+            .filter(|p| p.is_file())
+            .ok_or("not-found")?
+            .to_string_lossy()
+            .into_owned(),
     };
     let command = vec![
         executable.to_string_lossy().into_owned(),
@@ -405,6 +413,16 @@ fn resume_command(entry: &Entry, env: &DetectEnv) -> Result<Vec<String>, &'stati
         ]);
     }
     Ok(command)
+}
+
+fn resume_command(entry: &Entry, env: &DetectEnv) -> Result<Vec<String>, &'static str> {
+    build_resume_command(
+        &entry.agent_id,
+        &entry.agent_session_id,
+        entry.cwd.as_deref(),
+        Some(&entry.path),
+        env,
+    )
 }
 
 /// Start one background scan; reads keep using the previous immutable index until it is ready.
