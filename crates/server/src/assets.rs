@@ -24,13 +24,22 @@ fn escape_html(input: &str) -> String {
     out
 }
 
-/// 按配置的自定义标题重写内嵌 `index.html` 的 `<title>` 标签。
+/// 按配置的自定义标题重写内嵌 `index.html` 的 `<title>` 与侧边栏 `#logo`。
 ///
-/// 只替换第一处 `<title>gateterm</title>`,保持侧边栏 `<span id="logo">gateterm</span>` 等不变。
+/// 非空 `web_title` 时页面 `<title>` 为 `{web_title} - gateterm`，侧边栏 `#logo` 直接显示 `{web_title}`；
+/// 未设置或纯空白时均保持默认 `gateterm`。
 pub fn render_index_html(html: &str, web_title: Option<&str>) -> String {
-    let title = crate::config::format_web_title(web_title);
-    let escaped = escape_html(&title);
-    html.replacen("<title>gateterm</title>", &format!("<title>{escaped}</title>"), 1)
+    let Some(custom) = crate::config::normalize_web_title(web_title.map(str::to_string)) else {
+        return html.to_string();
+    };
+    let escaped_custom = escape_html(&custom);
+    let escaped_title = escape_html(&crate::config::format_web_title(Some(&custom)));
+    html.replacen("<title>gateterm</title>", &format!("<title>{escaped_title}</title>"), 1)
+        .replacen(
+            r#"<span id="logo">gateterm</span>"#,
+            &format!(r#"<span id="logo" title="{escaped_custom}">{escaped_custom}</span>"#),
+            1,
+        )
 }
 
 pub async fn static_handler(State(state): State<AppState>, uri: Uri) -> Response {
@@ -80,16 +89,17 @@ mod tests {
     }
 
     #[test]
-    fn render_index_html_replaces_only_title_and_escapes_html() {
+    fn render_index_html_replaces_title_and_logo_and_escapes_html() {
         let html = "<head><title>gateterm</title></head><body><span id=\"logo\">gateterm</span></body>";
         let custom = render_index_html(html, Some("prod-01"));
         assert!(custom.contains("<title>prod-01 - gateterm</title>"));
-        assert!(custom.contains(r#"<span id="logo">gateterm</span>"#));
+        assert!(custom.contains(r#"<span id="logo" title="prod-01">prod-01</span>"#));
+        assert!(!custom.contains(r#"<span id="logo">gateterm</span>"#));
 
         let injected = render_index_html(html, Some(r#"</title><script>alert(1)</script> & "x" 'y'"#));
-        assert!(injected.contains(
-            "<title>&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;x&quot; &#39;y&#39; - gateterm</title>"
-        ));
+        let escaped = "&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt; &amp; &quot;x&quot; &#39;y&#39;";
+        assert!(injected.contains(&format!("<title>{escaped} - gateterm</title>")));
+        assert!(injected.contains(&format!(r#"<span id="logo" title="{escaped}">{escaped}</span>"#)));
         assert!(!injected.contains("<script>"));
     }
 }

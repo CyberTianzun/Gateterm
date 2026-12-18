@@ -7,7 +7,7 @@ const result = await build({
   entryPoints: [fileURLToPath(new URL("../src/auth.ts", import.meta.url))],
   bundle: true, format: "esm", write: false,
 });
-const { readToken } = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`);
+const { readToken, readInitialTitleFromUrl } = await import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString("base64")}`);
 
 afterEach(() => {
   for (const key of ["location", "history", "localStorage", "prompt"]) delete globalThis[key];
@@ -122,4 +122,12 @@ test("fragment title without token leaves location.href completely unchanged", (
   assert.equal(readToken("Token:"), "saved-token");
   assert.equal(location.href, url);
   assert.deepEqual(replacements, []);
+});
+
+test("readInitialTitleFromUrl extracts normalized custom machine title before readToken strips hash", () => {
+  browser("https://example.com/#token=secret&title=%20Mac%0AStudio%20");
+  assert.equal(readInitialTitleFromUrl(), "Mac Studio");
+  assert.equal(readToken("Token:"), "secret");
+  assert.equal(readInitialTitleFromUrl(), "");
+  assert.equal(readInitialTitleFromUrl("https://example.com/?title=Dev+Box"), "Dev Box");
 });

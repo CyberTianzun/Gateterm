@@ -26,7 +26,7 @@ async fn custom_web_title_applies_to_root_index_and_spa_fallback_and_updates_liv
         assert_eq!(res.headers()["cache-control"], "no-cache");
         let body = res.text().await.unwrap();
         assert!(body.contains("<title>prod-01 - gateterm</title>"), "path={path}: {body}");
-        assert!(body.contains(r#"<span id="logo">gateterm</span>"#), "path={path}: {body}");
+        assert!(body.contains(r#"<span id="logo" title="prod-01">prod-01</span>"#), "path={path}: {body}");
     }
 
     title.set(Some(r#"dev <2> & "ok""#.into()));
@@ -35,8 +35,13 @@ async fn custom_web_title_applies_to_root_index_and_spa_fallback_and_updates_liv
         body.contains("<title>dev &lt;2&gt; &amp; &quot;ok&quot; - gateterm</title>"),
         "{body}"
     );
+    assert!(
+        body.contains(r#"<span id="logo" title="dev &lt;2&gt; &amp; &quot;ok&quot;">dev &lt;2&gt; &amp; &quot;ok&quot;</span>"#),
+        "{body}"
+    );
 
     title.set(Some("   ".into()));
     let body = reqwest::get(format!("http://{addr}/")).await.unwrap().text().await.unwrap();
     assert!(body.contains("<title>gateterm</title>"), "{body}");
+    assert!(body.contains(r#"<span id="logo">gateterm</span>"#), "{body}");
 }

@@ -10,10 +10,19 @@ import "@xterm/xterm/css/xterm.css";
 import { GateClient } from "./client";
 import { createRefitScheduler, sanitizeDimensions } from "./terminal-size";
 import { writeClipboard } from "./clipboard";
-import { readToken } from "./auth";
+import { readInitialTitleFromUrl, readToken } from "./auth";
 import { mountCloudStatus } from "./cloud";
 import { mountUpdateStatus } from "./update";
-import { type GateConfig, loadConfig, saveConfig, toTerminalOptions } from "./config";
+import {
+  DEFAULT_SIDEBAR_WIDTH,
+  type GateConfig,
+  loadConfig,
+  MAX_SIDEBAR_WIDTH,
+  MIN_SIDEBAR_WIDTH,
+  saveConfig,
+  type SidebarPosition,
+  toTerminalOptions,
+} from "./config";
 import { ensureFontLoaded } from "./fonts";
 import { resolveTheme } from "./theme-catalog";
 import { swallowTerminalQueries, termColors } from "./queries";
@@ -22,8 +31,10 @@ import { mountSettings } from "./settings";
 import { installMouseEventPolicy, type MouseEventPolicy } from "./mouse";
 import { type Launcher, fetchLaunchers } from "./launchers";
 import { type MsgKey, localeTag, navigatorLanguages, resolveLocale, setLocale, subscribe, t } from "./i18n";
-import { iconSvg } from "./icons";
+import { iconSvg, type UiIconName } from "./icons";
+import { extractTitlePrefix } from "./mcp";
 import { mountNewSessionMenu } from "./new-session";
+import { mountPopoverMenu } from "./popover-menu";
 import {
   browserShortcut,
   KeyboardAdapter,
@@ -156,13 +167,26 @@ function leaveChatView() {
 let chatFallback: string | null = null;
 
 let config: GateConfig = loadConfig(resolveTheme);
+let lastVisiblePosition: Exclude<SidebarPosition, "hidden"> =
+  config.ui.sidebarPosition === "hidden" ? "left" : config.ui.sidebarPosition;
 const narrowSidebar = window.matchMedia("(max-width: 768px)");
 // 语言先于任何一次渲染定下来:下面 mountSettings / mountNewSessionMenu 在模块
 // 求值时就会铺一批静态文案,那时 t() 必须已经指向对的词条表。
 applyLocale();
+// 在 readToken 剥离 URL hash 里的 title 参数前先提取一次,作为服务端未改写 HTML 时的回退
+const initialUrlTitle = readInitialTitleFromUrl();
 // Resolve once per page. WebSocket, background refreshes and user actions all
 // share this value, including when the user cancels or browser storage is blocked.
 const authToken = readToken(t("app.tokenPrompt"));
+const machineName = extractTitlePrefix(BASE_TITLE) || initialUrlTitle;
+
+function syncLogoName(): void {
+  const logoEl = $("logo");
+  const label = machineName || "gateterm";
+  logoEl.textContent = label;
+  if (machineName) logoEl.title = machineName;
+  else logoEl.removeAttribute("title");
+}
 let serverConnected = false;
 const fileViewer = createFileViewer({
   getToken: token,
@@ -283,7 +307,10 @@ function applyStaticText() {
   for (const node of Array.from(document.querySelectorAll<HTMLElement>("[data-i18n-title]"))) {
     const label = t(node.dataset.i18nTitle as MsgKey);
     node.title = label;
-    if (node.tagName === "BUTTON" && node.textContent?.trim() === "") {
+    if (
+      (node.tagName === "BUTTON" && node.textContent?.trim() === "") ||
+      node.getAttribute("role") === "separator"
+    ) {
       node.setAttribute("aria-label", label);
     }
   }
@@ -450,37 +477,90 @@ function renderSidebar() {
     nav.appendChild(row);
   }
   syncViewToggle();
+  if (config.ui.sidebarPosition === "top" || config.ui.sidebarPosition === "bottom") {
+    nav.querySelector<HTMLElement>(".srow.active")?.scrollIntoView?.({
+      block: "nearest",
+      inline: "nearest",
+    });
+  }
+}
+
+function isDrawerPosition(position: SidebarPosition): boolean {
+  return (position === "left" || position === "right") && narrowSidebar.matches;
+}
+
+function clampSidebarWidth(raw: number): number {
+  const maxAllowed = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, window.innerWidth - 200));
+  return Math.round(Math.min(maxAllowed, Math.max(MIN_SIDEBAR_WIDTH, raw)));
+}
+
+function syncSidebarWidth(): void {
+  const position = config.ui.sidebarPosition;
+  const sidebar = $("sidebar");
+  const resizer = $("sidebar-resizer");
+  const verticalDesktop = (position === "left" || position === "right") && !narrowSidebar.matches;
+  resizer.hidden = !verticalDesktop;
+  if (verticalDesktop) {
+    const effective = clampSidebarWidth(config.ui.sidebarWidth);
+    sidebar.style.width = `${effective}px`;
+    resizer.setAttribute("aria-valuemin", String(MIN_SIDEBAR_WIDTH));
+    resizer.setAttribute("aria-valuemax", String(MAX_SIDEBAR_WIDTH));
+    resizer.setAttribute("aria-valuenow", String(effective));
+  } else {
+    sidebar.style.width = "";
+  }
+}
+
+function sidebarButtonIcon(position: SidebarPosition): UiIconName {
+  switch (position) {
+    case "right":
+      return "sidebar-pin-right";
+    case "top":
+      return "sidebar-pin-top";
+    case "bottom":
+      return "sidebar-pin-bottom";
+    case "left":
+    default:
+      return "sidebar-pin-left";
+  }
 }
 
 function setDrawer(open: boolean) {
-  open = open && config.ui.sidebarPosition !== "hidden" && narrowSidebar.matches;
+  const position = config.ui.sidebarPosition;
+  const drawer = isDrawerPosition(position);
+  open = open && drawer;
   document.body.classList.toggle("sidebar-open", open);
   $("scrim").hidden = !open;
-  $("sidebar").inert = config.ui.sidebarPosition === "hidden" || (narrowSidebar.matches && !open);
+  $("sidebar").inert = position === "hidden" || (drawer && !open);
   $("menu").setAttribute("aria-expanded", String(open));
 }
 
 function syncSidebarPosition() {
   const position = config.ui.sidebarPosition;
+  if (position !== "hidden") {
+    lastVisiblePosition = position;
+  }
   document.body.dataset.sidebarPosition = position;
   $("sidebar").hidden = position === "hidden";
   $("sidebar-show").hidden = position !== "hidden";
   const button = $("sidebar-position");
-  const label = position === "left" ? t("sidebar.pinRight") : t("sidebar.hide");
+  const label = t("sidebar.positionMenu");
   button.title = label;
   button.setAttribute("aria-label", label);
+  $("sidebar-show").title = t("sidebar.show");
   $("sidebar-show").setAttribute("aria-label", t("sidebar.show"));
-  button.innerHTML = iconSvg(position === "left" ? "sidebar-pin-right" : "sidebar-hide");
+  button.innerHTML = iconSvg(sidebarButtonIcon(position === "hidden" ? lastVisiblePosition : position));
+  syncSidebarWidth();
   setDrawer(document.body.classList.contains("sidebar-open"));
   scheduleRefit();
 }
 
-function setSidebarPosition(position: GateConfig["ui"]["sidebarPosition"]) {
+function setSidebarPosition(position: SidebarPosition) {
   config = { ...config, ui: { ...config.ui, sidebarPosition: position } };
   saveConfig(config);
   syncSidebarPosition();
-  // 窄屏恢复/换边后立即展开对应抽屉,让用户看得见刚选的位置。
-  setDrawer(position !== "hidden" && narrowSidebar.matches);
+  // 窄屏恢复/换边到左右抽屉时立即展开对应抽屉,让用户看得见刚选的位置;top/bottom 直接常驻可见。
+  setDrawer(isDrawerPosition(position));
   (position === "hidden" ? $("sidebar-show") : $("sidebar-position")).focus();
 }
 
@@ -758,7 +838,10 @@ function scheduleRefit() {
 if (typeof ResizeObserver !== "undefined") {
   new ResizeObserver(scheduleRefit).observe($("terminal"));
 }
-window.addEventListener("resize", scheduleRefit);
+window.addEventListener("resize", () => {
+  syncSidebarWidth();
+  scheduleRefit();
+});
 window.visualViewport?.addEventListener("resize", scheduleRefit);
 void document.fonts?.ready?.then(() => {
   if (term) {
@@ -823,14 +906,109 @@ $("terminal-wrap").addEventListener(
   true,
 );
 $("menu").addEventListener("click", () => setDrawer(true));
-$("sidebar-position").addEventListener("click", () => {
-  setSidebarPosition(config.ui.sidebarPosition === "left" ? "right" : "hidden");
+mountPopoverMenu<SidebarPosition>($("sidebar-position"), {
+  searchable: false,
+  align: "start",
+  maxWidth: 236,
+  load: () => [
+    {
+      value: "left",
+      label: t("sidebar.pos.left"),
+      icon: "sidebar-pin-left",
+      active: config.ui.sidebarPosition === "left",
+    },
+    {
+      value: "right",
+      label: t("sidebar.pos.right"),
+      icon: "sidebar-pin-right",
+      active: config.ui.sidebarPosition === "right",
+    },
+    {
+      value: "top",
+      label: t("sidebar.pos.top"),
+      icon: "sidebar-pin-top",
+      active: config.ui.sidebarPosition === "top",
+    },
+    {
+      value: "bottom",
+      label: t("sidebar.pos.bottom"),
+      icon: "sidebar-pin-bottom",
+      active: config.ui.sidebarPosition === "bottom",
+    },
+    {
+      value: "hidden",
+      label: t("sidebar.pos.hidden"),
+      icon: "sidebar-hide",
+      active: config.ui.sidebarPosition === "hidden",
+    },
+  ],
+  pick: (pos) => setSidebarPosition(pos),
 });
-$("sidebar-show").addEventListener("click", () => setSidebarPosition("left"));
+$("sidebar-show").addEventListener("click", () => setSidebarPosition(lastVisiblePosition));
 narrowSidebar.addEventListener("change", () => {
   setDrawer(false);
-  scheduleRefit();
+  syncSidebarPosition();
 });
+
+{
+  const resizer = $("sidebar-resizer");
+  let activePointerId: number | null = null;
+
+  const updateSidebarWidth = (nextWidth: number, persist: boolean) => {
+    const clamped = clampSidebarWidth(nextWidth);
+    config = { ...config, ui: { ...config.ui, sidebarWidth: clamped } };
+    syncSidebarWidth();
+    if (persist) saveConfig(config);
+    scheduleRefit();
+  };
+
+  resizer.addEventListener("pointerdown", (ev) => {
+    if (ev.button !== 0) return;
+    const pos = config.ui.sidebarPosition;
+    if ((pos !== "left" && pos !== "right") || narrowSidebar.matches) return;
+    ev.preventDefault();
+    activePointerId = ev.pointerId;
+    resizer.setPointerCapture(ev.pointerId);
+    resizer.classList.add("is-dragging");
+    document.body.classList.add("is-resizing-sidebar");
+  });
+
+  resizer.addEventListener("pointermove", (ev) => {
+    if (activePointerId !== ev.pointerId) return;
+    const raw =
+      config.ui.sidebarPosition === "right" ? window.innerWidth - ev.clientX : ev.clientX;
+    updateSidebarWidth(raw, false);
+  });
+
+  const endDrag = (ev: PointerEvent) => {
+    if (activePointerId !== ev.pointerId) return;
+    activePointerId = null;
+    resizer.classList.remove("is-dragging");
+    document.body.classList.remove("is-resizing-sidebar");
+    saveConfig(config);
+    scheduleRefit();
+  };
+  resizer.addEventListener("pointerup", endDrag);
+  resizer.addEventListener("pointercancel", endDrag);
+
+  resizer.addEventListener("dblclick", () => {
+    updateSidebarWidth(DEFAULT_SIDEBAR_WIDTH, true);
+  });
+
+  resizer.addEventListener("keydown", (ev) => {
+    const pos = config.ui.sidebarPosition;
+    if ((pos !== "left" && pos !== "right") || narrowSidebar.matches) return;
+    if (ev.key === "Home") {
+      ev.preventDefault();
+      updateSidebarWidth(DEFAULT_SIDEBAR_WIDTH, true);
+    } else if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+      ev.preventDefault();
+      const dir = ev.key === "ArrowRight" ? 1 : -1;
+      const delta = (pos === "right" ? -dir : dir) * 16;
+      updateSidebarWidth(config.ui.sidebarWidth + delta, true);
+    }
+  });
+}
 // 回列表 = detach 并回到主视图。会话本身不受影响(协议 CH6:detach 从不结束会话),
 // 再点进来是一次 resync —— 用一次重绘换「随时能纵览全局」,值。
 //
@@ -1659,6 +1837,7 @@ client.onControl = (msg) => {
 applyUiColors(config);
 syncFont(config.font.family);
 applyStaticText();
+syncLogoName();
 syncOpenPathButton();
 syncSidebarPosition();
 setConn(connKey);
