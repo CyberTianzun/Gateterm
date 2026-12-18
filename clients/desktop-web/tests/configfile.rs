@@ -1,4 +1,6 @@
-use gateterm_desktop_web::configfile::{load_language, load_web_host, save, Editable};
+use gateterm_desktop_web::configfile::{
+    load_hooks_prompted, load_language, load_web_host, save, save_hooks_prompted, Editable,
+};
 use gateterm_desktop_web::i18n::LanguagePref;
 
 fn edit(listen: &str, token: Option<&str>) -> Editable {
@@ -215,4 +217,33 @@ fn web_host_round_trips_and_auto_removes_key_without_losing_comments() {
 
     std::fs::write(&path, "[desktop]\nweb_host = \"not-an-ip\"\n").unwrap();
     assert_eq!(load_web_host(&path), None);
+}
+
+#[test]
+fn hooks_prompted_round_trips_and_survives_subsequent_settings_saves() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    assert!(!load_hooks_prompted(&path));
+
+    std::fs::write(
+        &path,
+        "# user comment\nlisten = \"127.0.0.1:7683\"\n\n[[launcher]]\nname = \"dev\"\ncommand = [\"bash\"]\n",
+    )
+    .unwrap();
+    assert!(!load_hooks_prompted(&path));
+
+    save_hooks_prompted(&path, true).unwrap();
+    assert!(load_hooks_prompted(&path));
+
+    // Subsequent settings save must keep hooks_prompted = true and all comments/launchers
+    let mut next = edit("0.0.0.0:7683", Some("tok"));
+    next.language = LanguagePref::ZhCn;
+    save(&path, &next).unwrap();
+    assert!(load_hooks_prompted(&path));
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("# user comment"), "{text}");
+    assert!(text.contains("name = \"dev\""), "{text}");
+    assert!(text.contains("hooks_prompted = true"), "{text}");
+    gateterm_server::config::Config::load(Some(path)).unwrap();
 }

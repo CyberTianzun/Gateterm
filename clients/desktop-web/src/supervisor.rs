@@ -124,6 +124,42 @@ impl Supervisor {
         self.running.as_ref().map(|r| r.token.as_str())
     }
 
+    fn current_app_state(&self) -> gateterm_server::app::AppState {
+        gateterm_server::app::AppState {
+            manager: self.manager.clone(),
+            token: self.token().unwrap_or_default().to_string(),
+            launchers: self.launchers.clone(),
+            listen_port: self
+                .listen()
+                .map(|a| a.port())
+                .unwrap_or_else(|| gateterm_server::config::desktop_default_listen().port()),
+            agents: self.agents,
+            agent_sessions: self.agent_sessions.clone(),
+            cloud: self.cloud.clone(),
+            web_title: self.web_title.clone(),
+            mcp: self.mcp.clone(),
+            files: self.files.clone(),
+            preview_tickets: Arc::new(gateterm_server::files::tickets::PreviewTicketStore::new()),
+        }
+    }
+
+    /// 将当前运行中的终端与 Agent 会话保存为单次快照文件。
+    pub fn save_sessions_snapshot(&self, path: &std::path::Path) -> Result<()> {
+        let home = gateterm_server::agent::detect::DetectEnv::current_home();
+        let snapshot = gateterm_server::session::persist::collect_snapshot(
+            &self.manager,
+            &self.agent_sessions,
+            &home,
+        );
+        gateterm_server::session::persist::save_snapshot(path, &snapshot)
+    }
+
+    /// 单次消费快照文件并恢复上次保存的终端与 Agent 会话。
+    pub async fn restore_saved_sessions(&self, path: &std::path::Path) -> Vec<u64> {
+        let state = self.current_app_state();
+        gateterm_server::session::persist::take_and_restore_snapshot(path, &state).await
+    }
+
     /// 用新的监听地址与 token 重建 HTTP 层。返回实际监听到的地址(端口 0 会被
     /// 系统换成真实端口)。
     ///

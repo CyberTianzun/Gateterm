@@ -131,6 +131,14 @@ fn main() -> Result<()> {
     let listen_error = match rt.block_on(sup.restart(listen, token)) {
         Ok(addr) => {
             tracing::info!(%addr, "已监听");
+            if let Some(snap_path) =
+                gateterm_server::session::persist::default_snapshot_path("desktop-web")
+            {
+                let restored = rt.block_on(sup.restore_saved_sessions(&snap_path));
+                if !restored.is_empty() {
+                    tracing::info!(count = restored.len(), "已恢复上次保存的会话");
+                }
+            }
             None
         }
         Err(e) => {

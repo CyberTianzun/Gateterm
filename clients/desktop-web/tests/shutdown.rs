@@ -63,3 +63,34 @@ async fn shutdown_without_sessions_is_a_noop() {
     assert!(sup.listen().is_none());
     assert!(sup.manager().list().is_empty());
 }
+
+#[tokio::test]
+async fn save_then_shutdown_and_restore_recreates_sessions_one_shot() {
+    let dir = tempfile::tempdir().unwrap();
+    let snap_path = dir.path().join("saved-sessions-desktop-web.json");
+
+    let mut sup1 = Supervisor::new(1 << 20, WindowSize::default(), &[], Default::default(), None, Default::default());
+    sup1.restart("127.0.0.1:0".parse().unwrap(), "t".into()).await.unwrap();
+    let a = sup1.manager().create(Some("Alpha".into()), long_lived_cmd(), None).unwrap();
+    let b = sup1.manager().create(Some("Beta".into()), long_lived_cmd(), None).unwrap();
+    sup1.manager().rename(b.id, "Beta Pinned");
+
+    sup1.save_sessions_snapshot(&snap_path).unwrap();
+    assert!(snap_path.is_file());
+    shutdown(&mut sup1);
+    let _ = a;
+
+    let mut sup2 = Supervisor::new(1 << 20, WindowSize::default(), &[], Default::default(), None, Default::default());
+    sup2.restart("127.0.0.1:0".parse().unwrap(), "t".into()).await.unwrap();
+    let restored = sup2.restore_saved_sessions(&snap_path).await;
+    assert_eq!(restored.len(), 2);
+    assert!(!snap_path.exists(), "snapshot file must be deleted after restore");
+
+    let list = sup2.manager().list();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].name, "Alpha");
+    assert_eq!(list[1].name, "Beta Pinned");
+    assert!(!sup2.manager().auto_rename(list[1].id, "ShouldNotOverride"));
+
+    shutdown(&mut sup2);
+}

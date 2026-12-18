@@ -71,6 +71,45 @@ pub enum UserEvent {
         result: Result<StagedApplyBundle, String>,
     },
     RollbackNotice(String),
+    HooksOnboardingChecked(OnboardingDecision),
+}
+
+pub const SNAPSHOT_APP_SLUG: &str = "desktop-web";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnboardingDecision {
+    SkipAlreadyPrompted,
+    SkipDisabled,
+    MarkSilentInstalled,
+    PromptUser,
+}
+
+pub fn decide_hooks_onboarding(
+    already_prompted: bool,
+    install_enabled: bool,
+    statuses: &[gateterm_server::agent::AgentStatus],
+) -> OnboardingDecision {
+    use gateterm_server::agent::Integration;
+    if already_prompted {
+        return OnboardingDecision::SkipAlreadyPrompted;
+    }
+    if !install_enabled {
+        return OnboardingDecision::SkipDisabled;
+    }
+    if statuses
+        .iter()
+        .any(|s| matches!(s.integration, Integration::Installed | Integration::NeedsActivation))
+    {
+        return OnboardingDecision::MarkSilentInstalled;
+    }
+    OnboardingDecision::PromptUser
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitChoice {
+    SaveAndQuit,
+    QuitWithoutSaving,
+    Cancel,
 }
 
 /// 托盘第 `failures` 次创建失败之后,隔多久再试一次;`None` 表示不再试了。
@@ -993,6 +1032,68 @@ impl App {
         }
     }
 
+    fn open_settings_at(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        initial_tab: crate::settings::ui::SettingsTab,
+    ) {
+        if self.settings_window.is_none() {
+            let mut view = self.build_view();
+            view.tab = initial_tab;
+            self.view = Some(view);
+            match EguiWindow::open(
+                event_loop,
+                self.locale.text("gateterm 设置", "gateterm Settings"),
+                (600, 680),
+            ) {
+                Ok(w) => {
+                    self.settings_window = Some(w);
+                    self.start_agents_scan(false);
+                }
+                Err(e) => {
+                    tracing::error!(error = %format!("{e:#}"), "无法打开设置窗口");
+                    self.agents_generation = self.agents_generation.wrapping_add(1);
+                    self.view = None;
+                }
+            }
+        } else if let Some(view) = self.view.as_mut() {
+            view.tab = initial_tab;
+            if initial_tab == crate::settings::ui::SettingsTab::Agents {
+                self.start_agents_scan(false);
+            }
+        }
+        if let Some(w) = &self.settings_window {
+            w.focus();
+            w.request_redraw();
+        }
+    }
+
+    fn maybe_check_hooks_onboarding(&self) {
+        if std::env::var("GATETERM_SKIP_ONBOARDING").ok().as_deref() == Some("1") {
+            return;
+        }
+        if crate::configfile::hooks_prompted() {
+            return;
+        }
+        let install_enabled = self.startup.config.agents.install_enabled;
+        if !install_enabled {
+            return;
+        }
+        let scan_port = self.agents_scan_port();
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            let decision = tokio::task::spawn_blocking(move || {
+                let already_prompted = crate::configfile::hooks_prompted();
+                let env = gateterm_server::agent::detect::DetectEnv::current();
+                let statuses = gateterm_server::agent::scan(&env, scan_port);
+                decide_hooks_onboarding(already_prompted, install_enabled, &statuses)
+            })
+            .await
+            .unwrap_or(OnboardingDecision::SkipAlreadyPrompted);
+            let _ = proxy.send_event(UserEvent::HooksOnboardingChecked(decision));
+        });
+    }
+
     /// 建托盘。成功了顺手把随之而来的一次性初始化做掉,失败了排重试、退避用完就
     /// 弹框退出。
     ///
@@ -1020,6 +1121,8 @@ impl App {
                     || std::env::var_os("GATETERM_OPEN_SETTINGS").is_some()
                 {
                     self.proxy.send_event(UserEvent::MenuClicked(MenuAction::Settings)).ok();
+                } else {
+                    self.maybe_check_hooks_onboarding();
                 }
             }
             Err(e) => {
@@ -1048,6 +1151,15 @@ impl App {
                         //
                         // 和「退出」菜单走同一条收尾:先关 HTTP 层再杀会话。这里不问
                         // 用户 —— 托盘都没起来,谈不上有会话在跑,也没地方让他确认。
+                        if !self.sup.manager().list().is_empty()
+                            && let Some(snap_path) =
+                                gateterm_server::session::persist::default_snapshot_path(
+                                    SNAPSHOT_APP_SLUG,
+                                )
+                            && let Err(e) = self.sup.save_sessions_snapshot(&snap_path)
+                        {
+                            tracing::warn!(error = %format!("{e:#}"), "更新重启前保存会话快照失败");
+                        }
                         shutdown(&mut self.sup);
                         self.lock_guard.take();
                         event_loop.exit();
@@ -1125,19 +1237,51 @@ pub fn shutdown(sup: &mut Supervisor) {
 ///   点第一个按钮返回 `Custom(quit_label)`;
 /// * Windows 启用 `common-controls-v6`,并由 build.rs 嵌入激活清单,支持自定义
 ///   按钮文案。保留 `Ok` 判断以兼容未使用该特性的 rfd 后端。
-fn confirm_quit(sessions: usize, locale: Locale) -> bool {
-    let quit_label = locale.text("退出", "Quit");
+fn prompt_hooks_onboarding(locale: Locale) -> bool {
+    let setup_label = locale.text("去设置安装", "Open Agent Settings");
+    let later_label = locale.text("稍后再说", "Later");
+    let result = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Info)
+        .set_title(locale.text("配置 AI Agent 集成", "Set Up AI Agent Hooks"))
+        .set_description(locale.text(
+            "建议在设置中一键安装 AI Agent Hooks（Claude Code、Codex 等）。\n\n安装后可在 Web 与手机端实时查看运行状态、远程批准工具执行、浏览对话记录，并在退出重开时自动恢复 Agent 会话。",
+            "Install AI Agent Hooks (Claude Code, Codex, and more) in Settings with one click.\n\nWith hooks installed, you can monitor live agent states, approve tool runs remotely, view structured transcripts, and automatically resume agent sessions after quitting.",
+        ))
+        .set_buttons(rfd::MessageButtons::OkCancelCustom(
+            setup_label.into(),
+            later_label.into(),
+        ))
+        .show();
+    matches!(result, rfd::MessageDialogResult::Custom(ref s) if s == setup_label)
+        || result == rfd::MessageDialogResult::Ok
+}
+
+fn confirm_quit(sessions: usize, locale: Locale) -> QuitChoice {
+    let save_quit_label = locale.text("保存并退出", "Save & Quit");
+    let quit_label = locale.text("直接退出", "Quit Without Saving");
+    let cancel_label = locale.text("取消", "Cancel");
     let result = rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Warning)
         .set_title(locale.text("退出 gateterm", "Quit gateterm"))
         .set_description(tr!(locale,
-            "还有 {sessions} 个会话正在运行。退出会终止它们,里面跑的程序都会被杀掉。",
-            "There are {sessions} active sessions. Quitting will terminate them and all programs running inside them."
+            "还有 {sessions} 个会话正在运行。退出会终止当前进程。\n\n选择「保存并退出」可在下次启动时自动恢复这些终端与 AI Agent 会话。",
+            "There are {sessions} active sessions. Quitting will terminate their running processes.\n\nChoose \"Save & Quit\" to automatically restore these terminals and AI Agent sessions next time you launch gateterm."
         ))
-        .set_buttons(rfd::MessageButtons::OkCancelCustom(quit_label.into(), locale.text("取消", "Cancel").into()))
+        .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+            save_quit_label.into(),
+            quit_label.into(),
+            cancel_label.into(),
+        ))
         .show();
-    matches!(result, rfd::MessageDialogResult::Custom(ref s) if s == quit_label)
-        || result == rfd::MessageDialogResult::Ok
+    match result {
+        rfd::MessageDialogResult::Custom(ref s) if s == save_quit_label => QuitChoice::SaveAndQuit,
+        rfd::MessageDialogResult::Yes | rfd::MessageDialogResult::Ok => QuitChoice::SaveAndQuit,
+        rfd::MessageDialogResult::Custom(ref s) if s == quit_label => {
+            QuitChoice::QuitWithoutSaving
+        }
+        rfd::MessageDialogResult::No => QuitChoice::QuitWithoutSaving,
+        _ => QuitChoice::Cancel,
+    }
 }
 
 /// [`crate::settings::save::Effects`] 的真实实现:保存流程要做的 IO 都在这儿。
@@ -1388,6 +1532,15 @@ impl ApplicationHandler<UserEvent> for App {
                         if let Some(task) = self.update_daily_task.take() {
                             task.abort();
                         }
+                        if !self.sup.manager().list().is_empty()
+                            && let Some(snap_path) =
+                                gateterm_server::session::persist::default_snapshot_path(
+                                    SNAPSHOT_APP_SLUG,
+                                )
+                            && let Err(e) = self.sup.save_sessions_snapshot(&snap_path)
+                        {
+                            tracing::warn!(error = %format!("{e:#}"), "更新重启前保存会话快照失败");
+                        }
                         shutdown(&mut self.sup);
                         drop(self.lock_guard.take());
                         if let Err(err) = gateterm_updater::spawn_apply_helper(
@@ -1423,6 +1576,29 @@ impl ApplicationHandler<UserEvent> for App {
                     ),
                 );
             }
+            UserEvent::HooksOnboardingChecked(decision) => match decision {
+                OnboardingDecision::SkipAlreadyPrompted | OnboardingDecision::SkipDisabled => {}
+                OnboardingDecision::MarkSilentInstalled => {
+                    if let Ok(path) = crate::configfile::default_path()
+                        && let Err(e) = crate::configfile::save_hooks_prompted(&path, true)
+                    {
+                        tracing::warn!(error = %format!("{e:#}"), "保存 hooks_prompted 标记失败");
+                    }
+                }
+                OnboardingDecision::PromptUser => {
+                    if let Ok(path) = crate::configfile::default_path()
+                        && let Err(e) = crate::configfile::save_hooks_prompted(&path, true)
+                    {
+                        tracing::warn!(error = %format!("{e:#}"), "保存 hooks_prompted 标记失败");
+                    }
+                    if prompt_hooks_onboarding(self.locale) {
+                        self.open_settings_at(
+                            event_loop,
+                            crate::settings::ui::SettingsTab::Agents,
+                        );
+                    }
+                }
+            },
             UserEvent::MenuClicked(MenuAction::OpenWeb) => match self.url() {
                 Some(url) => {
                     if let Err(e) = open::that_detached(url) {
@@ -1446,27 +1622,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::MenuClicked(MenuAction::Settings) => {
-                if self.settings_window.is_none() {
-                    // 每次开窗都重新读一遍当前生效值,而不是复用上次关窗时的表单:
-                    // 期间监听地址可能已经被别处改过了。
-                    self.view = Some(self.build_view());
-                    match EguiWindow::open(event_loop, self.locale.text("gateterm 设置", "gateterm Settings"), (600, 680)) {
-                        Ok(w) => {
-                            self.settings_window = Some(w);
-                            self.start_agents_scan(false);
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %format!("{e:#}"), "无法打开设置窗口");
-                            self.agents_generation = self.agents_generation.wrapping_add(1);
-                            self.view = None;
-                        }
-                    }
-                }
-                // 窗口已经开着的话,这一下就当「把它叫到前面来」。
-                if let Some(w) = &self.settings_window {
-                    w.focus();
-                    w.request_redraw();
-                }
+                self.open_settings_at(event_loop, crate::settings::ui::SettingsTab::General);
             }
             UserEvent::MenuClicked(MenuAction::CheckForUpdates) => {
                 self.start_manual_update_check(event_loop);
@@ -1474,12 +1630,28 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::MenuClicked(MenuAction::Quit) => {
                 // 「会话在断连后存活」正是这个项目的卖点,而内嵌模型下退出会把它们
                 // 全杀掉 —— 这一下必须显眼。没有会话时不打扰用户。
-                //
-                // 对话框是同步模态的,弹着的时候事件循环整个卡住:这是原生模态的
-                // 正常行为,退出确认本来也不该让用户还能去点别的菜单。
                 let n = self.sup.manager().list().len();
-                if n > 0 && !confirm_quit(n, self.locale) {
-                    return;
+                let snap_path = gateterm_server::session::persist::default_snapshot_path(
+                    SNAPSHOT_APP_SLUG,
+                );
+                if n > 0 {
+                    match confirm_quit(n, self.locale) {
+                        QuitChoice::Cancel => return,
+                        QuitChoice::SaveAndQuit => {
+                            if let Some(path) = &snap_path
+                                && let Err(e) = self.sup.save_sessions_snapshot(path)
+                            {
+                                tracing::warn!(error = %format!("{e:#}"), "保存退出会话快照失败");
+                            }
+                        }
+                        QuitChoice::QuitWithoutSaving => {
+                            if let Some(path) = &snap_path {
+                                gateterm_server::session::persist::clear_snapshot(path);
+                            }
+                        }
+                    }
+                } else if let Some(path) = &snap_path {
+                    gateterm_server::session::persist::clear_snapshot(path);
                 }
                 self.cancel_and_close_update();
                 self.settings_window = None;
@@ -2288,5 +2460,50 @@ mod tests {
             StagedTransition::Ignored
         ));
         assert!(update_view.is_none());
+    }
+
+    #[test]
+    fn decide_hooks_onboarding_skips_when_already_installed_or_prompted() {
+        use gateterm_server::agent::{AgentStatus, Confidence, Detected, Integration};
+
+        let sample = |integration: Integration| AgentStatus {
+            id: "claude-code",
+            name: "Claude Code",
+            detected: Detected {
+                installed: true,
+                confidence: Confidence::High,
+                reason: "cli",
+                detail: "found".into(),
+                config_path: None,
+            },
+            integration,
+            activation: None,
+            conflicts: Vec::new(),
+        };
+
+        assert_eq!(
+            decide_hooks_onboarding(true, true, &[sample(Integration::NotInstalled)]),
+            OnboardingDecision::SkipAlreadyPrompted
+        );
+        assert_eq!(
+            decide_hooks_onboarding(false, false, &[sample(Integration::NotInstalled)]),
+            OnboardingDecision::SkipDisabled
+        );
+        assert_eq!(
+            decide_hooks_onboarding(false, true, &[sample(Integration::Installed)]),
+            OnboardingDecision::MarkSilentInstalled
+        );
+        assert_eq!(
+            decide_hooks_onboarding(false, true, &[sample(Integration::NeedsActivation)]),
+            OnboardingDecision::MarkSilentInstalled
+        );
+        assert_eq!(
+            decide_hooks_onboarding(false, true, &[sample(Integration::NotInstalled)]),
+            OnboardingDecision::PromptUser
+        );
+        assert_eq!(
+            decide_hooks_onboarding(false, true, &[sample(Integration::StalePort)]),
+            OnboardingDecision::PromptUser
+        );
     }
 }

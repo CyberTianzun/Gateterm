@@ -62,6 +62,39 @@ pub fn web_host() -> Option<IpAddr> {
     default_path().ok().and_then(|path| load_web_host(&path))
 }
 
+pub fn load_hooks_prompted(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.parse::<DocumentMut>().ok())
+        .and_then(|doc| doc.get("desktop")?.get("hooks_prompted")?.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn hooks_prompted() -> bool {
+    default_path()
+        .map(|path| load_hooks_prompted(&path))
+        .unwrap_or(false)
+}
+
+pub fn save_hooks_prompted(path: &Path, prompted: bool) -> Result<()> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("无法读取 {}", path.display())),
+    };
+    let mut doc: DocumentMut = existing
+        .parse()
+        .with_context(|| format!("{} 解析失败", path.display()))?;
+    let desktop = doc
+        .entry("desktop")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    let desktop = desktop
+        .as_table_like_mut()
+        .context("[desktop] must be a table")?;
+    set_table_value(desktop, "hooks_prompted", prompted);
+    write_atomic(path, doc.to_string().as_bytes())
+}
+
 /// 就地写回。文件不存在时连同父目录一起创建。
 pub fn save(path: &Path, edit: &Editable) -> Result<()> {
     // 只有「文件不存在」才当空文档处理;权限不足、路径其实是目录等其他
