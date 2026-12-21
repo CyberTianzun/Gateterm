@@ -481,6 +481,32 @@ fn active_hook_key_in(
         .map(|(k, _)| k.clone())
 }
 
+fn effective_hook_progress(state: AgentState, program_progress: Option<u8>) -> Option<u8> {
+    if matches!(state, AgentState::Idle | AgentState::Done) {
+        None
+    } else {
+        program_progress
+    }
+}
+
+fn sync_active_hook_progress(
+    hook: &mut AgentSession,
+    program_progress: Option<u8>,
+    bump_updated_at: Option<u64>,
+    events: &mut Vec<ServerMsg>,
+) {
+    let target = effective_hook_progress(hook.state, program_progress);
+    if hook.progress != target {
+        hook.progress = target;
+        if let Some(ts) = bump_updated_at
+            && target.is_some()
+        {
+            hook.updated_at = ts;
+        }
+        events.push(hook.to_msg());
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AutoTitleRecord {
     agent_id: String,
@@ -767,15 +793,10 @@ impl AgentSessionStore {
                     program_map.remove(&sid);
                 }
             }
-            if matches!(entry.state, AgentState::Idle | AgentState::Done) {
-                entry.progress = None;
-            } else if let Some(sid) = host_session {
-                entry.progress = program_map
-                    .get(&sid)
-                    .and_then(|table| aggregated_program_progress(&table.tasks));
-            } else {
-                entry.progress = None;
-            }
+            let program_progress = host_session
+                .and_then(|sid| program_map.get(&sid))
+                .and_then(|table| aggregated_program_progress(&table.tasks));
+            entry.progress = effective_hook_progress(entry.state, program_progress);
             let snapshot = entry.clone();
             for gone in &superseded {
                 events.push(gone.to_msg());
@@ -813,7 +834,9 @@ impl AgentSessionStore {
         ts: u64,
         events: &mut Vec<ServerMsg>,
     ) {
-        let has_other_active_hook = active_hook_key_in(sessions, session_id).is_some();
+        if active_hook_key_in(sessions, session_id).is_some() {
+            return;
+        }
         let Some(table) = program_map.get_mut(&session_id) else {
             return;
         };
@@ -823,23 +846,25 @@ impl AgentSessionStore {
                 return false;
             }
             match task.app.as_deref() {
-                None => has_other_active_hook,
+                None => false,
                 Some(app) => normalize_program_app(Some(app)) != exiting_agent_id,
             }
         });
 
         if table.tasks.is_empty() {
-            table.last_projected = None;
+            if let Some(prev) = table.last_projected.take() {
+                events.push(withdrawal_msg(&prev));
+            }
             table.last_aggregated_done = false;
             program_map.remove(&session_id);
             return;
         }
 
-        if has_other_active_hook {
-            return;
-        }
-
         let Some((winner_key, progress)) = aggregate_program_table(&table.tasks) else {
+            if let Some(prev) = table.last_projected.take() {
+                events.push(withdrawal_msg(&prev));
+            }
+            table.last_aggregated_done = false;
             program_map.remove(&session_id);
             return;
         };
@@ -854,6 +879,10 @@ impl AgentSessionStore {
             emit_projected_diff(&mut table.last_projected, projected, events);
         } else {
             // Remaining Idle/Done tasks must never resurrect as ghosts after Hook exit.
+            if let Some(prev) = table.last_projected.take() {
+                events.push(withdrawal_msg(&prev));
+            }
+            table.last_aggregated_done = false;
             program_map.remove(&session_id);
         }
     }
@@ -888,11 +917,8 @@ impl AgentSessionStore {
                     if let Some(hk) = active_hook_key {
                         table.last_projected = None;
                         table.last_aggregated_done = false;
-                        if let Some(hook) = sessions.get_mut(&hk)
-                            && hook.progress.is_some()
-                        {
-                            hook.progress = None;
-                            outcome.events.push(hook.to_msg());
+                        if let Some(hook) = sessions.get_mut(&hk) {
+                            sync_active_hook_progress(hook, None, None, &mut outcome.events);
                         }
                     } else {
                         if let Some(prev) = table.last_projected.take() {
@@ -903,11 +929,8 @@ impl AgentSessionStore {
                     remove_table = true;
                 } else if let Some(hk) = active_hook_key {
                     let next_progress = aggregated_program_progress(&table.tasks);
-                    if let Some(hook) = sessions.get_mut(&hk)
-                        && hook.progress != next_progress
-                    {
-                        hook.progress = next_progress;
-                        outcome.events.push(hook.to_msg());
+                    if let Some(hook) = sessions.get_mut(&hk) {
+                        sync_active_hook_progress(hook, next_progress, None, &mut outcome.events);
                     }
                 } else if let Some((winner_key, progress)) = aggregate_program_table(&table.tasks) {
                     let winner = &table.tasks[&winner_key];
@@ -983,14 +1006,8 @@ impl AgentSessionStore {
 
         if let Some(hk) = active_hook_key {
             let next_progress = aggregated_program_progress(&table.tasks);
-            if let Some(hook) = sessions.get_mut(&hk)
-                && hook.progress != next_progress
-            {
-                hook.progress = next_progress;
-                if next_progress.is_some() {
-                    hook.updated_at = ts;
-                }
-                outcome.events.push(hook.to_msg());
+            if let Some(hook) = sessions.get_mut(&hk) {
+                sync_active_hook_progress(hook, next_progress, Some(ts), &mut outcome.events);
             }
             return outcome;
         }
@@ -1041,10 +1058,8 @@ impl AgentSessionStore {
             events.push(withdrawal_msg(&prev));
         } else if let Some(hk) = active_hook_key_in(&sessions, session_id)
             && let Some(hook) = sessions.get_mut(&hk)
-            && hook.progress.is_some()
         {
-            hook.progress = None;
-            events.push(hook.to_msg());
+            sync_active_hook_progress(hook, None, None, &mut events);
         }
         events
     }
@@ -1506,11 +1521,8 @@ impl AgentSessionStore {
                         if let Some(hk) = active_hook_key {
                             table.last_projected = None;
                             table.last_aggregated_done = false;
-                            if let Some(hook) = sessions.get_mut(&hk)
-                                && hook.progress.is_some()
-                            {
-                                hook.progress = None;
-                                events.push(hook.to_msg());
+                            if let Some(hook) = sessions.get_mut(&hk) {
+                                sync_active_hook_progress(hook, None, None, &mut events);
                             }
                         } else {
                             if let Some(prev) = table.last_projected.take() {
@@ -1522,15 +1534,7 @@ impl AgentSessionStore {
                     } else if let Some(hk) = active_hook_key {
                         let next_progress = aggregated_program_progress(&table.tasks);
                         if let Some(hook) = sessions.get_mut(&hk) {
-                            let target = if matches!(hook.state, AgentState::Idle | AgentState::Done) {
-                                None
-                            } else {
-                                next_progress
-                            };
-                            if hook.progress != target {
-                                hook.progress = target;
-                                events.push(hook.to_msg());
-                            }
+                            sync_active_hook_progress(hook, next_progress, None, &mut events);
                         }
                     } else if let Some((winner_key, progress)) =
                         aggregate_program_table(&table.tasks)
@@ -2498,7 +2502,39 @@ mod tests {
         assert_eq!(store.list_visible().len(), 1);
         assert_eq!(store.list_visible()[0].agent_session_id, "hk1");
 
-        // 3) While Hook is active, 7501 working:progress=55 enriches Hook without spawning synthetic session.
+        // 3) While Hook is Idle, incoming 7501 progress and subtask Clear must NOT attach progress to it.
+        let mut idle_prog = osc_report(ProgramState::Working);
+        idle_prog.app = Some("claude".into());
+        idle_prog.progress = Some(40);
+        let idle_prog_out = store.apply_program_status(1, idle_prog, false);
+        assert!(idle_prog_out.events.is_empty());
+        assert!(idle_prog_out.turn_completed.is_none());
+        assert_eq!(store.snapshot("claude-code", "hk1").unwrap().progress, None);
+
+        let mut idle_sub = osc_report(ProgramState::Working);
+        idle_sub.id = "sub".into();
+        idle_sub.app = Some("claude".into());
+        idle_sub.progress = Some(45);
+        assert!(store.apply_program_status(1, idle_sub, false).events.is_empty());
+        let mut idle_clr = osc_report(ProgramState::Clear);
+        idle_clr.id = "sub".into();
+        assert!(store.apply_program_status(1, idle_clr, false).events.is_empty());
+        assert_eq!(store.snapshot("claude-code", "hk1").unwrap().progress, None);
+
+        // Transition Hook to Working: borrows current 7501 progress (40); subsequent 7501 working:progress=55 enriches Hook without spawning synthetic session.
+        let hook_work = store.apply_hook(
+            "claude-code",
+            "hk1",
+            Some(1),
+            Update {
+                state: Some(AgentState::Working),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert_eq!(hook_work.snapshot.progress, Some(40));
+
         let mut prog = osc_report(ProgramState::Working);
         prog.app = Some("claude".into());
         prog.progress = Some(55);
@@ -2510,6 +2546,7 @@ mod tests {
             ServerMsg::AgentEvent {
                 agent_id,
                 agent_session_id,
+                state: AgentState::Working,
                 progress: Some(55),
                 unread_done: false,
                 ..
@@ -2707,6 +2744,185 @@ mod tests {
             .list_visible()
             .iter()
             .any(|s| s.agent_session_id == "osc7501-4"));
+    }
+
+    #[test]
+    fn hooks_win_multi_hook_exit_preserves_live_7501_and_primary_progress() {
+        use crate::session::osc52::ProgramState;
+
+        let store = AgentSessionStore::new();
+
+        // Subagent and primary same-brand Hook are both active on terminal 10 (primary has latest revision).
+        store.apply_hook(
+            "claude-code",
+            "sub-hk",
+            Some(10),
+            Update {
+                state: Some(AgentState::Working),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        store.apply_hook(
+            "claude-code",
+            "main-hk",
+            Some(10),
+            Update {
+                state: Some(AgentState::Working),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+
+        let mut prog = osc_report(ProgramState::Working);
+        prog.app = Some("claude".into());
+        prog.progress = Some(45);
+        let prog_out = store.apply_program_status(10, prog, false);
+        assert_eq!(prog_out.events.len(), 1);
+        assert_eq!(store.snapshot("claude-code", "main-hk").unwrap().progress, Some(45));
+
+        // Subagent exits while primary Hook remains active: must NOT purge live 7501 tasks or strand progress.
+        let sub_end = store.apply_hook(
+            "claude-code",
+            "sub-hk",
+            Some(10),
+            Update {
+                state: Some(AgentState::Done),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert_eq!(sub_end.events.len(), 1);
+        assert!(
+            store.program_status.lock().unwrap().contains_key(&10),
+            "live 7501 tasks must not be purged while primary Hook is still active"
+        );
+        assert_eq!(store.snapshot("claude-code", "main-hk").unwrap().progress, Some(45));
+
+        // Primary Hook continues receiving progress updates (and clearing to None when 7501 finishes).
+        let mut prog2 = osc_report(ProgramState::Working);
+        prog2.app = Some("claude".into());
+        prog2.progress = Some(80);
+        let prog2_out = store.apply_program_status(10, prog2, false);
+        assert_eq!(prog2_out.events.len(), 1);
+        assert_eq!(store.snapshot("claude-code", "main-hk").unwrap().progress, Some(80));
+
+        // Once primary Hook also exits, same-brand 7501 task is purged with no ghost resurrection.
+        let main_end = store.apply_hook(
+            "claude-code",
+            "main-hk",
+            Some(10),
+            Update {
+                state: Some(AgentState::Done),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert_eq!(main_end.events.len(), 1);
+        assert!(!store.program_status.lock().unwrap().contains_key(&10));
+        assert!(!store
+            .list_visible()
+            .iter()
+            .any(|s| s.agent_session_id == "osc7501-10"));
+    }
+
+    #[test]
+    fn hooks_win_direct_session_end_withdraws_live_7501_projection() {
+        use crate::session::osc52::ProgramState;
+
+        let store = AgentSessionStore::new();
+
+        // Case A: pure 7501 matching-brand projection exists when direct SessionEnd arrives -> table empties and withdraws osc7501-11.
+        let mut r11 = osc_report(ProgramState::Working);
+        r11.app = Some("claude".into());
+        store.apply_program_status(11, r11, false);
+        assert!(store
+            .list_visible()
+            .iter()
+            .any(|s| s.agent_session_id == "osc7501-11"));
+
+        let end11 = store.apply_hook(
+            "claude-code",
+            "hk11",
+            Some(11),
+            Update {
+                state: Some(AgentState::Done),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert_eq!(end11.events.len(), 2);
+        assert!(matches!(
+            &end11.events[0],
+            ServerMsg::AgentEvent {
+                agent_session_id,
+                state: AgentState::Done,
+                ..
+            } if agent_session_id == "hk11"
+        ));
+        assert!(matches!(
+            &end11.events[1],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                session: Some(11),
+                state: AgentState::Done,
+                ..
+            } if agent_id == "claude-code" && agent_session_id == "osc7501-11"
+        ));
+        assert!(!store
+            .list_visible()
+            .iter()
+            .any(|s| s.agent_session_id == "osc7501-11"));
+
+        // Case B: pure 7501 resting (Done) non-matching projection exists when direct SessionEnd arrives -> table drops and withdraws osc7501-12.
+        let mut r12 = osc_report(ProgramState::Done);
+        r12.app = Some("make".into());
+        store.apply_program_status(12, r12, false);
+        assert!(store
+            .list_visible()
+            .iter()
+            .any(|s| s.agent_session_id == "osc7501-12"));
+
+        let end12 = store.apply_hook(
+            "claude-code",
+            "hk12",
+            Some(12),
+            Update {
+                state: Some(AgentState::Done),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert_eq!(end12.events.len(), 2);
+        assert!(matches!(
+            &end12.events[0],
+            ServerMsg::AgentEvent {
+                agent_session_id,
+                state: AgentState::Done,
+                ..
+            } if agent_session_id == "hk12"
+        ));
+        assert!(matches!(
+            &end12.events[1],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                session: Some(12),
+                state: AgentState::Done,
+                ..
+            } if agent_id == "make" && agent_session_id == "osc7501-12"
+        ));
+        assert!(!store
+            .list_visible()
+            .iter()
+            .any(|s| s.agent_session_id == "osc7501-12"));
     }
 
     #[test]
