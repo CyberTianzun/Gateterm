@@ -22,7 +22,11 @@ const CAN: u8 = 0x18;
 const SUB: u8 = 0x1a;
 const PREFIX_52: &[u8] = b"52;";
 const PREFIX_5522: &[u8] = b"5522;";
+const PREFIX_7501: &[u8] = b"7501;";
 const MAX_KITTY_ID_LEN: usize = 64;
+const MAX_OSC7501_KIND_LEN: usize = 32;
+const MAX_OSC7501_APP_LEN: usize = 64;
+const MAX_OSC7501_MSG_CHARS: usize = 256;
 
 const ENGINE: GeneralPurpose = GeneralPurpose::new(
     &base64::alphabet::STANDARD,
@@ -33,12 +37,36 @@ const ENGINE: GeneralPurpose = GeneralPurpose::new(
 /// 2 MiB base64 ≈ 1.5 MiB 文本;真正投递时还有 1 MiB 文本上限
 /// (`pty::MAX_CLIPBOARD_TEXT`)。各家 agent 自己的上限是 100 KB 量级。
 pub const MAX_PAYLOAD: usize = 2 * 1024 * 1024;
+pub const MAX_OSC7501_PAYLOAD: usize = 8 * 1024;
+pub const MAX_OSC7501_TTL_SECS: u64 = 86_400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramState {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+    Clear,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Osc7501Report {
+    pub state: ProgramState,
+    pub kind: Option<String>,
+    pub progress: Option<u8>,
+    pub app: Option<String>,
+    pub id: String,
+    pub ttl_secs: Option<u64>,
+    pub msg: Option<String>,
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FilterResult {
     pub bytes: Vec<u8>,
     pub copies: Vec<String>,
     pub replies: Vec<Vec<u8>>,
+    pub program_statuses: Vec<Osc7501Report>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -47,13 +75,13 @@ enum State {
     Ground,
     /// 看到 ESC,还不知道是不是 OSC
     Esc,
-    /// `ESC ]` 之后,正在比对 `52;` 或 `5522;`
+    /// `ESC ]` 之后,正在比对 `52;`、`5522;` 或 `7501;`
     Prefix,
-    /// OSC 52/5522 负载
+    /// OSC 52/5522/7501 负载
     Body,
     /// 负载里看到 ESC,等 `\`
     BodyEsc,
-    /// 超长的 OSC 52/5522:吞到结束符为止,不产出文本事件
+    /// 超长的 OSC 52/5522/7501:吞到结束符为止,不产出事件
     Discard,
     DiscardEsc,
 }
@@ -63,6 +91,7 @@ enum OscKind {
     #[default]
     Osc52,
     Osc5522,
+    Osc7501,
 }
 
 #[derive(Debug, Default)]
@@ -105,11 +134,12 @@ impl Osc52Filter {
         (res.bytes, res.copies)
     }
 
-    /// 过滤一段输出:返回去掉 OSC 52/5522 之后的字节、解出的待复制文本,以及需回写给 PTY 的应答。
+    /// 过滤一段输出:返回去掉 OSC 52/5522/7501 之后的字节、解出的待复制文本、需回写给 PTY 的应答以及程序状态报告。
     pub fn filter_with_replies(&mut self, input: &[u8]) -> FilterResult {
         let mut out = Vec::with_capacity(input.len());
         let mut copies = Vec::new();
         let mut replies = Vec::new();
+        let mut program_statuses = Vec::new();
         let mut i = 0;
         while i < input.len() {
             let b = input[i];
@@ -152,11 +182,17 @@ impl Osc52Filter {
                         self.osc_kind = OscKind::Osc5522;
                         self.state = State::Body;
                         self.buf.clear();
-                    } else if PREFIX_52.starts_with(&self.buf) || PREFIX_5522.starts_with(&self.buf)
+                    } else if self.buf.as_slice() == PREFIX_7501 {
+                        self.osc_kind = OscKind::Osc7501;
+                        self.state = State::Body;
+                        self.buf.clear();
+                    } else if PREFIX_52.starts_with(&self.buf)
+                        || PREFIX_5522.starts_with(&self.buf)
+                        || PREFIX_7501.starts_with(&self.buf)
                     {
                         // Wait for remaining prefix bytes.
                     } else {
-                        // 不是 OSC 52/5522:原样放行。最后一个字节若是 ESC,它可能是下一个
+                        // 不是 OSC 52/5522/7501:原样放行。最后一个字节若是 ESC,它可能是下一个
                         // 序列的开头,交回 Esc 状态处理。
                         out.extend_from_slice(b"\x1b]");
                         if b == ESC {
@@ -171,7 +207,7 @@ impl Osc52Filter {
                 }
                 State::Body => match b {
                     BEL => {
-                        self.finish(&mut copies, &mut replies);
+                        self.finish(&mut copies, &mut replies, &mut program_statuses);
                         self.state = State::Ground;
                     }
                     ESC => self.state = State::BodyEsc,
@@ -180,7 +216,11 @@ impl Osc52Filter {
                         self.state = State::Ground;
                     }
                     _ => {
-                        if self.buf.len() >= MAX_PAYLOAD {
+                        let max_payload = match self.osc_kind {
+                            OscKind::Osc7501 => MAX_OSC7501_PAYLOAD,
+                            OscKind::Osc52 | OscKind::Osc5522 => MAX_PAYLOAD,
+                        };
+                        if self.buf.len() >= max_payload {
                             self.enter_discard();
                         } else {
                             self.buf.push(b);
@@ -189,7 +229,7 @@ impl Osc52Filter {
                 },
                 State::BodyEsc => {
                     if b == b'\\' {
-                        self.finish(&mut copies, &mut replies);
+                        self.finish(&mut copies, &mut replies, &mut program_statuses);
                         self.state = State::Ground;
                     } else {
                         // ESC 打断了 OSC:丢掉这条,ESC 当作新序列的开头重新处理 b
@@ -227,10 +267,16 @@ impl Osc52Filter {
             bytes: out,
             copies,
             replies,
+            program_statuses,
         }
     }
 
-    fn finish(&mut self, copies: &mut Vec<String>, replies: &mut Vec<Vec<u8>>) {
+    fn finish(
+        &mut self,
+        copies: &mut Vec<String>,
+        replies: &mut Vec<Vec<u8>>,
+        program_statuses: &mut Vec<Osc7501Report>,
+    ) {
         let payload = std::mem::take(&mut self.buf);
         match self.osc_kind {
             OscKind::Osc52 => {
@@ -240,6 +286,13 @@ impl Osc52Filter {
             }
             OscKind::Osc5522 => {
                 self.finish_kitty(&payload, copies, replies);
+            }
+            OscKind::Osc7501 => {
+                if payload == b"?" {
+                    replies.push(b"\x1b]7501;?\x1b\\".to_vec());
+                } else if let Some(report) = parse_osc7501(&payload) {
+                    program_statuses.push(report);
+                }
             }
         }
     }
@@ -253,41 +306,47 @@ impl Osc52Filter {
     }
 
     fn enter_discard(&mut self) {
-        if self.osc_kind == OscKind::Osc52 {
-            tracing::debug!("OSC 52 payload too large, discarding");
-        } else {
-            tracing::debug!("OSC 5522 payload too large, discarding");
-            let raw = std::mem::take(&mut self.buf);
-            let meta_bytes = match raw.iter().position(|&b| b == b';') {
-                Some(idx) => &raw[..idx],
-                None => &raw[..],
-            };
-            let meta = parse_kitty_meta(meta_bytes);
-            match meta.op_type.as_deref() {
-                Some("read" | "rdata") => {
-                    self.discard_meta = Some(DiscardMeta::Read { id: meta.id });
-                }
-                Some("write") => {
-                    let id = meta.id;
-                    self.kitty_write = Some(KittyWriteState {
-                        id: id.clone(),
-                        overflowed: true,
-                        ..KittyWriteState::default()
-                    });
-                    self.discard_meta = Some(DiscardMeta::Write { id });
-                }
-                _ => {
-                    let id = if let Some(state) = &mut self.kitty_write {
-                        state.overflowed = true;
-                        state.text_b64.clear();
-                        if state.id.is_none() {
-                            state.id = meta.id;
-                        }
-                        state.id.clone()
-                    } else {
-                        meta.id
-                    };
-                    self.discard_meta = Some(DiscardMeta::Write { id });
+        match self.osc_kind {
+            OscKind::Osc52 => {
+                tracing::debug!("OSC 52 payload too large, discarding");
+            }
+            OscKind::Osc7501 => {
+                tracing::debug!("OSC 7501 payload too large, discarding");
+            }
+            OscKind::Osc5522 => {
+                tracing::debug!("OSC 5522 payload too large, discarding");
+                let raw = std::mem::take(&mut self.buf);
+                let meta_bytes = match raw.iter().position(|&b| b == b';') {
+                    Some(idx) => &raw[..idx],
+                    None => &raw[..],
+                };
+                let meta = parse_kitty_meta(meta_bytes);
+                match meta.op_type.as_deref() {
+                    Some("read" | "rdata") => {
+                        self.discard_meta = Some(DiscardMeta::Read { id: meta.id });
+                    }
+                    Some("write") => {
+                        let id = meta.id;
+                        self.kitty_write = Some(KittyWriteState {
+                            id: id.clone(),
+                            overflowed: true,
+                            ..KittyWriteState::default()
+                        });
+                        self.discard_meta = Some(DiscardMeta::Write { id });
+                    }
+                    _ => {
+                        let id = if let Some(state) = &mut self.kitty_write {
+                            state.overflowed = true;
+                            state.text_b64.clear();
+                            if state.id.is_none() {
+                                state.id = meta.id;
+                            }
+                            state.id.clone()
+                        } else {
+                            meta.id
+                        };
+                        self.discard_meta = Some(DiscardMeta::Write { id });
+                    }
                 }
             }
         }
@@ -537,6 +596,158 @@ fn decode_payload(payload: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+fn parse_osc7501(payload: &[u8]) -> Option<Osc7501Report> {
+    let mut state: Option<ProgramState> = None;
+    let mut kind: Option<String> = None;
+    let mut progress: Option<u8> = None;
+    let mut app: Option<String> = None;
+    let mut id = String::new();
+    let mut ttl_secs: Option<u64> = None;
+    let mut msg: Option<String> = None;
+
+    for part in payload.split(|&b| b == b':') {
+        let Some(eq) = part.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let key = &part[..eq];
+        let val = &part[eq + 1..];
+        match key {
+            b"state" => {
+                state = Some(parse_program_state(val)?);
+            }
+            b"kind" => {
+                kind = sanitize_kind(val);
+            }
+            b"progress" => {
+                if let Ok(s) = std::str::from_utf8(val)
+                    && let Ok(p) = s.trim().parse::<u8>()
+                    && p <= 100
+                {
+                    progress = Some(p);
+                }
+            }
+            b"app" => {
+                app = sanitize_app(val);
+            }
+            b"id" => {
+                id = sanitize_id(val).unwrap_or_default();
+            }
+            b"ttl" => {
+                if let Ok(s) = std::str::from_utf8(val)
+                    && let Ok(secs) = s.trim().parse::<u64>()
+                    && secs >= 1
+                {
+                    ttl_secs = Some(secs.min(MAX_OSC7501_TTL_SECS));
+                }
+            }
+            b"msg" => {
+                if let Some(decoded) = decode_osc7501_msg(val) {
+                    msg = Some(decoded);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let state = state?;
+    Some(Osc7501Report {
+        state,
+        kind,
+        progress,
+        app,
+        id,
+        ttl_secs,
+        msg,
+    })
+}
+
+fn parse_program_state(raw: &[u8]) -> Option<ProgramState> {
+    let s = std::str::from_utf8(raw).ok()?.trim();
+    if s.eq_ignore_ascii_case("idle") {
+        Some(ProgramState::Idle)
+    } else if s.eq_ignore_ascii_case("working") {
+        Some(ProgramState::Working)
+    } else if s.eq_ignore_ascii_case("blocked") {
+        Some(ProgramState::Blocked)
+    } else if s.eq_ignore_ascii_case("done") {
+        Some(ProgramState::Done)
+    } else if s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed") {
+        Some(ProgramState::Error)
+    } else if s.eq_ignore_ascii_case("clear") {
+        Some(ProgramState::Clear)
+    } else {
+        None
+    }
+}
+
+fn sanitize_kind(raw: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    for &b in raw {
+        if (0x20..=0x7e).contains(&b) {
+            out.push(b as char);
+            if out.len() >= MAX_OSC7501_KIND_LEN {
+                break;
+            }
+        }
+    }
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn sanitize_app(raw: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    for &b in raw {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+            if out.len() >= MAX_OSC7501_APP_LEN {
+                break;
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn decode_osc7501_msg(raw: &[u8]) -> Option<String> {
+    let cleaned: Vec<u8> = raw
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let bytes = ENGINE.decode(&cleaned).ok()?;
+    let text = String::from_utf8(bytes).ok()?;
+    let mut normalized = String::new();
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !normalized.is_empty() {
+                pending_space = true;
+            }
+        } else if !ch.is_control() {
+            if pending_space {
+                normalized.push(' ');
+                pending_space = false;
+            }
+            normalized.push(ch);
+        }
+    }
+    if normalized.is_empty() {
+        return None;
+    }
+    if normalized.chars().count() > MAX_OSC7501_MSG_CHARS {
+        let mut truncated: String = normalized
+            .chars()
+            .take(MAX_OSC7501_MSG_CHARS - 1)
+            .collect();
+        truncated.push('…');
+        Some(truncated)
+    } else {
+        Some(normalized)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,5 +967,203 @@ mod tests {
             replies,
             vec![format!("\x1b]5522;type=read:status=EPERM:id={expected_id}\x1b\\").into_bytes()]
         );
+    }
+
+    fn run_full(chunks: &[&[u8]]) -> FilterResult {
+        let mut f = Osc52Filter::new();
+        let mut combined = FilterResult::default();
+        for c in chunks {
+            let res = f.filter_with_replies(c);
+            combined.bytes.extend(res.bytes);
+            combined.copies.extend(res.copies);
+            combined.replies.extend(res.replies);
+            combined.program_statuses.extend(res.program_statuses);
+        }
+        combined
+    }
+
+    #[test]
+    fn osc7501_probe_replies_with_st_and_strips_from_output() {
+        for seq in [b"\x1b]7501;?\x07".as_slice(), b"\x1b]7501;?\x1b\\".as_slice()] {
+            let whole = run_full(&[seq]);
+            assert!(whole.bytes.is_empty());
+            assert!(whole.copies.is_empty());
+            assert!(whole.program_statuses.is_empty());
+            assert_eq!(whole.replies, vec![b"\x1b]7501;?\x1b\\".to_vec()]);
+
+            let byte_chunks: Vec<&[u8]> = seq.chunks(1).collect();
+            let split = run_full(&byte_chunks);
+            assert!(split.bytes.is_empty());
+            assert!(split.copies.is_empty());
+            assert!(split.program_statuses.is_empty());
+            assert_eq!(split.replies, vec![b"\x1b]7501;?\x1b\\".to_vec()]);
+        }
+    }
+
+    #[test]
+    fn osc7501_parses_probes_reports_and_enforces_bounds() {
+        // 1. All 6 states + failed alias + case-insensitive, plus unknown/missing state discarded.
+        let states_input = concat!(
+            "\x1b]7501;state=idle\x07",
+            "\x1b]7501;state=WORKING\x1b\\",
+            "\x1b]7501;state=Blocked\x07",
+            "\x1b]7501;state=done\x1b\\",
+            "\x1b]7501;state=error\x07",
+            "\x1b]7501;state=FAILED\x1b\\",
+            "\x1b]7501;state=Clear\x07",
+            "\x1b]7501;state=bogus\x07",
+            "\x1b]7501;app=onlyapp\x07",
+        );
+        let res = run_full(&[states_input.as_bytes()]);
+        assert!(res.bytes.is_empty());
+        assert!(res.replies.is_empty());
+        let parsed_states: Vec<ProgramState> =
+            res.program_statuses.iter().map(|r| r.state).collect();
+        assert_eq!(
+            parsed_states,
+            vec![
+                ProgramState::Idle,
+                ProgramState::Working,
+                ProgramState::Blocked,
+                ProgramState::Done,
+                ProgramState::Error,
+                ProgramState::Error,
+                ProgramState::Clear,
+            ]
+        );
+        assert!(res.program_statuses.iter().all(|r| r.id.is_empty()));
+
+        // 2. Full structured report with unknown fields ignored.
+        let full_seq = b"\x1b]7501;state=blocked:kind=permission:app=terraform:id=t1:parent=root:ttl=120:progress=45:msg=QXBwbHkgMw==:unknown=1\x07";
+        let res = run_full(&[full_seq]);
+        assert!(res.bytes.is_empty());
+        assert_eq!(
+            res.program_statuses,
+            vec![Osc7501Report {
+                state: ProgramState::Blocked,
+                kind: Some("permission".to_string()),
+                progress: Some(45),
+                app: Some("terraform".to_string()),
+                id: "t1".to_string(),
+                ttl_secs: Some(120),
+                msg: Some("Apply 3".to_string()),
+            }]
+        );
+
+        // 3. Invalid fields ignored without dropping report; ttl clamped to MAX_OSC7501_TTL_SECS.
+        let bad_fields = b"\x1b]7501;state=working:msg=!!!:progress=101:ttl=0\x07\x1b]7501;state=working:progress=abc:ttl=999999\x07";
+        let res = run_full(&[bad_fields]);
+        assert!(res.bytes.is_empty());
+        assert_eq!(
+            res.program_statuses,
+            vec![
+                Osc7501Report {
+                    state: ProgramState::Working,
+                    kind: None,
+                    progress: None,
+                    app: None,
+                    id: String::new(),
+                    ttl_secs: None,
+                    msg: None,
+                },
+                Osc7501Report {
+                    state: ProgramState::Working,
+                    kind: None,
+                    progress: None,
+                    app: None,
+                    id: String::new(),
+                    ttl_secs: Some(MAX_OSC7501_TTL_SECS),
+                    msg: None,
+                },
+            ]
+        );
+
+        // 4. Decoded msg strips control chars, collapses whitespace, and caps at 256 chars with `…`.
+        let noisy_msg = "  \x1bhello\x07\n\t  world\r\n\x00!\x7f  ";
+        let noisy_b64 = ENGINE.encode(noisy_msg.as_bytes());
+        let long_msg = "a".repeat(300);
+        let long_b64 = ENGINE.encode(long_msg.as_bytes());
+        let exact_msg = "b".repeat(256);
+        let exact_b64 = ENGINE.encode(exact_msg.as_bytes());
+        let msg_seq = format!(
+            "\x1b]7501;state=done:msg={noisy_b64}\x07\x1b]7501;state=done:msg={long_b64}\x07\x1b]7501;state=done:msg={exact_b64}\x07"
+        );
+        let res = run_full(&[msg_seq.as_bytes()]);
+        assert_eq!(res.program_statuses.len(), 3);
+        assert_eq!(res.program_statuses[0].msg.as_deref(), Some("hello world !"));
+        let capped = res.program_statuses[1].msg.as_deref().unwrap();
+        assert_eq!(capped.chars().count(), 256);
+        assert!(capped.ends_with('…'));
+        assert_eq!(capped, format!("{}…", "a".repeat(255)));
+        assert_eq!(
+            res.program_statuses[2].msg.as_deref(),
+            Some(exact_msg.as_str())
+        );
+
+        // 5. Prefix collisions pass through untouched alongside mixed 52, 5522, and 7501 split at every byte.
+        let mixed = concat!(
+            "\x1b]7;x\x07",
+            "\x1b]75;x\x07",
+            "\x1b]750;x\x07",
+            "\x1b]75010;x\x07",
+            "\x1b]52;c;aGk=\x07",
+            "\x1b]5522;type=write:id=k1\x1b\\",
+            "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;b2s=\x1b\\",
+            "\x1b]5522;type=wdata\x1b\\",
+            "\x1b]7501;state=done:id=m1\x1b\\",
+            "\x1b]7501;?\x07",
+            "end",
+        );
+        let chunks: Vec<&[u8]> = mixed.as_bytes().chunks(1).collect();
+        let res = run_full(&chunks);
+        assert_eq!(
+            res.bytes,
+            b"\x1b]7;x\x07\x1b]75;x\x07\x1b]750;x\x07\x1b]75010;x\x07end"
+        );
+        assert_eq!(res.copies, vec!["hi", "ok"]);
+        assert_eq!(
+            res.replies,
+            vec![
+                b"\x1b]5522;type=write:status=DONE:id=k1\x1b\\".to_vec(),
+                b"\x1b]7501;?\x1b\\".to_vec(),
+            ]
+        );
+        assert_eq!(res.program_statuses.len(), 1);
+        assert_eq!(res.program_statuses[0].state, ProgramState::Done);
+        assert_eq!(res.program_statuses[0].id, "m1");
+
+        // 6. >8 KiB 7501 payload is swallowed completely with zero leaked bytes and zero reports.
+        let mut oversized = b"head\x1b]7501;state=working:msg=".to_vec();
+        oversized.extend(std::iter::repeat_n(b'A', MAX_OSC7501_PAYLOAD + 16));
+        oversized.extend_from_slice(b"\x07tail");
+        let res = run_full(&[&oversized]);
+        assert_eq!(res.bytes, b"headtail");
+        assert!(res.copies.is_empty());
+        assert!(res.replies.is_empty());
+        assert!(res.program_statuses.is_empty());
+
+        // 7. 8-bit C1 OSC (0x9D / 0x9C) is not recognized and passes through untouched.
+        let c1 = b"\x9d7501;state=done\x9c";
+        let res = run_full(&[c1]);
+        assert_eq!(res.bytes, c1);
+        assert!(res.program_statuses.is_empty());
+
+        // 8. Sanitization bounds for kind (<=32B printable ASCII), app (<=64B [A-Za-z0-9-_.]), id (<=64B).
+        let long_kind = "k".repeat(40);
+        let long_app = format!("my-app_1.0!@#{}", "a".repeat(80));
+        let long_id = format!("id;\x01{}", "x".repeat(80));
+        let san_seq = format!(
+            "\x1b]7501;state=idle:kind={long_kind}:app={long_app}:id={long_id}\x07"
+        );
+        let res = run_full(&[san_seq.as_bytes()]);
+        assert_eq!(res.program_statuses.len(), 1);
+        let rep = &res.program_statuses[0];
+        assert_eq!(rep.kind.as_deref(), Some("k".repeat(32).as_str()));
+        let expected_app = format!("my-app_1.0{}", "a".repeat(54));
+        assert_eq!(expected_app.len(), 64);
+        assert_eq!(rep.app.as_deref(), Some(expected_app.as_str()));
+        let expected_id = format!("id{}", "x".repeat(62));
+        assert_eq!(expected_id.len(), 64);
+        assert_eq!(rep.id, expected_id);
     }
 }
