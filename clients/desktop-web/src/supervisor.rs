@@ -212,6 +212,7 @@ impl Supervisor {
             self.stop();
             (l, actual)
         };
+        self.manager.set_hook_port(actual.port());
         let state = AppState {
             manager: self.manager.clone(),
             token: token.clone(),

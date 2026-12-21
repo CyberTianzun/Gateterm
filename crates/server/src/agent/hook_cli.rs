@@ -307,6 +307,20 @@ fn split_url(url: &str) -> Option<(String, String)> {
     Some((format!("127.0.0.1:{port}"), format!("/{path}")))
 }
 
+/// 解析 hook 目标地址与路径:优先采用环境里合法的非零 `GATETERM_HOOK_PORT`,
+/// 同时始终保留回环 URL 校验,绝不放行非回环目标。
+pub fn resolve_target(url: &str, env_port: Option<&str>) -> Option<(String, String)> {
+    let (fallback_addr, path) = split_url(url)?;
+    let addr = env_port
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .map(|p| format!("127.0.0.1:{p}"))
+        .unwrap_or(fallback_addr);
+    Some((addr, path))
+}
+
 fn post_with_timeouts(
     url: &str,
     session: &str,
@@ -315,7 +329,8 @@ fn post_with_timeouts(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> std::io::Result<Vec<u8>> {
-    let (addr, path) = split_url(url)
+    let env_port = std::env::var("GATETERM_HOOK_PORT").ok();
+    let (addr, path) = resolve_target(url, env_port.as_deref())
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad url"))?;
     let sock = addr
         .parse()
@@ -399,6 +414,34 @@ mod tests {
         ] {
             assert!(split_url(bad).is_none(), "不该接受: {bad}");
         }
+    }
+
+    #[test]
+    fn resolve_target_prefers_valid_env_port_and_preserves_loopback_guard() {
+        let url = "http://127.0.0.1:7683/hook/codex/stop";
+        assert_eq!(
+            resolve_target(url, Some("9000")),
+            Some(("127.0.0.1:9000".into(), "/hook/codex/stop".into()))
+        );
+        assert_eq!(
+            resolve_target(url, Some(" 9001 ")),
+            Some(("127.0.0.1:9001".into(), "/hook/codex/stop".into()))
+        );
+        for fallback_env in [Some("0"), Some("99999"), Some("abc"), Some(""), Some("   "), None] {
+            assert_eq!(
+                resolve_target(url, fallback_env),
+                Some(("127.0.0.1:7683".into(), "/hook/codex/stop".into())),
+                "invalid env_port {fallback_env:?} must fall back to URL port"
+            );
+        }
+        assert_eq!(
+            resolve_target("http://10.0.0.1:7683/hook/codex/stop", Some("9000")),
+            None
+        );
+        assert_eq!(
+            resolve_target("https://127.0.0.1:7683/hook/codex/stop", Some("9000")),
+            None
+        );
     }
 
     #[test]

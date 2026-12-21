@@ -8,10 +8,19 @@
 
 const BASE = "__GATETERM_HOOK_BASE__";
 
+function resolveBase(base: string, envPort: string | undefined = process.env.GATETERM_HOOK_PORT): string {
+  const raw = typeof envPort === "string" ? envPort.trim() : "";
+  if (!/^\d+$/.test(raw)) return base;
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return base;
+  return base.replace(/^(http:\/\/127\.0\.0\.1:)\d+(\/)/, `$1${port}$2`);
+}
+
 export default function (pi: any) {
   const token = process.env.GATETERM_HOOK_TOKEN;
   const session = process.env.GATETERM_SESSION_ID;
   if (!token || !session) return;
+  const hookBase = resolveBase(BASE);
 
   const post = (event: string, ctx: any, extra: Record<string, unknown> = {}): Promise<void> => {
     const sm = ctx?.sessionManager;
@@ -22,7 +31,7 @@ export default function (pi: any) {
       session_title: sm?.getSessionName?.(),
       ...extra,
     };
-    return fetch(BASE + event, {
+    return fetch(hookBase + event, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",

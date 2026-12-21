@@ -335,6 +335,7 @@ pub(crate) struct SpawnOptions<'a> {
     pub clipboard: ClipboardConfig,
     pub server_id: Option<&'a str>,
     pub program_status_tx: Option<broadcast::Sender<SessionProgramEvent>>,
+    pub hook_port: u16,
 }
 
 impl Session {
@@ -384,6 +385,7 @@ impl Session {
                 clipboard,
                 server_id,
                 program_status_tx: None,
+                hook_port: 0,
             },
         )
     }
@@ -403,6 +405,7 @@ impl Session {
             clipboard,
             server_id,
             program_status_tx,
+            hook_port,
         } = options;
         let launch_command = launch.command.clone();
         // 只有 Windows 分支会改写 argv
@@ -484,6 +487,9 @@ impl Session {
             cmd.env("GATETERM_SERVER_ID", sid);
         }
         cmd.env("GATETERM_HOOK_TOKEN", crate::agent::store::hook_token());
+        if hook_port > 0 {
+            cmd.env("GATETERM_HOOK_PORT", hook_port.to_string());
+        }
 
         let mut child = pty
             .slave

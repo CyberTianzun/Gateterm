@@ -11,6 +11,14 @@ import path from "node:path";
 const BASE = "__GATETERM_HOOK_BASE__";
 const BLOCKING = __GATETERM_BLOCKING__;
 
+function resolveBase(base, envPort = process.env.GATETERM_HOOK_PORT) {
+  const raw = typeof envPort === "string" ? envPort.trim() : "";
+  if (!/^\d+$/.test(raw)) return base;
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return base;
+  return base.replace(/^(http:\/\/127\.0\.0\.1:)\d+(\/)/, `$1${port}$2`);
+}
+
 function safeSessionId(id) {
   return typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/.test(id);
 }
@@ -19,6 +27,7 @@ export const GatetermOpenCodePlugin = async (ctx) => {
   const token = process.env.GATETERM_HOOK_TOKEN;
   const termSession = process.env.GATETERM_SESSION_ID;
   if (!token || !termSession) return {};
+  const hookBase = resolveBase(BASE);
 
   const home = process.env.HOME || process.env.USERPROFILE || os.homedir() || "";
   const sessionsDir = home
@@ -95,7 +104,7 @@ export const GatetermOpenCodePlugin = async (ctx) => {
       session_title: meta.title,
       ...extra,
     };
-    return fetch(BASE + eventSlug, {
+    return fetch(hookBase + eventSlug, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
@@ -122,7 +131,7 @@ export const GatetermOpenCodePlugin = async (ctx) => {
       ? AbortSignal.any([timeoutSignal, cancelSignal])
       : timeoutSignal;
     try {
-      const res = await fetch(BASE + "permission-request", {
+      const res = await fetch(hookBase + "permission-request", {
         method: "POST",
         headers,
         body: JSON.stringify(body),

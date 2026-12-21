@@ -206,5 +206,8 @@ mod tests {
         assert!(is_owned_file(&src), "第一行必须带所有权标记");
         assert!(!src.contains(BASE_PLACEHOLDER));
         assert_eq!(port_in(&src), Some(7683));
+        assert!(src.contains("const BASE = \"http://127.0.0.1:7683/hook/pi/\";"));
+        assert!(src.contains("GATETERM_HOOK_PORT"));
+        assert!(src.contains("resolveBase"));
     }
 }

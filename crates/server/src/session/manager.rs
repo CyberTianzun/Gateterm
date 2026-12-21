@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -24,6 +24,7 @@ pub struct SessionManager {
     window_size: WindowSize,
     clipboard: ClipboardConfig,
     next_id: AtomicU64,
+    hook_port: AtomicU16,
     sessions: Mutex<HashMap<u64, Arc<Session>>>,
     events: broadcast::Sender<ServerMsg>,
     agent_notices: broadcast::Sender<AgentNotice>,
@@ -49,6 +50,7 @@ impl SessionManager {
             window_size,
             clipboard,
             next_id: AtomicU64::new(1),
+            hook_port: AtomicU16::new(0),
             sessions: Mutex::new(HashMap::new()),
             events,
             agent_notices,
@@ -58,6 +60,14 @@ impl SessionManager {
 
     pub fn instance_id(&self) -> &str {
         &self.instance_id
+    }
+
+    pub fn set_hook_port(&self, port: u16) {
+        self.hook_port.store(port, Ordering::SeqCst);
+    }
+
+    pub fn hook_port(&self) -> u16 {
+        self.hook_port.load(Ordering::SeqCst)
     }
 
     pub fn events(&self) -> broadcast::Receiver<ServerMsg> {
@@ -112,6 +122,7 @@ impl SessionManager {
                 clipboard: self.clipboard,
                 server_id: Some(self.instance_id.as_str()),
                 program_status_tx: Some(self.program_status_tx.clone()),
+                hook_port: self.hook_port(),
             },
         ) {
             Ok(s) => s,
@@ -336,5 +347,46 @@ mod tests {
             }
             other => panic!("expected SessionProgramEvent::SessionClosed, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn create_injects_gateterm_hook_port_when_set() {
+        use std::time::Duration;
+
+        let mgr = SessionManager::new(1 << 20, WindowSize::default());
+        assert_eq!(mgr.hook_port(), 0);
+        mgr.set_hook_port(19876);
+        assert_eq!(mgr.hook_port(), 19876);
+
+        #[cfg(windows)]
+        let cmd = Some(vec![
+            "powershell.exe".into(),
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            "Write-Output $env:GATETERM_HOOK_PORT".into(),
+        ]);
+        #[cfg(unix)]
+        let cmd = Some(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"printf %s "$GATETERM_HOOK_PORT""#.into(),
+        ]);
+
+        let session = mgr.create(None, cmd, None).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let screen = session.plain_text_screen(0).text;
+            if screen.contains("19876") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected \"19876\" in screen text, got: {screen:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        mgr.kill(session.id);
     }
 }
