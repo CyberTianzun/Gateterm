@@ -529,6 +529,7 @@ pub struct AgentSessionStore {
     pending: Mutex<HashMap<String, PendingEntry>>,
     answered: Mutex<VecDeque<String>>,
     sweeper_started: AtomicBool,
+    program_bridge_started: AtomicBool,
     revision_seq: AtomicU64,
     auto_titles: Mutex<HashMap<u64, AutoTitleRecord>>,
     consumed_osc_seq: Mutex<HashMap<u64, u64>>,
@@ -1260,6 +1261,7 @@ impl AgentSessionStore {
     }
 
     /// 只移除仍绑定这个进程的会话,旧进程的监视器不能删掉后来 resume 的新实例。
+    #[cfg(test)]
     pub(crate) fn finish_process(
         &self,
         s: &AgentSession,
@@ -1583,6 +1585,54 @@ impl AgentSessionStore {
                 let alive = |id: u64| manager.get(id).is_some();
                 for msg in store.sweep_msgs(now(), &alive, session_stale_secs, working_stale_secs) {
                     manager.publish(msg);
+                }
+            }
+        });
+    }
+
+    /// 启动 PTY OSC 7501 程序状态桥接任务。**只会真正启动一次** —— desktop 重建 HTTP 层时
+    /// `serve()` 会再调一次,不能因此多出一个桥接任务。
+    pub fn start_program_status_bridge(
+        self: &Arc<Self>,
+        manager: Arc<crate::session::manager::SessionManager>,
+    ) {
+        if self.program_bridge_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let store = Arc::downgrade(self);
+        let mut rx = manager.program_status_events();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(crate::session::manager::SessionProgramEvent::Report {
+                        session_id,
+                        report,
+                    }) => {
+                        let Some(store) = store.upgrade() else { break };
+                        let attached = manager
+                            .get(session_id)
+                            .is_some_and(|s| s.attached_clients() > 0);
+                        let outcome = store.apply_program_status(session_id, report, attached);
+                        for msg in outcome.events {
+                            manager.publish(msg);
+                        }
+                        if let Some((sid, agent_id, agent_session_id)) = outcome.turn_completed {
+                            manager.turn_completed(sid, &agent_id, &agent_session_id);
+                        }
+                    }
+                    Ok(crate::session::manager::SessionProgramEvent::SessionClosed {
+                        session_id,
+                    }) => {
+                        let Some(store) = store.upgrade() else { break };
+                        for msg in store.clear_program_status_for_session(session_id) {
+                            manager.publish(msg);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!(skipped, "program status bridge lagged");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
         });

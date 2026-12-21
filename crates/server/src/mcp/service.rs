@@ -168,7 +168,7 @@ pub fn validate_command(command: Option<&[String]>) -> Result<(), ServiceError> 
 
 pub async fn list_sessions(state: &AppState) -> Vec<SessionWithAgent> {
     let sessions = state.manager.list_sessions();
-    let agents = state.agent_sessions.list();
+    let agents = state.agent_sessions.list_visible();
     sessions
         .into_iter()
         .map(|session| {

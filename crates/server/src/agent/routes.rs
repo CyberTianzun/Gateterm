@@ -205,7 +205,7 @@ pub async fn sessions(State(state): State<AppState>, headers: HeaderMap) -> Resp
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     }
     Json(serde_json::json!({
-        "sessions": state.agent_sessions.list(),
+        "sessions": state.agent_sessions.list_visible(),
         "transcript_enabled": state.agents.transcript_enabled,
     })).into_response()
 }
@@ -545,15 +545,26 @@ pub async fn hook(
     let mut update = update.expect("checked non-blocking update above");
     let explicit_hook_title = update.title.take();
 
-    let (snapshot, superseded) = if supersedes(&event) {
-        state.agent_sessions.apply_superseding(adapter.id(), &agent_session_id, Some(session), update)
-    } else {
-        (state.agent_sessions.apply(adapter.id(), &agent_session_id, Some(session), update), Vec::new())
-    };
-    for gone in superseded {
-        state.manager.publish(gone.to_msg());
+    let turn_completed = update
+        .state
+        .is_some_and(|st| crate::cloud::notifier::is_turn_completed(&event, &payload, st));
+    let mark_unread = turn_completed
+        && !state
+            .manager
+            .get(session)
+            .is_some_and(|s| s.attached_clients() > 0);
+    let outcome = state.agent_sessions.apply_hook(
+        adapter.id(),
+        &agent_session_id,
+        Some(session),
+        update,
+        supersedes(&event),
+        mark_unread,
+    );
+    let snapshot = outcome.snapshot;
+    for msg in outcome.events {
+        state.manager.publish(msg);
     }
-    state.manager.publish(snapshot.to_msg());
     super::title::on_hook_event(
         &state,
         adapter,
@@ -617,13 +628,26 @@ async fn blocking_hook(
     // 先确保会话存在,并把工具名带进去 —— 广播出去的 `AgentEvent.detail` 就是它。
     // 命令原文(`tool_input`)**不进广播**:控制通道有 4 KiB 上限且不许走大块数据
     // (协议 §10 / R4),客户端要详情就去拉 `/api/agents/pending`。
-    let snapshot = state.agent_sessions.apply(
+    let outcome = state.agent_sessions.apply_hook(
         adapter.id(),
         agent_session_id,
         Some(session),
         Update { detail: tool_name.clone(), ..Default::default() },
+        false,
+        false,
     );
-    if snapshot.state == gateterm_protocol::AgentState::Done {
+    for msg in outcome.events {
+        if let gateterm_protocol::ServerMsg::AgentEvent {
+            ref agent_session_id,
+            state: gateterm_protocol::AgentState::Done,
+            ..
+        } = msg
+            && agent_session_id.starts_with(crate::agent::store::OSC7501_SESSION_ID_PREFIX)
+        {
+            state.manager.publish(msg);
+        }
+    }
+    if outcome.snapshot.state == gateterm_protocol::AgentState::Done {
         return Json(adapter.render(&Decision::NoDecision)).into_response();
     }
 

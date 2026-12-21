@@ -454,9 +454,14 @@ fn spawn_watch(
                 continue;
             };
             if !alive {
-                if let Some(gone) = store.finish_process(&session, process) {
+                if let Some((gone, fallback_events)) =
+                    store.finish_process_with_events(&session, process)
+                {
                     tracing::info!(session = ?gone.session, pid = process.pid, "Codex CLI exited");
                     manager.publish(gone.to_msg());
+                    for msg in fallback_events {
+                        manager.publish(msg);
+                    }
                 }
                 break;
             }

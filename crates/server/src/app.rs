@@ -254,6 +254,10 @@ pub async fn serve(listener: tokio::net::TcpListener, state: AppState) -> anyhow
         state.agents.session_stale_secs,
         state.agents.working_stale_secs,
     );
+    state
+        .agent_sessions
+        .clone()
+        .start_program_status_bridge(state.manager.clone());
     axum::serve(
         listener,
         router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),

@@ -264,11 +264,13 @@ async fn read_loop(
                             .await;
                     } else {
                         a.session.note_input(a.viewport.id());
-                        for updated in state
-                            .agent_sessions
-                            .on_terminal_input(a.session.info().id, &frame.payload)
-                        {
-                            state.manager.publish(updated.to_msg());
+                        if !frame.payload.is_empty() {
+                            for updated in state
+                                .agent_sessions
+                                .on_terminal_input(a.session.id, &frame.payload)
+                            {
+                                state.manager.publish(updated.to_msg());
+                            }
                         }
                     }
                 }
@@ -418,6 +420,9 @@ async fn handle_control(
                     paste_tracker: BracketedPasteTracker::default(),
                 },
             );
+            for msg in state.agent_sessions.on_session_attached(id) {
+                state.manager.publish(msg);
+            }
         }
         ClientMsg::Detach { channel } => match conn.attachments.remove(&channel) {
             Some(_a) => {} // _a 在此析构 → pump abort + 未闭合粘贴补齐 + viewport 摘除 → 尺寸重算
