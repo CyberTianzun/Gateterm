@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::session::osc52::{Osc7501Report, ProgramState};
 use gateterm_protocol::{AgentState, ServerMsg};
 use serde::Serialize;
 
@@ -256,6 +257,229 @@ pub enum AnswerResult {
 /// 这两件事对客户端不是一回事,不能混成同一个码。
 const ANSWERED_MEMORY: usize = 64;
 const RETIRED_PROCESS_MEMORY: usize = 64;
+/// Synthetic OSC 7501 session ID prefix: per-terminal key is `osc7501-{session_id}`.
+pub const OSC7501_SESSION_ID_PREFIX: &str = "osc7501-";
+const MAX_PROGRAM_TASKS_PER_SESSION: usize = 32;
+
+pub fn osc7501_agent_session_id(session_id: u64) -> String {
+    format!("{OSC7501_SESSION_ID_PREFIX}{session_id}")
+}
+
+#[derive(Debug, Clone)]
+pub struct HookApplyOutcome {
+    pub snapshot: AgentSession,
+    pub events: Vec<ServerMsg>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProgramStatusOutcome {
+    pub events: Vec<ServerMsg>,
+    pub turn_completed: Option<(u64, String, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct ProgramTask {
+    state: ProgramState,
+    app: Option<String>,
+    kind: Option<String>,
+    msg: Option<String>,
+    progress: Option<u8>,
+    unread_done: bool,
+    updated_at: u64,
+    acked_at: u64,
+    expires_at: Option<u64>,
+    seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct SessionProgramTable {
+    tasks: HashMap<String, ProgramTask>,
+    last_projected: Option<AgentSession>,
+    last_aggregated_done: bool,
+}
+
+fn normalize_program_app(app: Option<&str>) -> String {
+    let Some(raw) = app.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "program".to_string();
+    };
+    let lower = raw.to_ascii_lowercase();
+    for adapter in crate::agent::registry() {
+        if adapter.id() == lower {
+            return adapter.id().to_string();
+        }
+        if adapter
+            .resume_spec()
+            .is_some_and(|spec| spec.cli.eq_ignore_ascii_case(&lower))
+        {
+            return adapter.id().to_string();
+        }
+        if adapter.name().to_ascii_lowercase().replace(' ', "-") == lower {
+            return adapter.id().to_string();
+        }
+        if let Some(stem) = lower.strip_suffix("-cli")
+            && (adapter.id() == stem
+                || adapter
+                    .resume_spec()
+                    .is_some_and(|spec| spec.cli.eq_ignore_ascii_case(stem)))
+        {
+            return adapter.id().to_string();
+        }
+    }
+    lower
+}
+
+fn format_program_detail(task: &ProgramTask) -> Option<String> {
+    if let Some(msg) = task.msg.as_deref().filter(|s| !s.is_empty()) {
+        return Some(msg.to_string());
+    }
+    if task.state == ProgramState::Blocked
+        && let Some(kind) = task.kind.as_deref().filter(|s| !s.is_empty())
+    {
+        return Some(match kind.to_ascii_lowercase().as_str() {
+            "permission" => "permission_prompt".to_string(),
+            "question" => "agent_needs_input".to_string(),
+            "auth" => "auth".to_string(),
+            _ => kind.to_string(),
+        });
+    }
+    None
+}
+
+fn map_program_state(state: ProgramState) -> AgentState {
+    match state {
+        ProgramState::Idle | ProgramState::Done => AgentState::Idle,
+        ProgramState::Working => AgentState::Working,
+        ProgramState::Blocked => AgentState::Waiting,
+        ProgramState::Error => AgentState::Error,
+        ProgramState::Clear => AgentState::Done,
+    }
+}
+
+fn is_program_task_active(state: ProgramState) -> bool {
+    matches!(state, ProgramState::Working | ProgramState::Blocked)
+}
+
+fn program_task_priority(task: &ProgramTask) -> u8 {
+    match task.state {
+        ProgramState::Blocked => 5,
+        ProgramState::Error => 4,
+        ProgramState::Working => 3,
+        ProgramState::Done if task.unread_done => 2,
+        ProgramState::Done | ProgramState::Idle => 1,
+        ProgramState::Clear => 0,
+    }
+}
+
+fn aggregate_program_table(tasks: &HashMap<String, ProgramTask>) -> Option<(String, Option<u8>)> {
+    let (winner_key, winner) = tasks
+        .iter()
+        .max_by_key(|(_, t)| (program_task_priority(t), t.updated_at, t.seq))?;
+    let progress = winner.progress.or_else(|| {
+        tasks
+            .values()
+            .filter(|t| t.state == ProgramState::Working && t.progress.is_some())
+            .max_by_key(|t| (t.updated_at, t.seq))
+            .and_then(|t| t.progress)
+    });
+    Some((winner_key.clone(), progress))
+}
+
+fn aggregated_program_progress(tasks: &HashMap<String, ProgramTask>) -> Option<u8> {
+    aggregate_program_table(tasks).and_then(|(_, progress)| progress)
+}
+
+fn evict_one_program_task(tasks: &mut HashMap<String, ProgramTask>) {
+    if let Some(victim) = tasks
+        .iter()
+        .min_by_key(|(_, t)| (is_program_task_active(t.state), t.updated_at, t.seq))
+        .map(|(k, _)| k.clone())
+    {
+        tasks.remove(&victim);
+    }
+}
+
+fn build_projected_session(
+    session_id: u64,
+    winner: &ProgramTask,
+    progress: Option<u8>,
+    revision: u64,
+) -> AgentSession {
+    AgentSession {
+        agent_id: normalize_program_app(winner.app.as_deref()),
+        agent_session_id: osc7501_agent_session_id(session_id),
+        session: Some(session_id),
+        state: map_program_state(winner.state),
+        detail: format_program_detail(winner),
+        cwd: None,
+        title: None,
+        transcript: None,
+        supports_transcript: false,
+        pending: None,
+        updated_at: winner.updated_at,
+        acked_at: winner.acked_at,
+        unread_done: winner.state == ProgramState::Done && winner.unread_done,
+        progress,
+        process: None,
+        revision,
+    }
+}
+
+fn withdrawal_session(prev: &AgentSession) -> AgentSession {
+    let mut gone = prev.clone();
+    gone.state = AgentState::Done;
+    gone.pending = None;
+    gone.detail = None;
+    gone.unread_done = false;
+    gone.progress = None;
+    gone
+}
+
+fn withdrawal_msg(prev: &AgentSession) -> ServerMsg {
+    withdrawal_session(prev).to_msg()
+}
+
+fn projected_wire_eq(a: &AgentSession, b: &AgentSession) -> bool {
+    a.agent_id == b.agent_id
+        && a.agent_session_id == b.agent_session_id
+        && a.session == b.session
+        && a.state == b.state
+        && a.pending == b.pending
+        && a.detail == b.detail
+        && a.unread_done == b.unread_done
+        && a.progress == b.progress
+}
+
+fn emit_projected_diff(
+    last_projected: &mut Option<AgentSession>,
+    next: AgentSession,
+    events: &mut Vec<ServerMsg>,
+) {
+    match last_projected {
+        Some(prev) => {
+            if prev.agent_id != next.agent_id {
+                events.push(withdrawal_msg(prev));
+                events.push(next.to_msg());
+            } else if !projected_wire_eq(prev, &next) {
+                events.push(next.to_msg());
+            }
+        }
+        None => {
+            events.push(next.to_msg());
+        }
+    }
+    *last_projected = Some(next);
+}
+
+fn active_hook_key_in(
+    sessions: &HashMap<(String, String), AgentSession>,
+    session_id: u64,
+) -> Option<(String, String)> {
+    sessions
+        .iter()
+        .filter(|(_, s)| s.session == Some(session_id) && s.state != AgentState::Done)
+        .max_by_key(|(_, s)| s.revision)
+        .map(|(k, _)| k.clone())
+}
 
 #[derive(Debug, Clone)]
 struct AutoTitleRecord {
@@ -270,6 +494,9 @@ pub struct AgentSessionStore {
     pub(crate) history: Mutex<super::history::Catalog>,
     pub(crate) history_open: tokio::sync::Mutex<()>,
     sessions: Mutex<HashMap<(String, String), AgentSession>>,
+    /// Per-terminal OSC 7501 program status table, physically isolated from Hook sessions.
+    /// Lock ordering invariant: ALWAYS acquire `self.sessions` BEFORE `self.program_status`.
+    program_status: Mutex<HashMap<u64, SessionProgramTable>>,
     /// Codex 的共享后台进程可能在 CLI 退出后补发工具事件。保留少量结束记录,
     /// 直到新的 SessionStart/UserPromptSubmit,避免旧事件把已关闭的聊天入口重新打开。
     retired_processes: Mutex<VecDeque<AgentSession>>,
@@ -358,19 +585,20 @@ impl AgentSessionStore {
         session: Option<u64>,
         up: Update,
     ) -> AgentSession {
-        self.apply_inner(agent_id, agent_session_id, session, up, false).0
+        self.apply_hook_inner(agent_id, agent_session_id, session, up, false, false)
+            .0
     }
 
     /// 同 [`Self::apply`],另外返回被顶替掉的旧会话(状态已标成 `Done`,调用方负责广播)。
     ///
     /// **顶替**:一个终端的前台同一时刻只跑得了一个同家 agent。同一终端里出现了同一家
-    /// agent 的**新**会话(用户退出 codex 又开了一个,或 Claude 里 `/clear`),旧的那个
+    /// agent 的**新**会话(用户退出旧实例又开了一个,或执行 `/clear`),旧的那个
     /// 必然已经结束 —— 这是按时间清理之外收走已退出会话的主要途径。不同家的 agent
-    /// 互不顶替:先 codex 后 claude 时两边的记录都还有用。
+    /// 互不顶替:先跑 A 后跑 B 时两边的记录都还有用。
     ///
     /// **只该用在「用户直接驱动」的事件上**(会话开始、用户提交提示词),见
-    /// `routes::supersedes`。子代理会用自己的会话 id 发工具事件(Grok 文档写明了,
-    /// 其他家没排除),拿任意事件来顶替,子代理一动就会把主会话挤掉。
+    /// `routes::supersedes`。子代理会用自己的会话 id 发工具事件,拿任意事件来顶替,
+    /// 子代理一动就会把主会话挤掉。
     pub fn apply_superseding(
         &self,
         agent_id: &str,
@@ -378,28 +606,57 @@ impl AgentSessionStore {
         session: Option<u64>,
         up: Update,
     ) -> (AgentSession, Vec<AgentSession>) {
-        self.apply_inner(agent_id, agent_session_id, session, up, true)
+        let (snap, superseded, _) =
+            self.apply_hook_inner(agent_id, agent_session_id, session, up, true, false);
+        (snap, superseded)
     }
 
-    fn apply_inner(
+    /// 应用一次 Hook 更新并返回完整事件序列(含被接管撤回的合成 7501 条目、被顶替的旧 Hook
+    /// 会话、本次 Hook 快照事件,以及 Hook 退出时可能触发的外层活跃 7501 回退事件)。
+    pub fn apply_hook(
         &self,
         agent_id: &str,
         agent_session_id: &str,
         session: Option<u64>,
         up: Update,
         supersede: bool,
-    ) -> (AgentSession, Vec<AgentSession>) {
+        mark_unread_done: bool,
+    ) -> HookApplyOutcome {
+        let (snapshot, _, events) = self.apply_hook_inner(
+            agent_id,
+            agent_session_id,
+            session,
+            up,
+            supersede,
+            mark_unread_done,
+        );
+        HookApplyOutcome { snapshot, events }
+    }
+
+    fn apply_hook_inner(
+        &self,
+        agent_id: &str,
+        agent_session_id: &str,
+        session: Option<u64>,
+        up: Update,
+        supersede: bool,
+        mark_unread_done: bool,
+    ) -> (AgentSession, Vec<AgentSession>, Vec<ServerMsg>) {
         let supports = crate::agent::find(agent_id).is_some_and(|a| a.supports_transcript());
         let key = (agent_id.to_string(), agent_session_id.to_string());
         let mut guard = self.sessions.lock().unwrap();
         {
             let mut retired = self.retired_processes.lock().unwrap();
-            let matches = |s: &AgentSession| s.agent_id == agent_id
-                && s.agent_session_id == agent_session_id && s.session == session;
+            let matches = |s: &AgentSession| {
+                s.agent_id == agent_id
+                    && s.agent_session_id == agent_session_id
+                    && s.session == session
+            };
             if supersede {
                 retired.retain(|s| !matches(s));
             } else if let Some(gone) = retired.iter().find(|s| matches(s)) {
-                return (gone.clone(), Vec::new());
+                let snap = gone.clone();
+                return (snap.clone(), Vec::new(), vec![snap.to_msg()]);
             }
         }
         let mut superseded = Vec::new();
@@ -413,6 +670,8 @@ impl AgentSessionStore {
                 if replaced {
                     let mut gone = s.clone();
                     gone.state = AgentState::Done;
+                    gone.unread_done = false;
+                    gone.progress = None;
                     retired.push_back(gone.clone());
                     while retired.len() > RETIRED_PROCESS_MEMORY {
                         retired.pop_front();
@@ -422,6 +681,7 @@ impl AgentSessionStore {
                 !replaced
             });
         }
+        let ts = now();
         let entry = guard.entry(key).or_insert_with(|| AgentSession {
             agent_id: agent_id.to_string(),
             agent_session_id: agent_session_id.to_string(),
@@ -433,7 +693,7 @@ impl AgentSessionStore {
             transcript: None,
             supports_transcript: false,
             pending: None,
-            updated_at: now(),
+            updated_at: ts,
             acked_at: 0,
             unread_done: false,
             progress: None,
@@ -463,9 +723,330 @@ impl AgentSessionStore {
         if session.is_some() {
             entry.session = session;
         }
-        entry.updated_at = now();
+        if entry.state == AgentState::Done {
+            entry.unread_done = false;
+            entry.progress = None;
+        } else if mark_unread_done {
+            entry.unread_done = true;
+        } else if matches!(
+            up.state,
+            Some(
+                AgentState::Thinking
+                    | AgentState::Working
+                    | AgentState::Waiting
+                    | AgentState::Error
+            )
+        ) {
+            entry.unread_done = false;
+        }
+        entry.updated_at = ts;
         entry.revision = self.revision_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        (entry.clone(), superseded)
+
+        // Lock ordering: self.sessions is already held, acquire self.program_status second.
+        let mut program_map = self.program_status.lock().unwrap();
+        let mut events = Vec::new();
+        let host_session = entry.session;
+        let final_state = entry.state;
+
+        if final_state != AgentState::Done {
+            if let Some(sid) = host_session {
+                let mut remove_empty_table = false;
+                if let Some(table) = program_map.get_mut(&sid) {
+                    if let Some(prev_proj) = table.last_projected.take() {
+                        events.push(withdrawal_msg(&prev_proj));
+                    }
+                    table.last_aggregated_done = false;
+                    table
+                        .tasks
+                        .retain(|_, task| !task.expires_at.is_some_and(|exp| ts >= exp));
+                    if table.tasks.is_empty() {
+                        remove_empty_table = true;
+                    }
+                }
+                if remove_empty_table {
+                    program_map.remove(&sid);
+                }
+            }
+            if matches!(entry.state, AgentState::Idle | AgentState::Done) {
+                entry.progress = None;
+            } else if let Some(sid) = host_session {
+                entry.progress = program_map
+                    .get(&sid)
+                    .and_then(|table| aggregated_program_progress(&table.tasks));
+            } else {
+                entry.progress = None;
+            }
+            let snapshot = entry.clone();
+            for gone in &superseded {
+                events.push(gone.to_msg());
+            }
+            events.push(snapshot.to_msg());
+            (snapshot, superseded, events)
+        } else {
+            let snapshot = entry.clone();
+            for gone in &superseded {
+                events.push(gone.to_msg());
+            }
+            events.push(snapshot.to_msg());
+            if let Some(sid) = host_session {
+                self.on_hook_exited_locked(
+                    sid,
+                    &snapshot.agent_id,
+                    &guard,
+                    &mut program_map,
+                    ts,
+                    &mut events,
+                );
+            }
+            (snapshot, superseded, events)
+        }
+    }
+
+    /// 共享的 Hook 退出清理与外层活跃 7501 回退逻辑。
+    /// 调用方必须已按锁序持有 `self.sessions` 与 `self.program_status`。
+    fn on_hook_exited_locked(
+        &self,
+        session_id: u64,
+        exiting_agent_id: &str,
+        sessions: &HashMap<(String, String), AgentSession>,
+        program_map: &mut HashMap<u64, SessionProgramTable>,
+        ts: u64,
+        events: &mut Vec<ServerMsg>,
+    ) {
+        let has_other_active_hook = active_hook_key_in(sessions, session_id).is_some();
+        let Some(table) = program_map.get_mut(&session_id) else {
+            return;
+        };
+
+        table.tasks.retain(|_, task| {
+            if task.expires_at.is_some_and(|exp| ts >= exp) {
+                return false;
+            }
+            match task.app.as_deref() {
+                None => has_other_active_hook,
+                Some(app) => normalize_program_app(Some(app)) != exiting_agent_id,
+            }
+        });
+
+        if table.tasks.is_empty() {
+            table.last_projected = None;
+            table.last_aggregated_done = false;
+            program_map.remove(&session_id);
+            return;
+        }
+
+        if has_other_active_hook {
+            return;
+        }
+
+        let Some((winner_key, progress)) = aggregate_program_table(&table.tasks) else {
+            program_map.remove(&session_id);
+            return;
+        };
+        let winner = &table.tasks[&winner_key];
+        if matches!(
+            winner.state,
+            ProgramState::Working | ProgramState::Blocked | ProgramState::Error
+        ) {
+            table.last_aggregated_done = false;
+            let rev = self.revision_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let projected = build_projected_session(session_id, winner, progress, rev);
+            emit_projected_diff(&mut table.last_projected, projected, events);
+        } else {
+            // Remaining Idle/Done tasks must never resurrect as ghosts after Hook exit.
+            program_map.remove(&session_id);
+        }
+    }
+
+    /// 接入一条 OSC 7501 程序状态报告,按 Hooks Win 与多子任务优先级仲裁并产出对外事件。
+    pub fn apply_program_status(
+        &self,
+        session_id: u64,
+        report: Osc7501Report,
+        attached: bool,
+    ) -> ProgramStatusOutcome {
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut program_map = self.program_status.lock().unwrap();
+        let active_hook_key = active_hook_key_in(&sessions, session_id);
+        let hook_active = active_hook_key.is_some();
+        let ts = now();
+        let mut outcome = ProgramStatusOutcome::default();
+
+        if report.state == ProgramState::Clear {
+            let mut remove_table = false;
+            if let Some(table) = program_map.get_mut(&session_id) {
+                table
+                    .tasks
+                    .retain(|_, task| !task.expires_at.is_some_and(|exp| ts >= exp));
+                if report.id.is_empty() {
+                    table.tasks.clear();
+                } else {
+                    table.tasks.remove(&report.id);
+                }
+
+                if table.tasks.is_empty() {
+                    if let Some(hk) = active_hook_key {
+                        table.last_projected = None;
+                        table.last_aggregated_done = false;
+                        if let Some(hook) = sessions.get_mut(&hk)
+                            && hook.progress.is_some()
+                        {
+                            hook.progress = None;
+                            outcome.events.push(hook.to_msg());
+                        }
+                    } else {
+                        if let Some(prev) = table.last_projected.take() {
+                            outcome.events.push(withdrawal_msg(&prev));
+                        }
+                        table.last_aggregated_done = false;
+                    }
+                    remove_table = true;
+                } else if let Some(hk) = active_hook_key {
+                    let next_progress = aggregated_program_progress(&table.tasks);
+                    if let Some(hook) = sessions.get_mut(&hk)
+                        && hook.progress != next_progress
+                    {
+                        hook.progress = next_progress;
+                        outcome.events.push(hook.to_msg());
+                    }
+                } else if let Some((winner_key, progress)) = aggregate_program_table(&table.tasks) {
+                    let winner = &table.tasks[&winner_key];
+                    table.last_aggregated_done = winner.state == ProgramState::Done;
+                    let rev = self.revision_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                    let projected = build_projected_session(session_id, winner, progress, rev);
+                    emit_projected_diff(&mut table.last_projected, projected, &mut outcome.events);
+                }
+            }
+            if remove_table {
+                program_map.remove(&session_id);
+            }
+            return outcome;
+        }
+
+        let table = program_map.entry(session_id).or_default();
+        table
+            .tasks
+            .retain(|_, task| !task.expires_at.is_some_and(|exp| ts >= exp));
+
+        if !table.tasks.contains_key(&report.id) {
+            while table.tasks.len() >= MAX_PROGRAM_TASKS_PER_SESSION {
+                evict_one_program_task(&mut table.tasks);
+            }
+        }
+
+        let prev = table.tasks.get(&report.id);
+        let next_is_active = is_program_task_active(report.state);
+        let app = if let Some(new_app) = report.app {
+            Some(new_app)
+        } else if let Some(prev) = prev {
+            if is_program_task_active(prev.state) {
+                prev.app.clone()
+            } else if next_is_active {
+                None
+            } else {
+                prev.app.clone()
+            }
+        } else {
+            None
+        };
+
+        let progress = match report.state {
+            ProgramState::Idle | ProgramState::Done | ProgramState::Clear => None,
+            ProgramState::Working | ProgramState::Blocked | ProgramState::Error => report.progress,
+        };
+        let expires_at = report.ttl_secs.map(|t| ts.saturating_add(t));
+        let unread_done = if hook_active {
+            false
+        } else if report.state == ProgramState::Done {
+            prev.filter(|p| p.state == ProgramState::Done)
+                .is_some_and(|p| p.unread_done)
+        } else {
+            false
+        };
+        let seq = self.revision_seq.fetch_add(1, Ordering::SeqCst) + 1;
+
+        table.tasks.insert(
+            report.id,
+            ProgramTask {
+                state: report.state,
+                app,
+                kind: report.kind,
+                msg: report.msg,
+                progress,
+                unread_done,
+                updated_at: ts,
+                acked_at: 0,
+                expires_at,
+                seq,
+            },
+        );
+
+        if let Some(hk) = active_hook_key {
+            let next_progress = aggregated_program_progress(&table.tasks);
+            if let Some(hook) = sessions.get_mut(&hk)
+                && hook.progress != next_progress
+            {
+                hook.progress = next_progress;
+                if next_progress.is_some() {
+                    hook.updated_at = ts;
+                }
+                outcome.events.push(hook.to_msg());
+            }
+            return outcome;
+        }
+
+        let Some((winner_key, agg_progress)) = aggregate_program_table(&table.tasks) else {
+            return outcome;
+        };
+        let winner_state = table.tasks[&winner_key].state;
+        match winner_state {
+            ProgramState::Done => {
+                if !table.last_aggregated_done {
+                    table.last_aggregated_done = true;
+                    if let Some(w) = table.tasks.get_mut(&winner_key) {
+                        w.unread_done = !attached;
+                    }
+                    let agent_id = normalize_program_app(table.tasks[&winner_key].app.as_deref());
+                    outcome.turn_completed =
+                        Some((session_id, agent_id, osc7501_agent_session_id(session_id)));
+                }
+            }
+            ProgramState::Working | ProgramState::Blocked | ProgramState::Error => {
+                table.last_aggregated_done = false;
+                for task in table.tasks.values_mut() {
+                    task.unread_done = false;
+                }
+            }
+            ProgramState::Idle | ProgramState::Clear => {
+                table.last_aggregated_done = false;
+            }
+        }
+
+        let winner = &table.tasks[&winner_key];
+        let rev = self.revision_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let projected = build_projected_session(session_id, winner, agg_progress, rev);
+        emit_projected_diff(&mut table.last_projected, projected, &mut outcome.events);
+        outcome
+    }
+
+    /// 托管终端退出或被杀时立即清除其 OSC 7501 状态并撤回已投影条目。
+    pub fn clear_program_status_for_session(&self, session_id: u64) -> Vec<ServerMsg> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut program_map = self.program_status.lock().unwrap();
+        let Some(mut table) = program_map.remove(&session_id) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        if let Some(prev) = table.last_projected.take() {
+            events.push(withdrawal_msg(&prev));
+        } else if let Some(hk) = active_hook_key_in(&sessions, session_id)
+            && let Some(hook) = sessions.get_mut(&hk)
+            && hook.progress.is_some()
+        {
+            hook.progress = None;
+            events.push(hook.to_msg());
+        }
+        events
     }
 
     pub fn active_agent_for_session(&self, session_id: u64) -> Option<(String, String)> {
@@ -669,6 +1250,16 @@ impl AgentSessionStore {
         s: &AgentSession,
         process: super::process::Identity,
     ) -> Option<AgentSession> {
+        self.finish_process_with_events(s, process)
+            .map(|(gone, _)| gone)
+    }
+
+    /// 结束仍绑定该进程的 Hook 会话,同时清理同源/匿名 7501 任务并返回可选的外层活跃 7501 回退事件。
+    pub(crate) fn finish_process_with_events(
+        &self,
+        s: &AgentSession,
+        process: super::process::Identity,
+    ) -> Option<(AgentSession, Vec<ServerMsg>)> {
         let mut guard = self.sessions.lock().unwrap();
         let key = (s.agent_id.clone(), s.agent_session_id.clone());
         let current = guard.get(&key)?;
@@ -678,6 +1269,8 @@ impl AgentSessionStore {
         let mut gone = guard.remove(&key)?;
         let pending = gone.pending.take();
         gone.state = AgentState::Done;
+        gone.unread_done = false;
+        gone.progress = None;
         {
             let mut retired = self.retired_processes.lock().unwrap();
             retired.push_back(gone.clone());
@@ -685,17 +1278,49 @@ impl AgentSessionStore {
                 retired.pop_front();
             }
         }
+        let mut fallback_events = Vec::new();
+        if let Some(sid) = gone.session {
+            let mut program_map = self.program_status.lock().unwrap();
+            self.on_hook_exited_locked(
+                sid,
+                &gone.agent_id,
+                &guard,
+                &mut program_map,
+                now(),
+                &mut fallback_events,
+            );
+        }
         drop(guard);
         if let Some(id) = pending {
             self.answer(&id, Decision::NoDecision);
         }
-        Some(gone)
+        Some((gone, fallback_events))
     }
 
     pub fn list(&self) -> Vec<AgentSession> {
         let mut v: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
         v.sort_by(|a, b| {
             a.agent_id.cmp(&b.agent_id).then(a.agent_session_id.cmp(&b.agent_session_id))
+        });
+        v
+    }
+
+    /// 对外可见会话列表:所有 Hook 会话 + 所有无活跃 Hook 终端的 OSC 7501 投影会话。
+    pub fn list_visible(&self) -> Vec<AgentSession> {
+        let sessions = self.sessions.lock().unwrap();
+        let program_map = self.program_status.lock().unwrap();
+        let mut v: Vec<_> = sessions.values().cloned().collect();
+        for (&session_id, table) in program_map.iter() {
+            if active_hook_key_in(&sessions, session_id).is_none()
+                && let Some(projected) = &table.last_projected
+            {
+                v.push(projected.clone());
+            }
+        }
+        v.sort_by(|a, b| {
+            a.agent_id
+                .cmp(&b.agent_id)
+                .then(a.agent_session_id.cmp(&b.agent_session_id))
         });
         v
     }
@@ -713,6 +1338,7 @@ impl AgentSessionStore {
         if let Some(s) = self.sessions.lock().unwrap().get_mut(&key) {
             s.state = AgentState::Waiting;
             s.pending = Some(meta.id.clone());
+            s.unread_done = false;
             s.updated_at = now();
         }
         self.pending
@@ -733,6 +1359,7 @@ impl AgentSessionStore {
             s.pending = None;
             // 不再等人了,但也说不上在干什么 —— 交给下一个 hook 事件去纠正
             s.state = AgentState::Working;
+            s.unread_done = false;
             s.updated_at = now();
         }
         Some(entry.meta)
@@ -780,7 +1407,7 @@ impl AgentSessionStore {
         v
     }
 
-    /// 跑一轮清理,返回需要广播出去的变化。
+    /// 跑一轮清理(仅 Hook 会话),返回需要广播出去的变化。
     ///
     /// `host_alive` 由调用方提供(问 `SessionManager` 那个托管会话还在不在)——
     /// 保持这个模块不依赖 session 层。
@@ -791,29 +1418,138 @@ impl AgentSessionStore {
         session_stale_secs: u64,
         working_stale_secs: u64,
     ) -> Vec<AgentSession> {
-        let mut changed = Vec::new();
         let mut guard = self.sessions.lock().unwrap();
-        guard.retain(|_, s| {
-            let alive = s.session.map(host_alive).unwrap_or(true);
-            match decide(now, s, alive, session_stale_secs, working_stale_secs) {
-                Some(Sweep::Drop) => {
-                    let mut gone = s.clone();
-                    gone.state = AgentState::Done;
-                    gone.pending = None;
-                    changed.push(gone);
-                    false
-                }
-                Some(Sweep::MarkIdle) => {
-                    s.state = AgentState::Idle;
-                    s.detail = None;
-                    // 刻意不动 updated_at:见 `decide` 的文档
-                    changed.push(s.clone());
-                    true
-                }
-                None => true,
-            }
-        });
+        let (changed, _) =
+            sweep_hooks_locked(&mut guard, now, host_alive, session_stale_secs, working_stale_secs);
         changed
+    }
+
+    /// 跑一轮双表清理(Hook 会话 + OSC 7501 程序状态),返回所有需要广播的 `ServerMsg`。
+    pub fn sweep_msgs(
+        &self,
+        now: u64,
+        host_alive: &dyn Fn(u64) -> bool,
+        session_stale_secs: u64,
+        working_stale_secs: u64,
+    ) -> Vec<ServerMsg> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut program_map = self.program_status.lock().unwrap();
+        let (hook_changed, exited_active_hooks) = sweep_hooks_locked(
+            &mut sessions,
+            now,
+            host_alive,
+            session_stale_secs,
+            working_stale_secs,
+        );
+        let mut events: Vec<ServerMsg> = hook_changed.into_iter().map(|s| s.to_msg()).collect();
+
+        for (sid, exiting_agent_id) in exited_active_hooks {
+            self.on_hook_exited_locked(
+                sid,
+                &exiting_agent_id,
+                &sessions,
+                &mut program_map,
+                now,
+                &mut events,
+            );
+        }
+
+        let mut program_sids: Vec<u64> = program_map.keys().copied().collect();
+        program_sids.sort_unstable();
+        for sid in program_sids {
+            if !host_alive(sid) {
+                if let Some(mut table) = program_map.remove(&sid)
+                    && let Some(prev) = table.last_projected.take()
+                {
+                    events.push(withdrawal_msg(&prev));
+                }
+                continue;
+            }
+
+            let mut changed = false;
+            let mut remove_table = false;
+            {
+                let Some(table) = program_map.get_mut(&sid) else {
+                    continue;
+                };
+                table.tasks.retain(|_, task| {
+                    if task.expires_at.is_some_and(|exp| now >= exp) {
+                        changed = true;
+                        return false;
+                    }
+                    if task.expires_at.is_none() {
+                        let age = now.saturating_sub(task.updated_at.max(task.acked_at));
+                        if matches!(task.state, ProgramState::Working | ProgramState::Blocked)
+                            && age > working_stale_secs
+                        {
+                            task.state = ProgramState::Idle;
+                            task.msg = None;
+                            task.kind = None;
+                            task.progress = None;
+                            changed = true;
+                            return true;
+                        } else if matches!(
+                            task.state,
+                            ProgramState::Idle | ProgramState::Done | ProgramState::Error
+                        ) && age > session_stale_secs
+                        {
+                            changed = true;
+                            return false;
+                        }
+                    }
+                    true
+                });
+
+                if changed {
+                    let active_hook_key = active_hook_key_in(&sessions, sid);
+                    if table.tasks.is_empty() {
+                        if let Some(hk) = active_hook_key {
+                            table.last_projected = None;
+                            table.last_aggregated_done = false;
+                            if let Some(hook) = sessions.get_mut(&hk)
+                                && hook.progress.is_some()
+                            {
+                                hook.progress = None;
+                                events.push(hook.to_msg());
+                            }
+                        } else {
+                            if let Some(prev) = table.last_projected.take() {
+                                events.push(withdrawal_msg(&prev));
+                            }
+                            table.last_aggregated_done = false;
+                        }
+                        remove_table = true;
+                    } else if let Some(hk) = active_hook_key {
+                        let next_progress = aggregated_program_progress(&table.tasks);
+                        if let Some(hook) = sessions.get_mut(&hk) {
+                            let target = if matches!(hook.state, AgentState::Idle | AgentState::Done) {
+                                None
+                            } else {
+                                next_progress
+                            };
+                            if hook.progress != target {
+                                hook.progress = target;
+                                events.push(hook.to_msg());
+                            }
+                        }
+                    } else if let Some((winner_key, progress)) =
+                        aggregate_program_table(&table.tasks)
+                    {
+                        let winner = &table.tasks[&winner_key];
+                        if winner.state != ProgramState::Done {
+                            table.last_aggregated_done = false;
+                        }
+                        let rev = self.revision_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let projected = build_projected_session(sid, winner, progress, rev);
+                        emit_projected_diff(&mut table.last_projected, projected, &mut events);
+                    }
+                }
+            }
+            if remove_table {
+                program_map.remove(&sid);
+            }
+        }
+        events
     }
 
     /// 起一个后台清理任务。**只会真正启动一次** —— desktop 重建 HTTP 层时
@@ -841,15 +1577,85 @@ impl AgentSessionStore {
                 // store 没人要了就退出,不留悬空任务
                 let Some(store) = store.upgrade() else { break };
                 let alive = |id: u64| manager.get(id).is_some();
-                for s in store.sweep(now(), &alive, session_stale_secs, working_stale_secs) {
-                    manager.publish(s.to_msg());
+                for msg in store.sweep_msgs(now(), &alive, session_stale_secs, working_stale_secs) {
+                    manager.publish(msg);
                 }
             }
         });
     }
 
-    /// 托管会话没了 ⇒ 里面的 agent 必死。这是比任何超时都硬的证据。
+    fn ack_program_table_locked(
+        &self,
+        session_id: u64,
+        ts: u64,
+        sessions: &HashMap<(String, String), AgentSession>,
+        program_map: &mut HashMap<u64, SessionProgramTable>,
+    ) -> Vec<AgentSession> {
+        let Some(table) = program_map.get_mut(&session_id) else {
+            return Vec::new();
+        };
+        for task in table.tasks.values_mut() {
+            task.acked_at = ts;
+            task.unread_done = false;
+        }
+        if active_hook_key_in(sessions, session_id).is_some() || table.last_projected.is_none() {
+            return Vec::new();
+        }
+        let Some((winner_key, progress)) = aggregate_program_table(&table.tasks) else {
+            return Vec::new();
+        };
+        let winner = &table.tasks[&winner_key];
+        let rev = self.revision_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let projected = build_projected_session(session_id, winner, progress, rev);
+        let mut changed = Vec::new();
+        if let Some(prev) = table.last_projected.as_ref() {
+            if prev.agent_id != projected.agent_id {
+                changed.push(withdrawal_session(prev));
+                changed.push(projected.clone());
+            } else if !projected_wire_eq(prev, &projected) {
+                changed.push(projected.clone());
+            }
+        }
+        table.last_projected = Some(projected);
+        changed
+    }
+
+    /// 任意客户端附着到终端时自动清零未读完成态并推进 `acked_at`,仅对实际由 `true` 变为 `false`
+    /// 的可见会话产出广播事件。
+    pub fn on_session_attached(&self, session_id: u64) -> Vec<ServerMsg> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut program_map = self.program_status.lock().unwrap();
+        let ts = now();
+        let mut hook_changed = Vec::new();
+        for s in sessions.values_mut() {
+            if s.session == Some(session_id) {
+                s.acked_at = ts;
+                if s.unread_done && s.state != AgentState::Done {
+                    s.unread_done = false;
+                    hook_changed.push(s.clone());
+                }
+            }
+        }
+        hook_changed.sort_by(|a, b| {
+            a.agent_id
+                .cmp(&b.agent_id)
+                .then(a.agent_session_id.cmp(&b.agent_session_id))
+        });
+        let mut events: Vec<ServerMsg> = hook_changed.into_iter().map(|s| s.to_msg()).collect();
+        for updated in
+            self.ack_program_table_locked(session_id, ts, &sessions, &mut program_map)
+        {
+            events.push(updated.to_msg());
+        }
+        events
+    }
+
+    /// 收到终端输入时清零未读完成态并推进 `acked_at`;保留既有 Hook Enter/Ctrl-C 解除幽灵
+    /// `Waiting` 的逻辑,但不对 OSC 7501 `Blocked` 做输入猜测翻转。
     pub fn on_terminal_input(&self, session_id: u64, data: &[u8]) -> Vec<AgentSession> {
+        if data.is_empty() {
+            return Vec::new();
+        }
         let is_interrupt = data.contains(&0x03)
             || std::str::from_utf8(data)
                 .is_ok_and(|s| s.contains("\x1b[67;46;3;1;"));
@@ -857,14 +1663,21 @@ impl AgentSessionStore {
             || data.contains(&b'\n')
             || std::str::from_utf8(data)
                 .is_ok_and(|s| s.contains("\x1b[13;28;13;1;"));
-        if !is_interrupt && !is_submit {
-            return Vec::new();
-        }
         let mut changed = Vec::new();
-        let mut guard = self.sessions.lock().unwrap();
+        let mut sessions = self.sessions.lock().unwrap();
+        let mut program_map = self.program_status.lock().unwrap();
         let ts = now();
-        for s in guard.values_mut() {
-            if s.session == Some(session_id)
+        for s in sessions.values_mut() {
+            if s.session != Some(session_id) {
+                continue;
+            }
+            s.acked_at = ts;
+            let mut session_changed = false;
+            if s.unread_done && s.state != AgentState::Done {
+                s.unread_done = false;
+                session_changed = true;
+            }
+            if (is_interrupt || is_submit)
                 && s.state == AgentState::Waiting
                 && s.pending.is_none()
             {
@@ -875,9 +1688,15 @@ impl AgentSessionStore {
                 };
                 s.detail = None;
                 s.updated_at = ts;
+                session_changed = true;
+            }
+            if session_changed {
                 changed.push(s.clone());
             }
         }
+        changed.extend(
+            self.ack_program_table_locked(session_id, ts, &sessions, &mut program_map),
+        );
         changed
     }
 
@@ -890,12 +1709,56 @@ impl AgentSessionStore {
                 let mut s = s.clone();
                 s.state = AgentState::Done;
                 s.pending = None;
+                s.unread_done = false;
+                s.progress = None;
                 s
             })
             .collect();
         guard.retain(|_, s| s.session != Some(session));
         dead
     }
+}
+
+fn sweep_hooks_locked(
+    sessions: &mut HashMap<(String, String), AgentSession>,
+    now: u64,
+    host_alive: &dyn Fn(u64) -> bool,
+    session_stale_secs: u64,
+    working_stale_secs: u64,
+) -> (Vec<AgentSession>, Vec<(u64, String)>) {
+    let mut changed = Vec::new();
+    let mut exited_active_hooks = Vec::new();
+    sessions.retain(|_, s| {
+        let alive = s.session.map(host_alive).unwrap_or(true);
+        match decide(now, s, alive, session_stale_secs, working_stale_secs) {
+            Some(Sweep::Drop) => {
+                let was_active = s.state != AgentState::Done;
+                let mut gone = s.clone();
+                gone.state = AgentState::Done;
+                gone.pending = None;
+                gone.unread_done = false;
+                gone.progress = None;
+                changed.push(gone);
+                if alive
+                    && was_active
+                    && let Some(sid) = s.session
+                {
+                    exited_active_hooks.push((sid, s.agent_id.clone()));
+                }
+                false
+            }
+            Some(Sweep::MarkIdle) => {
+                s.state = AgentState::Idle;
+                s.detail = None;
+                s.progress = None;
+                // 刻意不动 updated_at:见 `decide` 的文档
+                changed.push(s.clone());
+                true
+            }
+            None => true,
+        }
+    });
+    (changed, exited_active_hooks)
 }
 
 
@@ -1207,5 +2070,1005 @@ mod tests {
             store.auto_titles.lock().unwrap().get(&sid).unwrap().agent_id,
             "claude-code"
         );
+    }
+
+    fn osc_report(state: crate::session::osc52::ProgramState) -> crate::session::osc52::Osc7501Report {
+        crate::session::osc52::Osc7501Report {
+            state,
+            kind: None,
+            progress: None,
+            app: None,
+            id: String::new(),
+            ttl_secs: None,
+            msg: None,
+        }
+    }
+
+    #[test]
+    fn multi_terminal_same_app_uses_distinct_session_ids() {
+        use crate::session::osc52::ProgramState;
+
+        let store = AgentSessionStore::new();
+        let mut r1 = osc_report(ProgramState::Working);
+        r1.app = Some("cargo".into());
+        let out1 = store.apply_program_status(1, r1.clone(), false);
+        assert!(out1.turn_completed.is_none());
+        assert_eq!(out1.events.len(), 1);
+        assert!(matches!(
+            &out1.events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                session: Some(1),
+                state: AgentState::Working,
+                unread_done: false,
+                progress: None,
+                ..
+            } if agent_id == "cargo" && agent_session_id == "osc7501-1"
+        ));
+
+        let out2 = store.apply_program_status(2, r1, false);
+        assert_eq!(out2.events.len(), 1);
+        assert!(matches!(
+            &out2.events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                session: Some(2),
+                state: AgentState::Working,
+                ..
+            } if agent_id == "cargo" && agent_session_id == "osc7501-2"
+        ));
+
+        let visible = store.list_visible();
+        assert_eq!(visible.len(), 2);
+        assert_eq!(visible[0].agent_session_id, osc7501_agent_session_id(1));
+        assert_eq!(visible[1].agent_session_id, osc7501_agent_session_id(2));
+        assert!(!visible[0].supports_transcript);
+        assert!(visible[0].pending.is_none());
+
+        // Hook-only internal APIs must never observe synthetic osc7501-* entries.
+        assert!(store.list().is_empty());
+        assert!(store.active_agent_for_session(1).is_none());
+        assert!(store.active_agent_snapshot_for_session(1).is_none());
+        assert!(store.active_agent_snapshot_for_session(2).is_none());
+
+        // Clearing terminal 1 withdraws only osc7501-1, leaving terminal 2 intact.
+        let cleared1 = store.apply_program_status(1, osc_report(ProgramState::Clear), false);
+        assert_eq!(cleared1.events.len(), 1);
+        assert!(matches!(
+            &cleared1.events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                session: Some(1),
+                state: AgentState::Done,
+                ..
+            } if agent_id == "cargo" && agent_session_id == "osc7501-1"
+        ));
+        let remaining = store.list_visible();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].agent_session_id, "osc7501-2");
+
+        // Closing terminal 2 withdraws osc7501-2 immediately; repeated close is a no-op.
+        let closed2 = store.clear_program_status_for_session(2);
+        assert_eq!(closed2.len(), 1);
+        assert!(matches!(
+            &closed2[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                session: Some(2),
+                state: AgentState::Done,
+                ..
+            } if agent_id == "cargo" && agent_session_id == "osc7501-2"
+        ));
+        assert!(store.list_visible().is_empty());
+        assert!(store.clear_program_status_for_session(2).is_empty());
+    }
+
+    #[test]
+    fn osc7501_same_id_field_inheritance_and_reset() {
+        use crate::session::osc52::ProgramState;
+
+        let store = AgentSessionStore::new();
+
+        // Brand normalization coverage + Blocked kind mapping.
+        for (raw, expected) in [
+            (Some("claude"), "claude-code"),
+            (Some("Claude-Code"), "claude-code"),
+            (Some("codex"), "codex"),
+            (Some("codex-cli"), "codex"),
+            (Some("opencode"), "opencode"),
+            (Some("copilot"), "copilot"),
+            (Some("github-copilot"), "copilot"),
+            (Some("pi"), "pi"),
+            (Some("grok"), "grok"),
+            (Some("agy"), "antigravity"),
+            (Some("antigravity"), "antigravity"),
+            (Some("Terraform"), "terraform"),
+            (Some(""), "program"),
+            (None, "program"),
+        ] {
+            assert_eq!(normalize_program_app(raw), expected, "raw={raw:?}");
+        }
+
+        // 1) Initial active working report with all fields set.
+        let mut r1 = osc_report(ProgramState::Working);
+        r1.app = Some("cargo".into());
+        r1.msg = Some("a".into());
+        r1.progress = Some(20);
+        r1.ttl_secs = Some(30);
+        let out1 = store.apply_program_status(1, r1, false);
+        assert_eq!(out1.events.len(), 1);
+        assert!(matches!(
+            &out1.events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                state: AgentState::Working,
+                detail,
+                progress: Some(20),
+                ..
+            } if agent_id == "cargo" && detail.as_deref() == Some("a")
+        ));
+
+        // 2) Active -> active omitting app/msg/ttl inherits app="cargo", clears msg & ttl, updates progress.
+        let mut r2 = osc_report(ProgramState::Working);
+        r2.progress = Some(60);
+        let out2 = store.apply_program_status(1, r2, false);
+        assert_eq!(out2.events.len(), 1);
+        assert!(matches!(
+            &out2.events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                state: AgentState::Working,
+                detail: None,
+                progress: Some(60),
+                ..
+            } if agent_id == "cargo"
+        ));
+        let before = store.list_visible()[0].updated_at;
+        assert!(
+            store.sweep_msgs(before + 35, &|_| true, 600, 300).is_empty(),
+            "omitted ttl must reset previous expires_at instead of carrying it over"
+        );
+
+        // 3) Active -> resting Done omitting app inherits app="cargo", clears progress, marks unread_done.
+        let mut r3 = osc_report(ProgramState::Done);
+        r3.progress = Some(99);
+        let out3 = store.apply_program_status(1, r3, false);
+        assert_eq!(
+            out3.turn_completed,
+            Some((1, "cargo".into(), "osc7501-1".into()))
+        );
+        assert_eq!(out3.events.len(), 1);
+        assert!(matches!(
+            &out3.events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                state: AgentState::Idle,
+                unread_done: true,
+                progress: None,
+                ..
+            } if agent_id == "cargo"
+        ));
+
+        // 4) Resting Done -> resting Idle omitting app keeps app="cargo".
+        let out4 = store.apply_program_status(1, osc_report(ProgramState::Idle), false);
+        assert!(out4.turn_completed.is_none());
+        assert_eq!(out4.events.len(), 1);
+        assert!(matches!(
+            &out4.events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                state: AgentState::Idle,
+                unread_done: false,
+                progress: None,
+                ..
+            } if agent_id == "cargo"
+        ));
+
+        // 5) Resting -> active Working omitting app resets app to "program", emitting cargo Done + program Working.
+        let out5 = store.apply_program_status(1, osc_report(ProgramState::Working), false);
+        assert_eq!(out5.events.len(), 2);
+        assert!(matches!(
+            &out5.events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                state: AgentState::Done,
+                ..
+            } if agent_id == "cargo" && agent_session_id == "osc7501-1"
+        ));
+        assert!(matches!(
+            &out5.events[1],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                state: AgentState::Working,
+                ..
+            } if agent_id == "program" && agent_session_id == "osc7501-1"
+        ));
+
+        // 6) Verify Blocked kind detail mapping and msg precedence.
+        for (kind, msg, expected_detail) in [
+            (Some("permission"), None, Some("permission_prompt")),
+            (Some("question"), None, Some("agent_needs_input")),
+            (Some("auth"), None, Some("auth")),
+            (Some("custom_wait"), None, Some("custom_wait")),
+            (Some("permission"), Some("Apply 3"), Some("Apply 3")),
+        ] {
+            let mut r = osc_report(ProgramState::Blocked);
+            r.kind = kind.map(str::to_string);
+            r.msg = msg.map(str::to_string);
+            let out = store.apply_program_status(1, r, false);
+            assert_eq!(out.events.len(), 1);
+            assert!(matches!(
+                &out.events[0],
+                ServerMsg::AgentEvent {
+                    state: AgentState::Waiting,
+                    detail,
+                    ..
+                } if detail.as_deref() == expected_detail
+            ));
+        }
+    }
+
+    #[test]
+    fn osc7501_multitask_priority_and_aggregated_turn_completed() {
+        use crate::session::osc52::ProgramState;
+
+        let store = AgentSessionStore::new();
+
+        // main working (progress=35) + sub working (no progress)
+        let mut main_w = osc_report(ProgramState::Working);
+        main_w.id = "main".into();
+        main_w.app = Some("cargo".into());
+        main_w.progress = Some(35);
+        store.apply_program_status(1, main_w, false);
+
+        let mut sub_w = osc_report(ProgramState::Working);
+        sub_w.id = "sub".into();
+        sub_w.app = Some("cargo".into());
+        let out_sub_w = store.apply_program_status(1, sub_w, false);
+        // Winner is sub (newer), progress falls back to active Working main's 35, wire-identical -> no duplicate event.
+        assert!(out_sub_w.events.is_empty());
+        assert_eq!(store.list_visible()[0].progress, Some(35));
+
+        // sub blocked beats working, keeps main's active progress=35
+        let mut sub_b = osc_report(ProgramState::Blocked);
+        sub_b.id = "sub".into();
+        sub_b.kind = Some("permission".into());
+        let out_b = store.apply_program_status(1, sub_b, false);
+        assert_eq!(out_b.events.len(), 1);
+        assert!(matches!(
+            &out_b.events[0],
+            ServerMsg::AgentEvent {
+                state: AgentState::Waiting,
+                detail,
+                progress: Some(35),
+                ..
+            } if detail.as_deref() == Some("permission_prompt")
+        ));
+
+        // sub error beats working, keeps main's active progress=35
+        let mut sub_e = osc_report(ProgramState::Error);
+        sub_e.id = "sub".into();
+        sub_e.msg = Some("sub failed".into());
+        let out_e = store.apply_program_status(1, sub_e, false);
+        assert_eq!(out_e.events.len(), 1);
+        assert!(matches!(
+            &out_e.events[0],
+            ServerMsg::AgentEvent {
+                state: AgentState::Error,
+                detail,
+                progress: Some(35),
+                ..
+            } if detail.as_deref() == Some("sub failed")
+        ));
+
+        // sub done while main is still working: stays Working, NO turn_completed, NO unread_done
+        let mut sub_d = osc_report(ProgramState::Done);
+        sub_d.id = "sub".into();
+        let out_sub_d = store.apply_program_status(1, sub_d, false);
+        assert!(out_sub_d.turn_completed.is_none());
+        assert_eq!(out_sub_d.events.len(), 1);
+        assert!(matches!(
+            &out_sub_d.events[0],
+            ServerMsg::AgentEvent {
+                state: AgentState::Working,
+                unread_done: false,
+                progress: Some(35),
+                ..
+            }
+        ));
+
+        // main done: aggregated winner becomes Done -> fires turn_completed once + unread_done=true
+        let mut main_d = osc_report(ProgramState::Done);
+        main_d.id = "main".into();
+        let out_main_d = store.apply_program_status(1, main_d.clone(), false);
+        assert_eq!(
+            out_main_d.turn_completed,
+            Some((1, "cargo".into(), "osc7501-1".into()))
+        );
+        assert_eq!(out_main_d.events.len(), 1);
+        assert!(matches!(
+            &out_main_d.events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                state: AgentState::Idle,
+                unread_done: true,
+                progress: None,
+                ..
+            } if agent_id == "cargo" && agent_session_id == "osc7501-1"
+        ));
+
+        // Duplicate done does not fire turn_completed again or emit noisy duplicate event.
+        let dup = store.apply_program_status(1, main_d.clone(), false);
+        assert!(dup.turn_completed.is_none());
+        assert!(dup.events.is_empty());
+
+        // Done -> Blocked -> Done re-arms aggregated turn_completed.
+        let mut main_b = osc_report(ProgramState::Blocked);
+        main_b.id = "main".into();
+        main_b.app = Some("cargo".into());
+        store.apply_program_status(1, main_b, false);
+        let second_d = store.apply_program_status(1, main_d, false);
+        assert_eq!(
+            second_d.turn_completed,
+            Some((1, "cargo".into(), "osc7501-1".into()))
+        );
+
+        // Clearing only "sub" keeps "main" visible; clearing "main" withdraws osc7501-1.
+        let mut clr_sub = osc_report(ProgramState::Clear);
+        clr_sub.id = "sub".into();
+        assert!(store.apply_program_status(1, clr_sub, false).events.is_empty());
+        assert_eq!(store.list_visible().len(), 1);
+
+        let mut clr_main = osc_report(ProgramState::Clear);
+        clr_main.id = "main".into();
+        let clr_out = store.apply_program_status(1, clr_main, false);
+        assert_eq!(clr_out.events.len(), 1);
+        assert!(matches!(
+            &clr_out.events[0],
+            ServerMsg::AgentEvent {
+                state: AgentState::Done,
+                agent_session_id,
+                ..
+            } if agent_session_id == "osc7501-1"
+        ));
+        assert!(store.list_visible().is_empty());
+    }
+
+    #[test]
+    fn hooks_win_takeover_progress_enrichment_and_no_ghost_resurrection() {
+        use crate::agent::process::Identity;
+        use crate::session::osc52::ProgramState;
+
+        let store = AgentSessionStore::new();
+
+        // 1) Pure 7501 app=claude working emits ("claude-code", "osc7501-1").
+        let mut r = osc_report(ProgramState::Working);
+        r.app = Some("claude".into());
+        let out = store.apply_program_status(1, r, false);
+        assert_eq!(out.events.len(), 1);
+        assert!(matches!(
+            &out.events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                state: AgentState::Working,
+                ..
+            } if agent_id == "claude-code" && agent_session_id == "osc7501-1"
+        ));
+
+        // 2) Hook SessionStart takes over: withdraws osc7501-1 + emits Hook Idle.
+        let takeover = store.apply_hook(
+            "claude-code",
+            "hk1",
+            Some(1),
+            Update {
+                state: Some(AgentState::Idle),
+                ..Default::default()
+            },
+            true,
+            false,
+        );
+        assert_eq!(takeover.events.len(), 2);
+        assert!(matches!(
+            &takeover.events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                state: AgentState::Done,
+                ..
+            } if agent_id == "claude-code" && agent_session_id == "osc7501-1"
+        ));
+        assert!(matches!(
+            &takeover.events[1],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                state: AgentState::Idle,
+                progress: None,
+                ..
+            } if agent_id == "claude-code" && agent_session_id == "hk1"
+        ));
+        assert_eq!(store.list_visible().len(), 1);
+        assert_eq!(store.list_visible()[0].agent_session_id, "hk1");
+
+        // 3) While Hook is active, 7501 working:progress=55 enriches Hook without spawning synthetic session.
+        let mut prog = osc_report(ProgramState::Working);
+        prog.app = Some("claude".into());
+        prog.progress = Some(55);
+        let prog_out = store.apply_program_status(1, prog, false);
+        assert!(prog_out.turn_completed.is_none());
+        assert_eq!(prog_out.events.len(), 1);
+        assert!(matches!(
+            &prog_out.events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                progress: Some(55),
+                unread_done: false,
+                ..
+            } if agent_id == "claude-code" && agent_session_id == "hk1"
+        ));
+        assert_eq!(store.list_visible().len(), 1);
+
+        // Also record an anonymous 7501 task while Hook is active (no progress change -> 0 events).
+        let mut anon = osc_report(ProgramState::Working);
+        anon.id = "anon".into();
+        let anon_out = store.apply_program_status(1, anon, false);
+        assert!(anon_out.events.is_empty());
+
+        // Hook Stop clears progress; subsequent suppressed 7501 done produces zero events, zero turn_completed, unread_done=false.
+        let hook_stop = store.apply_hook(
+            "claude-code",
+            "hk1",
+            Some(1),
+            Update {
+                state: Some(AgentState::Idle),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert_eq!(hook_stop.snapshot.progress, None);
+        let mut d7501 = osc_report(ProgramState::Done);
+        d7501.app = Some("claude".into());
+        let sup_done = store.apply_program_status(1, d7501, false);
+        assert!(sup_done.events.is_empty());
+        assert!(sup_done.turn_completed.is_none());
+        assert!(!store.snapshot("claude-code", "hk1").unwrap().unread_done);
+
+        // 4) Hook SessionEnd purges matching claude-code and anonymous tasks -> no ghost osc7501-1 resurrects.
+        let end = store.apply_hook(
+            "claude-code",
+            "hk1",
+            Some(1),
+            Update {
+                state: Some(AgentState::Done),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert_eq!(end.events.len(), 1);
+        assert!(matches!(
+            &end.events[0],
+            ServerMsg::AgentEvent {
+                agent_session_id,
+                state: AgentState::Done,
+                ..
+            } if agent_session_id == "hk1"
+        ));
+        assert!(
+            !store
+                .list_visible()
+                .iter()
+                .any(|s| s.agent_session_id == "osc7501-1"),
+            "no ghost osc7501-1 may resurrect after SessionEnd"
+        );
+
+        // 5) Distinct outer app=make active task falls back on SessionEnd.
+        let mut outer = osc_report(ProgramState::Working);
+        outer.id = "outer".into();
+        outer.app = Some("make".into());
+        outer.msg = Some("building".into());
+        store.apply_program_status(2, outer, false);
+
+        store.apply_hook(
+            "claude-code",
+            "hk2",
+            Some(2),
+            Update {
+                state: Some(AgentState::Working),
+                ..Default::default()
+            },
+            true,
+            false,
+        );
+        let mut inner = osc_report(ProgramState::Working);
+        inner.id = "inner".into();
+        inner.app = Some("claude".into());
+        store.apply_program_status(2, inner, false);
+
+        let end2 = store.apply_hook(
+            "claude-code",
+            "hk2",
+            Some(2),
+            Update {
+                state: Some(AgentState::Done),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert_eq!(end2.events.len(), 2);
+        assert!(matches!(
+            &end2.events[0],
+            ServerMsg::AgentEvent {
+                agent_session_id,
+                state: AgentState::Done,
+                ..
+            } if agent_session_id == "hk2"
+        ));
+        assert!(matches!(
+            &end2.events[1],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                session: Some(2),
+                state: AgentState::Working,
+                detail,
+                ..
+            } if agent_id == "make"
+                && agent_session_id == "osc7501-2"
+                && detail.as_deref() == Some("building")
+        ));
+        assert!(store
+            .list_visible()
+            .iter()
+            .any(|s| s.agent_id == "make" && s.agent_session_id == "osc7501-2"));
+
+        // 6) Distinct outer app=make active task also falls back on finish_process_with_events.
+        let mut outer3 = osc_report(ProgramState::Working);
+        outer3.id = "outer".into();
+        outer3.app = Some("make".into());
+        store.apply_program_status(3, outer3, false);
+
+        let hk3 = store.apply_hook(
+            "codex",
+            "cx3",
+            Some(3),
+            Update {
+                state: Some(AgentState::Working),
+                ..Default::default()
+            },
+            true,
+            false,
+        );
+        let mut inner3 = osc_report(ProgramState::Working);
+        inner3.id = "cx".into();
+        inner3.app = Some("codex-cli".into());
+        store.apply_program_status(3, inner3, false);
+        let mut anon3 = osc_report(ProgramState::Working);
+        anon3.id = "anon".into();
+        store.apply_program_status(3, anon3, false);
+
+        let proc_id = Identity { pid: 42, started_at: 100 };
+        assert!(store.bind_process(&hk3.snapshot, proc_id));
+        let (gone, fallback_events) = store
+            .finish_process_with_events(&hk3.snapshot, proc_id)
+            .expect("process exit must finish Hook session");
+        assert_eq!(gone.state, AgentState::Done);
+        assert_eq!(fallback_events.len(), 1);
+        assert!(matches!(
+            &fallback_events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                agent_session_id,
+                session: Some(3),
+                state: AgentState::Working,
+                ..
+            } if agent_id == "make" && agent_session_id == "osc7501-3"
+        ));
+
+        // 7) Resting outer Idle/Done task does NOT resurrect after Hook exit.
+        let mut resting = osc_report(ProgramState::Done);
+        resting.app = Some("make".into());
+        store.apply_program_status(4, resting, true);
+        store.apply_hook(
+            "claude-code",
+            "hk4",
+            Some(4),
+            Update {
+                state: Some(AgentState::Working),
+                ..Default::default()
+            },
+            true,
+            false,
+        );
+        let end4 = store.apply_hook(
+            "claude-code",
+            "hk4",
+            Some(4),
+            Update {
+                state: Some(AgentState::Done),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert_eq!(end4.events.len(), 1);
+        assert!(!store
+            .list_visible()
+            .iter()
+            .any(|s| s.agent_session_id == "osc7501-4"));
+    }
+
+    #[test]
+    fn unread_done_attach_and_input_clear_for_hook_and_7501() {
+        use crate::session::osc52::ProgramState;
+
+        let store = AgentSessionStore::new();
+
+        // Hook: unattached Stop sets unread_done=true in a single event; Attach clears once.
+        let stop_unattached = store.apply_hook(
+            "claude-code",
+            "hk1",
+            Some(1),
+            Update {
+                state: Some(AgentState::Idle),
+                ..Default::default()
+            },
+            false,
+            true,
+        );
+        assert_eq!(stop_unattached.events.len(), 1);
+        assert!(stop_unattached.snapshot.unread_done);
+        assert!(matches!(
+            &stop_unattached.events[0],
+            ServerMsg::AgentEvent {
+                state: AgentState::Idle,
+                unread_done: true,
+                ..
+            }
+        ));
+
+        let attached_ev = store.on_session_attached(1);
+        assert_eq!(attached_ev.len(), 1);
+        assert!(matches!(
+            &attached_ev[0],
+            ServerMsg::AgentEvent {
+                agent_session_id,
+                unread_done: false,
+                ..
+            } if agent_session_id == "hk1"
+        ));
+        assert!(store.on_session_attached(1).is_empty(), "second attach must be a no-op");
+
+        // Hook: attached Stop sets unread_done=false.
+        let stop_attached = store.apply_hook(
+            "claude-code",
+            "hk1",
+            Some(1),
+            Update {
+                state: Some(AgentState::Idle),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert!(!stop_attached.snapshot.unread_done);
+
+        // Hook: non-Enter input clears unread_done; empty input does nothing.
+        store.apply_hook(
+            "claude-code",
+            "hk1",
+            Some(1),
+            Update {
+                state: Some(AgentState::Idle),
+                ..Default::default()
+            },
+            false,
+            true,
+        );
+        assert!(store.on_terminal_input(1, b"").is_empty());
+        assert!(store.snapshot("claude-code", "hk1").unwrap().unread_done);
+        let input_cleared = store.on_terminal_input(1, b"a");
+        assert_eq!(input_cleared.len(), 1);
+        assert!(!input_cleared[0].unread_done);
+        assert!(store.on_terminal_input(1, b"b").is_empty());
+
+        // Hook: entering active Working resets unread_done=false.
+        store.apply_hook(
+            "claude-code",
+            "hk1",
+            Some(1),
+            Update {
+                state: Some(AgentState::Idle),
+                ..Default::default()
+            },
+            false,
+            true,
+        );
+        let back_to_work = store.apply_hook(
+            "claude-code",
+            "hk1",
+            Some(1),
+            Update {
+                state: Some(AgentState::Working),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        assert!(!back_to_work.snapshot.unread_done);
+
+        // 7501: unattached Done sets unread_done=true; Attach clears once, second attach is a no-op.
+        let mut d2 = osc_report(ProgramState::Done);
+        d2.app = Some("cargo".into());
+        let out2 = store.apply_program_status(2, d2, false);
+        assert!(matches!(
+            &out2.events[0],
+            ServerMsg::AgentEvent {
+                state: AgentState::Idle,
+                unread_done: true,
+                ..
+            }
+        ));
+        let att2 = store.on_session_attached(2);
+        assert_eq!(att2.len(), 1);
+        assert!(matches!(
+            &att2[0],
+            ServerMsg::AgentEvent {
+                agent_session_id,
+                unread_done: false,
+                ..
+            } if agent_session_id == "osc7501-2"
+        ));
+        assert!(store.on_session_attached(2).is_empty());
+
+        // 7501: attached Done keeps unread_done=false while still firing turn_completed.
+        let mut d3 = osc_report(ProgramState::Done);
+        d3.app = Some("cargo".into());
+        let out3 = store.apply_program_status(3, d3, true);
+        assert_eq!(
+            out3.turn_completed,
+            Some((3, "cargo".into(), "osc7501-3".into()))
+        );
+        assert!(matches!(
+            &out3.events[0],
+            ServerMsg::AgentEvent {
+                state: AgentState::Idle,
+                unread_done: false,
+                ..
+            }
+        ));
+
+        // 7501: non-Enter input clears unread_done on Done task.
+        let mut d4 = osc_report(ProgramState::Done);
+        d4.app = Some("cargo".into());
+        store.apply_program_status(4, d4, false);
+        let in4 = store.on_terminal_input(4, b"a");
+        assert_eq!(in4.len(), 1);
+        assert_eq!(in4[0].agent_session_id, "osc7501-4");
+        assert!(!in4[0].unread_done);
+        assert!(store.on_terminal_input(4, b"b").is_empty());
+
+        // 7501: Blocked (Waiting) must NOT flip on terminal input (including Enter / Ctrl-C).
+        let mut b5 = osc_report(ProgramState::Blocked);
+        b5.app = Some("terraform".into());
+        b5.kind = Some("permission".into());
+        store.apply_program_status(5, b5, false);
+        assert!(store.on_terminal_input(5, b"a").is_empty());
+        assert!(store.on_terminal_input(5, b"\r").is_empty());
+        assert!(store.on_terminal_input(5, b"\x03").is_empty());
+        let vis5 = store
+            .list_visible()
+            .into_iter()
+            .find(|s| s.agent_session_id == "osc7501-5")
+            .unwrap();
+        assert_eq!(vis5.state, AgentState::Waiting);
+    }
+
+    #[test]
+    fn osc7501_sweeper_handles_ttl_override_error_and_stale() {
+        use crate::session::osc52::ProgramState;
+
+        let store = AgentSessionStore::new();
+
+        // 1) Explicit ttl=900 overrides working_stale_secs=300 and session_stale_secs=600, drops at expires_at.
+        let mut ttl_task = osc_report(ProgramState::Working);
+        ttl_task.app = Some("deploy".into());
+        ttl_task.ttl_secs = Some(900);
+        store.apply_program_status(1, ttl_task, false);
+        let t1 = store
+            .list_visible()
+            .into_iter()
+            .find(|s| s.session == Some(1))
+            .unwrap()
+            .updated_at;
+        assert!(store.sweep_msgs(t1 + 301, &|_| true, 600, 300).is_empty());
+        assert!(store.sweep_msgs(t1 + 601, &|_| true, 600, 300).is_empty());
+        let exp1 = store.sweep_msgs(t1 + 900, &|_| true, 600, 300);
+        assert_eq!(exp1.len(), 1);
+        assert!(matches!(
+            &exp1[0],
+            ServerMsg::AgentEvent {
+                agent_session_id,
+                state: AgentState::Done,
+                ..
+            } if agent_session_id == "osc7501-1"
+        ));
+
+        // 2) Error without ttl survives working_stale_secs=300, drops at session_stale_secs=600.
+        let mut err_task = osc_report(ProgramState::Error);
+        err_task.app = Some("make".into());
+        store.apply_program_status(2, err_task, false);
+        let t2 = store
+            .list_visible()
+            .into_iter()
+            .find(|s| s.session == Some(2))
+            .unwrap()
+            .updated_at;
+        assert!(store.sweep_msgs(t2 + 301, &|_| true, 600, 300).is_empty());
+        let exp2 = store.sweep_msgs(t2 + 601, &|_| true, 600, 300);
+        assert_eq!(exp2.len(), 1);
+        assert!(matches!(
+            &exp2[0],
+            ServerMsg::AgentEvent {
+                agent_session_id,
+                state: AgentState::Done,
+                ..
+            } if agent_session_id == "osc7501-2"
+        ));
+
+        // 3) Working & Blocked without ttl downgrade to Idle at working_stale_secs without refreshing updated_at, then drop at session_stale_secs.
+        let mut w3 = osc_report(ProgramState::Working);
+        w3.app = Some("cargo".into());
+        w3.progress = Some(40);
+        w3.msg = Some("compiling".into());
+        store.apply_program_status(3, w3, false);
+
+        let mut b4 = osc_report(ProgramState::Blocked);
+        b4.app = Some("terraform".into());
+        b4.kind = Some("permission".into());
+        store.apply_program_status(4, b4, false);
+
+        let t3 = store
+            .list_visible()
+            .into_iter()
+            .find(|s| s.session == Some(3))
+            .unwrap()
+            .updated_at;
+        let t4 = store
+            .list_visible()
+            .into_iter()
+            .find(|s| s.session == Some(4))
+            .unwrap()
+            .updated_at;
+        let base = t3.max(t4);
+
+        let idle_ev = store.sweep_msgs(base + 301, &|_| true, 600, 300);
+        assert_eq!(idle_ev.len(), 2);
+        for ev in &idle_ev {
+            assert!(matches!(
+                ev,
+                ServerMsg::AgentEvent {
+                    state: AgentState::Idle,
+                    detail: None,
+                    progress: None,
+                    ..
+                }
+            ));
+        }
+        let s3_after = store
+            .list_visible()
+            .into_iter()
+            .find(|s| s.session == Some(3))
+            .unwrap();
+        assert_eq!(s3_after.updated_at, t3, "downgrade to Idle must not refresh updated_at");
+
+        let drop_ev = store.sweep_msgs(base + 601, &|_| true, 600, 300);
+        assert_eq!(drop_ev.len(), 2);
+        assert!(drop_ev.iter().all(|e| matches!(
+            e,
+            ServerMsg::AgentEvent {
+                state: AgentState::Done,
+                ..
+            }
+        )));
+        assert!(store.list_visible().is_empty());
+
+        // 4) Dead host immediately withdraws 7501 projection.
+        let mut d5 = osc_report(ProgramState::Working);
+        d5.app = Some("cargo".into());
+        store.apply_program_status(5, d5, false);
+        let dead5 = store.sweep_msgs(now(), &|id| id != 5, 600, 300);
+        assert_eq!(dead5.len(), 1);
+        assert!(matches!(
+            &dead5[0],
+            ServerMsg::AgentEvent {
+                agent_session_id,
+                state: AgentState::Done,
+                ..
+            } if agent_session_id == "osc7501-5"
+        ));
+
+        // 5) Active Hook clears stale borrowed progress when 7501 task expires in sweeper.
+        store.apply_hook(
+            "claude-code",
+            "hk6",
+            Some(6),
+            Update {
+                state: Some(AgentState::Working),
+                ..Default::default()
+            },
+            true,
+            false,
+        );
+        let mut p6 = osc_report(ProgramState::Working);
+        p6.app = Some("cargo".into());
+        p6.progress = Some(75);
+        p6.ttl_secs = Some(10);
+        store.apply_program_status(6, p6, false);
+        assert_eq!(store.snapshot("claude-code", "hk6").unwrap().progress, Some(75));
+        let t6 = store.snapshot("claude-code", "hk6").unwrap().updated_at;
+        let cleared6 = store.sweep_msgs(t6 + 15, &|_| true, 600, 300);
+        assert_eq!(cleared6.len(), 1);
+        assert!(matches!(
+            &cleared6[0],
+            ServerMsg::AgentEvent {
+                agent_session_id,
+                progress: None,
+                ..
+            } if agent_session_id == "hk6"
+        ));
+        assert_eq!(store.snapshot("claude-code", "hk6").unwrap().progress, None);
+
+        // 6) Max 32 task IDs per terminal: evicts oldest inactive (Idle/Done/Error) first, then oldest overall.
+        for i in 0..31 {
+            let mut r = osc_report(ProgramState::Working);
+            r.id = format!("w{i}");
+            r.app = Some(format!("app{i}"));
+            store.apply_program_status(7, r, false);
+        }
+        let mut inactive = osc_report(ProgramState::Idle);
+        inactive.id = "idle-newest".into();
+        inactive.app = Some("idleapp".into());
+        store.apply_program_status(7, inactive, false);
+        assert_eq!(store.program_status.lock().unwrap()[&7].tasks.len(), 32);
+
+        // 33rd distinct id must evict the inactive task first even though it is newer than w0.
+        let mut w31 = osc_report(ProgramState::Working);
+        w31.id = "w31".into();
+        w31.app = Some("app31".into());
+        store.apply_program_status(7, w31, false);
+        {
+            let map = store.program_status.lock().unwrap();
+            let tasks = &map[&7].tasks;
+            assert_eq!(tasks.len(), 32);
+            assert!(!tasks.contains_key("idle-newest"), "inactive task must be evicted before active tasks");
+            assert!(tasks.contains_key("w0"));
+            assert!(tasks.contains_key("w31"));
+        }
+
+        // 34th distinct id when all 32 are active must evict oldest active task w0.
+        let mut w32 = osc_report(ProgramState::Working);
+        w32.id = "w32".into();
+        w32.app = Some("app32".into());
+        store.apply_program_status(7, w32, false);
+        {
+            let map = store.program_status.lock().unwrap();
+            let tasks = &map[&7].tasks;
+            assert_eq!(tasks.len(), 32);
+            assert!(!tasks.contains_key("w0"), "oldest active task must be evicted when no inactive tasks exist");
+            assert!(tasks.contains_key("w1"));
+            assert!(tasks.contains_key("w32"));
+        }
     }
 }
