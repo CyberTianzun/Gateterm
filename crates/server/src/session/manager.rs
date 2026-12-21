@@ -8,7 +8,8 @@ use tokio::sync::broadcast;
 
 use crate::config::{ClipboardConfig, WindowSize};
 
-use super::pty::{Launch, Session, SessionOutput};
+pub use super::pty::SessionProgramEvent;
+use super::pty::{Launch, Session, SessionOutput, SpawnOptions};
 
 /// Internal notification events preserve hook order without extending the client wire protocol.
 #[derive(Clone)]
@@ -26,6 +27,7 @@ pub struct SessionManager {
     sessions: Mutex<HashMap<u64, Arc<Session>>>,
     events: broadcast::Sender<ServerMsg>,
     agent_notices: broadcast::Sender<AgentNotice>,
+    program_status_tx: broadcast::Sender<SessionProgramEvent>,
 }
 
 impl SessionManager {
@@ -40,6 +42,7 @@ impl SessionManager {
     ) -> Arc<Self> {
         let (events, _) = broadcast::channel(64);
         let (agent_notices, _) = broadcast::channel(64);
+        let (program_status_tx, _) = broadcast::channel(256);
         Arc::new(Self {
             instance_id: uuid::Uuid::new_v4().simple().to_string(),
             buffer_cap,
@@ -49,6 +52,7 @@ impl SessionManager {
             sessions: Mutex::new(HashMap::new()),
             events,
             agent_notices,
+            program_status_tx,
         })
     }
 
@@ -58,6 +62,10 @@ impl SessionManager {
 
     pub fn events(&self) -> broadcast::Receiver<ServerMsg> {
         self.events.subscribe()
+    }
+
+    pub fn program_status_events(&self) -> broadcast::Receiver<SessionProgramEvent> {
+        self.program_status_tx.subscribe()
     }
 
     /// 往会话事件广播里塞一条消息。agent 集成用它把 `AgentEvent` 推给所有客户端 ——
@@ -92,7 +100,7 @@ impl SessionManager {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let name = name.unwrap_or_else(|| format!("gateterm-{id}"));
         let launch = Launch { command, cwd };
-        let session = match Session::spawn_with_clipboard(
+        let session = match Session::spawn_with_options(
             id,
             name,
             80,
@@ -100,8 +108,11 @@ impl SessionManager {
             launch,
             self.buffer_cap,
             self.window_size,
-            self.clipboard,
-            Some(self.instance_id.as_str()),
+            SpawnOptions {
+                clipboard: self.clipboard,
+                server_id: Some(self.instance_id.as_str()),
+                program_status_tx: Some(self.program_status_tx.clone()),
+            },
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -135,6 +146,9 @@ impl SessionManager {
             if mgr.sessions.lock().unwrap().remove(&id).is_some() {
                 tracing::info!(session = id, "session exited, removed");
                 mgr.emit(SessionEventKind::Closed, watch.info());
+                let _ = mgr
+                    .program_status_tx
+                    .send(SessionProgramEvent::SessionClosed { session_id: id });
             }
         });
         Ok(session)
@@ -171,6 +185,9 @@ impl SessionManager {
                 tracing::info!(session = id, "killing session");
                 s.kill();
                 self.emit(SessionEventKind::Closed, s.info());
+                let _ = self
+                    .program_status_tx
+                    .send(SessionProgramEvent::SessionClosed { session_id: id });
                 true
             }
             None => {
@@ -296,6 +313,23 @@ mod tests {
         assert_eq!(ids, vec![s1.id, s2.id, s3.id]);
         for id in ids {
             mgr2.kill(id);
+        }
+    }
+
+    #[tokio::test]
+    async fn session_manager_emits_program_session_closed_on_kill() {
+        let mgr = SessionManager::new(1 << 20, WindowSize::default());
+        let mut program_rx = mgr.program_status_events();
+        let session = mgr.create(None, None, None).unwrap();
+        let sid = session.id;
+
+        assert!(mgr.kill(sid));
+
+        match program_rx.try_recv().unwrap() {
+            SessionProgramEvent::SessionClosed { session_id } => {
+                assert_eq!(session_id, sid);
+            }
+            other => panic!("expected SessionProgramEvent::SessionClosed, got {other:?}"),
         }
     }
 }

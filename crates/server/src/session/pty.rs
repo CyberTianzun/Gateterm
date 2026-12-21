@@ -16,7 +16,7 @@ use crate::config::{ClipboardConfig, WindowSize};
 
 use super::buffer::SeqBuffer;
 use super::grid::{CursorPos, InputModes, SessionGrid, TitleState};
-use super::osc52::Osc52Filter;
+use super::osc52::{Osc52Filter, Osc7501Report};
 
 /// 同一段文本在这个时间内再次投递给同一个 attach 时视为重复(Claude Code 在
 /// Windows 上会同时发 OSC 52 和调 PowerShell 写系统剪贴板,PowerShell 冷启动可慢至数秒,
@@ -104,6 +104,18 @@ pub enum SessionOutput {
     },
 }
 
+/// Low-traffic program status events decoupled from `SessionOutput::Data`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionProgramEvent {
+    Report {
+        session_id: u64,
+        report: Osc7501Report,
+    },
+    SessionClosed {
+        session_id: u64,
+    },
+}
+
 pub struct Snapshot {
     pub end_seq: u64,
     pub repaint: Vec<u8>,
@@ -180,6 +192,7 @@ pub struct Session {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     tx: broadcast::Sender<SessionOutput>,
+    program_status_tx: Option<broadcast::Sender<SessionProgramEvent>>,
     exited: AtomicBool,
     next_viewport: AtomicU64,
     /// 最近一次向本会话写入输入的 attach 席位号(0 = 没有)。剪贴板只投给它。
@@ -316,6 +329,14 @@ pub(crate) fn clipboard_env_overrides(
     vars
 }
 
+/// Optional server-side spawn configuration passed to `Session::spawn_with_options`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SpawnOptions<'a> {
+    pub clipboard: ClipboardConfig,
+    pub server_id: Option<&'a str>,
+    pub program_status_tx: Option<broadcast::Sender<SessionProgramEvent>>,
+}
+
 impl Session {
     pub fn spawn(
         id: u64,
@@ -351,6 +372,38 @@ impl Session {
         clipboard: ClipboardConfig,
         server_id: Option<&str>,
     ) -> Result<Arc<Session>> {
+        Self::spawn_with_options(
+            id,
+            name,
+            cols,
+            rows,
+            launch,
+            buffer_cap,
+            window_size,
+            SpawnOptions {
+                clipboard,
+                server_id,
+                program_status_tx: None,
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_options(
+        id: u64,
+        name: String,
+        cols: u16,
+        rows: u16,
+        launch: Launch,
+        buffer_cap: usize,
+        window_size: WindowSize,
+        options: SpawnOptions<'_>,
+    ) -> Result<Arc<Session>> {
+        let SpawnOptions {
+            clipboard,
+            server_id,
+            program_status_tx,
+        } = options;
         let launch_command = launch.command.clone();
         // 只有 Windows 分支会改写 argv
         #[allow(unused_mut)]
@@ -464,6 +517,7 @@ impl Session {
             master: Mutex::new(Some(pty.master)),
             killer: Mutex::new(killer),
             tx: tx.clone(),
+            program_status_tx,
             exited: AtomicBool::new(false),
             next_viewport: AtomicU64::new(1),
             input_owner: AtomicU64::new(0),
@@ -547,7 +601,7 @@ impl Session {
     }
 
     fn process_output_batch(&self, batch: Vec<u8>) {
-        let (replies, copies) = {
+        let (replies, copies, program_statuses) = {
             let mut shared = self.shared.lock().unwrap();
             let filtered = shared.osc52.filter_with_replies(&batch);
             if !filtered.bytes.is_empty() {
@@ -568,10 +622,18 @@ impl Session {
                 replies.extend_from_slice(&reply);
             }
             replies.extend_from_slice(&shared.grid.take_pty_replies());
-            (replies, filtered.copies)
+            (replies, filtered.copies, filtered.program_statuses)
         };
         for text in copies {
             self.deliver_clipboard(text);
+        }
+        if let Some(tx) = &self.program_status_tx {
+            for report in program_statuses {
+                let _ = tx.send(SessionProgramEvent::Report {
+                    session_id: self.id,
+                    report,
+                });
+            }
         }
         // 必须在释放 grid 锁之后回写,避免和 write_input 锁顺序缠死
         if !replies.is_empty() {
@@ -938,7 +1000,9 @@ pub(crate) mod test_support {
         }
     }
 
-    pub(crate) fn session() -> Arc<Session> {
+    fn session_with_program_status_tx(
+        program_status_tx: Option<broadcast::Sender<SessionProgramEvent>>,
+    ) -> Arc<Session> {
         let (tx, _) = broadcast::channel(BROADCAST_CAP);
         Arc::new(Session {
             id: 1,
@@ -962,12 +1026,26 @@ pub(crate) mod test_support {
             master: Mutex::new(Some(Box::new(Master(Mutex::new(PtySize::default()))))),
             killer: Mutex::new(Box::new(Killer)),
             tx,
+            program_status_tx,
             exited: AtomicBool::new(false),
             next_viewport: AtomicU64::new(1),
             input_owner: AtomicU64::new(0),
             last_input_ms: AtomicU64::new(0),
             last_clipboard: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn session() -> Arc<Session> {
+        session_with_program_status_tx(None)
+    }
+
+    pub(crate) fn session_with_program_status(
+    ) -> (Arc<Session>, broadcast::Receiver<SessionProgramEvent>) {
+        let (program_status_tx, program_status_rx) = broadcast::channel(BROADCAST_CAP);
+        (
+            session_with_program_status_tx(Some(program_status_tx)),
+            program_status_rx,
+        )
     }
 
     pub(crate) fn output(session: &Session, bytes: &[u8]) {
@@ -1495,6 +1573,64 @@ mod tests {
         assert_eq!(snap_detached.human.attached_clients, 0);
         // Recent human input timestamp persists after detach so agents can see recent activity.
         assert!(snap_detached.human.last_input_secs.is_some());
+    }
+
+    #[test]
+    fn high_throughput_output_does_not_drop_osc7501_and_strips_from_replay() {
+        use super::super::osc52::ProgramState;
+
+        let (session, mut program_status_rx) = test_support::session_with_program_status();
+        let mut output_rx = session.subscribe();
+
+        for i in 0..512 {
+            session.process_output(format!("chunk-{i}\r\n").as_bytes());
+        }
+        session.process_output(b"\x1b]7501;state=done:app=cargo\x07");
+
+        assert!(matches!(
+            output_rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+
+        match program_status_rx.try_recv().unwrap() {
+            SessionProgramEvent::Report { session_id, report } => {
+                assert_eq!(session_id, session.id);
+                assert_eq!(report.state, ProgramState::Done);
+                assert_eq!(report.app.as_deref(), Some("cargo"));
+            }
+            other => panic!("expected SessionProgramEvent::Report, got {other:?}"),
+        }
+
+        let replay = session
+            .replay_snapshot_from(0)
+            .expect("replay snapshot should be available");
+        assert!(
+            !replay.bytes.windows(4).any(|w| w == b"7501"),
+            "OSC 7501 bytes must be stripped from replay buffer"
+        );
+    }
+
+    #[test]
+    fn osc7501_probe_writes_reply_back_to_pty() {
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+        impl Write for CaptureWriter {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let session = test_support::session();
+        let written = Arc::new(Mutex::new(Vec::new()));
+        *session.writer.lock().unwrap() = Some(Box::new(CaptureWriter(written.clone())));
+
+        session.process_output(b"\x1b]7501;?\x07");
+
+        let replies = written.lock().unwrap().clone();
+        assert_eq!(replies, b"\x1b]7501;?\x1b\\");
     }
 }
 
