@@ -84,6 +84,8 @@ fn event(state: AgentState, pending: Option<&str>) -> ServerMsg {
         state,
         pending: pending.map(String::from),
         detail: Some("secret detail".into()),
+        unread_done: false,
+        progress: None,
     }
 }
 

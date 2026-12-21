@@ -141,6 +141,10 @@ pub struct Update {
     pub transcript: Option<String>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentSession {
     pub agent_id: String,
@@ -166,6 +170,10 @@ pub struct AgentSession {
     /// 用户「知道了」的时刻。清理的空闲基准取 `max(updated_at, acked_at)` ——
     /// 否则用户刚看过一眼的会话会因为「很久没有新事件」被扫掉。
     pub acked_at: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unread_done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<u8>,
     #[serde(skip)]
     pub(crate) process: Option<super::process::Identity>,
     #[serde(skip)]
@@ -181,6 +189,8 @@ impl AgentSession {
             state: self.state,
             pending: self.pending.clone(),
             detail: self.detail.clone(),
+            unread_done: self.unread_done,
+            progress: self.progress,
         }
     }
 }
@@ -425,6 +435,8 @@ impl AgentSessionStore {
             pending: None,
             updated_at: now(),
             acked_at: 0,
+            unread_done: false,
+            progress: None,
             process: None,
             revision: 0,
         });
@@ -933,6 +945,8 @@ mod tests {
             pending: None,
             updated_at,
             acked_at: 0,
+            unread_done: false,
+            progress: None,
             process: None,
             revision: 0,
         }

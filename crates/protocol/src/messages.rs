@@ -167,6 +167,10 @@ pub enum ServerMsg {
         /// 一行给人看的说明(在等什么/在跑什么工具)。展示用,客户端不解析。
         #[serde(default)]
         detail: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        unread_done: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<u8>,
     },
     /// 会话里的程序要求「复制到剪贴板」(OSC 52,或服务端在 Windows 上观察到会话内
     /// 进程写了系统剪贴板)。**只发给一个 attach**:最近一次向该会话输入过按键/鼠标
@@ -175,6 +179,10 @@ pub enum ServerMsg {
     ///
     /// server→client 新类型,按 X2 旧客户端忽略,不 bump proto。
     Clipboard { channel: u32, text: String },
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Deserialize)]
@@ -236,6 +244,10 @@ enum RawServerMsg {
         pending: Option<String>,
         #[serde(default)]
         detail: Option<String>,
+        #[serde(default)]
+        unread_done: bool,
+        #[serde(default)]
+        progress: Option<u8>,
     },
     Clipboard {
         channel: u32,
@@ -289,6 +301,8 @@ impl From<RawServerMsg> for ServerMsg {
                 state,
                 pending,
                 detail,
+                unread_done,
+                progress,
             } => Self::AgentEvent {
                 agent_id,
                 agent_session_id,
@@ -296,6 +310,8 @@ impl From<RawServerMsg> for ServerMsg {
                 state,
                 pending,
                 detail,
+                unread_done,
+                progress,
             },
             RawServerMsg::Clipboard { channel, text } => Self::Clipboard { channel, text },
         }
@@ -362,6 +378,31 @@ mod tests {
         let json = serde_json::to_value(&some).unwrap();
         assert_eq!(json["cloud_server_id"], "srv");
         assert_eq!(serde_json::from_value::<ServerMsg>(json).unwrap(), some);
+    }
+
+    #[test]
+    fn agent_event_optional_unread_done_and_progress_roundtrip_and_omit_defaults() {
+        let legacy: ServerMsg = serde_json::from_str(
+            r#"{"type":"agent-event","agent_id":"claude-code","agent_session_id":"s1","session":1,"state":"idle"}"#,
+        ).unwrap();
+        let legacy_json = serde_json::to_value(&legacy).unwrap();
+        assert!(legacy_json.get("unread_done").is_none());
+        assert!(legacy_json.get("progress").is_none());
+
+        let rich = ServerMsg::AgentEvent {
+            agent_id: "cargo".into(),
+            agent_session_id: "osc7501-1".into(),
+            session: Some(1),
+            state: AgentState::Idle,
+            pending: None,
+            detail: Some("done".into()),
+            unread_done: true,
+            progress: Some(42),
+        };
+        let json = serde_json::to_value(&rich).unwrap();
+        assert_eq!(json["unread_done"], true);
+        assert_eq!(json["progress"], 42);
+        assert_eq!(serde_json::from_value::<ServerMsg>(json).unwrap(), rich);
     }
 
     #[test]

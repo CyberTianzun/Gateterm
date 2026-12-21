@@ -122,7 +122,7 @@ pub fn spawn(manager: Arc<SessionManager>, store: Arc<AgentSessionStore>, creds:
             if state == AgentState::Done {
                 last.remove(&key);
             } else {
-                let completed = prev.completed && !matches!(state, AgentState::Working | AgentState::Thinking);
+                let completed = prev.completed && !matches!(state, AgentState::Working | AgentState::Thinking | AgentState::Waiting);
                 last.insert(key, Track { state: Some(state), pending: pending.clone(), notified, completed });
             }
             let (Some(kind), Some(session), Some(login)) = (kind, session, login) else { continue };
@@ -228,7 +228,7 @@ mod tests {
         spawn(manager.clone(), Arc::new(AgentSessionStore::new()), SharedCreds::new(Some(path)));
         let publish = |state| manager.publish(ServerMsg::AgentEvent {
             agent_id: "codex".into(), agent_session_id: "turns".into(), session: Some(7),
-            state, pending: None, detail: None,
+            state, pending: None, detail: None, unread_done: false, progress: None,
         });
         publish(Waiting);
         publish(Idle); // Withdrawal must precede completion, otherwise it could erase the completion alert.
@@ -238,6 +238,48 @@ mod tests {
         publish(Idle);
         manager.turn_completed(7, "codex", "turns");
         for expected in ["waiting", "resolved", "done", "done"] {
+            let note = tokio::time::timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
+            assert_eq!(note["kind"], expected);
+            assert_eq!(note["session"], 7);
+            assert_eq!(note["agent_id"], "codex");
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(100), received.recv()).await.is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn turn_completed_rearms_after_waiting_without_working() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+        use std::time::Duration;
+
+        let (notes, mut received) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let app = Router::new().route("/v1/notify", post(move |Json(note): Json<Value>| {
+            let notes = notes.clone();
+            async move {
+                notes.send(note).unwrap();
+                (axum::http::StatusCode::ACCEPTED, Json(json!({"delivered": 1})))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cloud.json");
+        credentials::save(&path, &Credentials {
+            url, email: "test@example.com".into(), token: "test".into(), server_id: Some("srv".into()),
+        }).unwrap();
+        let manager = SessionManager::new(1 << 20, Default::default());
+        spawn(manager.clone(), Arc::new(AgentSessionStore::new()), SharedCreds::new(Some(path)));
+        let publish = |state| manager.publish(ServerMsg::AgentEvent {
+            agent_id: "codex".into(), agent_session_id: "turns".into(), session: Some(7),
+            state, pending: None, detail: None, unread_done: false, progress: None,
+        });
+        manager.turn_completed(7, "codex", "turns");
+        publish(Waiting);
+        publish(Idle);
+        manager.turn_completed(7, "codex", "turns");
+        for expected in ["done", "waiting", "resolved", "done"] {
             let note = tokio::time::timeout(Duration::from_secs(2), received.recv()).await.unwrap().unwrap();
             assert_eq!(note["kind"], expected);
             assert_eq!(note["session"], 7);

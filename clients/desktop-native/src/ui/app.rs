@@ -1705,6 +1705,7 @@ impl GatetermWorkbench {
                 state,
                 pending,
                 detail,
+                ..
             } => {
                 let mut need_pending_refresh = pending.is_some();
                 if let Some(conn) = self.servers.get_mut(&server_id) {

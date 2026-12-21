@@ -451,6 +451,8 @@ mod tests {
             pending: pending.map(str::to_string),
             updated_at,
             acked_at: 0,
+            unread_done: false,
+            progress: None,
             process: None,
             revision: 0,
         }
