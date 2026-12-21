@@ -225,6 +225,11 @@ impl SessionManager {
     pub(crate) fn insert_test_session(&self, session: Arc<Session>) {
         self.sessions.lock().unwrap().insert(session.id, session);
     }
+
+    #[cfg(test)]
+    pub(crate) fn send_test_program_event(&self, event: SessionProgramEvent) {
+        let _ = self.program_status_tx.send(event);
+    }
 }
 
 #[cfg(test)]

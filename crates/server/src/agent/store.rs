@@ -1601,6 +1601,7 @@ impl AgentSessionStore {
         }
         let store = Arc::downgrade(self);
         let mut rx = manager.program_status_events();
+        let manager = Arc::downgrade(&manager);
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
@@ -1608,10 +1609,17 @@ impl AgentSessionStore {
                         session_id,
                         report,
                     }) => {
-                        let Some(store) = store.upgrade() else { break };
-                        let attached = manager
-                            .get(session_id)
-                            .is_some_and(|s| s.attached_clients() > 0);
+                        let (Some(store), Some(manager)) = (store.upgrade(), manager.upgrade())
+                        else {
+                            break;
+                        };
+                        let Some(session) = manager.get(session_id) else {
+                            continue;
+                        };
+                        if session.has_exited() {
+                            continue;
+                        }
+                        let attached = session.attached_clients() > 0;
                         let outcome = store.apply_program_status(session_id, report, attached);
                         for msg in outcome.events {
                             manager.publish(msg);
@@ -1623,7 +1631,10 @@ impl AgentSessionStore {
                     Ok(crate::session::manager::SessionProgramEvent::SessionClosed {
                         session_id,
                     }) => {
-                        let Some(store) = store.upgrade() else { break };
+                        let (Some(store), Some(manager)) = (store.upgrade(), manager.upgrade())
+                        else {
+                            break;
+                        };
                         for msg in store.clear_program_status_for_session(session_id) {
                             manager.publish(msg);
                         }
@@ -3335,6 +3346,147 @@ mod tests {
             assert!(!tasks.contains_key("w0"), "oldest active task must be evicted when no inactive tasks exist");
             assert!(tasks.contains_key("w1"));
             assert!(tasks.contains_key("w32"));
+        }
+    }
+
+    #[tokio::test]
+    async fn program_status_bridge_ignores_late_report_for_missing_or_exited_session() {
+        use crate::session::manager::{AgentNotice, SessionManager, SessionProgramEvent};
+        use crate::session::pty::test_support;
+        use std::time::Duration;
+
+        let manager = SessionManager::new(1 << 16, Default::default());
+        let store = Arc::new(AgentSessionStore::new());
+        let mut events = manager.events();
+        let mut notices = manager.agent_notices();
+
+        let live_session = test_support::session();
+        let live_id = live_session.id;
+        manager.insert_test_session(live_session.clone());
+
+        store.start_program_status_bridge(manager.clone());
+
+        // 1) Late Reports for a missing/already-killed session id (999) must be ignored.
+        let mut dead_working = osc_report(ProgramState::Working);
+        dead_working.app = Some("cargo".into());
+        let mut dead_done = osc_report(ProgramState::Done);
+        dead_done.app = Some("cargo".into());
+        manager.send_test_program_event(SessionProgramEvent::Report {
+            session_id: 999,
+            report: dead_working,
+        });
+        manager.send_test_program_event(SessionProgramEvent::Report {
+            session_id: 999,
+            report: dead_done,
+        });
+
+        // Barrier: a valid report for live_id proves the earlier events were processed first.
+        let mut live_working = osc_report(ProgramState::Working);
+        live_working.app = Some("cargo".into());
+        manager.send_test_program_event(SessionProgramEvent::Report {
+            session_id: live_id,
+            report: live_working,
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(
+                first,
+                ServerMsg::AgentEvent {
+                    session: Some(sid),
+                    state: AgentState::Working,
+                    ..
+                } if sid == live_id
+            ),
+            "expected only live session event, got {first:?}"
+        );
+        assert!(
+            !store.program_status.lock().unwrap().contains_key(&999),
+            "missing session 999 must not be resurrected in program_status"
+        );
+        assert!(
+            store.list_visible().iter().all(|s| s.session != Some(999)),
+            "missing session 999 must not appear in list_visible()"
+        );
+        while let Ok(notice) = notices.try_recv() {
+            assert!(
+                !matches!(notice, AgentNotice::TurnCompleted { session: 999, .. }),
+                "missing session 999 must not fire TurnCompleted"
+            );
+        }
+
+        // 2) Exited session still in manager map must also ignore trailing Reports.
+        test_support::mark_exited(&live_session);
+        manager.send_test_program_event(SessionProgramEvent::SessionClosed {
+            session_id: live_id,
+        });
+        let withdrawn = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            withdrawn,
+            ServerMsg::AgentEvent {
+                session: Some(sid),
+                state: AgentState::Done,
+                ..
+            } if sid == live_id
+        ));
+
+        let mut trailing_done = osc_report(ProgramState::Done);
+        trailing_done.app = Some("cargo".into());
+        manager.send_test_program_event(SessionProgramEvent::Report {
+            session_id: live_id,
+            report: trailing_done,
+        });
+
+        let unexpected = tokio::time::timeout(Duration::from_millis(150), events.recv()).await;
+        assert!(
+            unexpected.is_err(),
+            "trailing Report on exited session must not emit AgentEvent, got {unexpected:?}"
+        );
+        assert!(
+            !store.program_status.lock().unwrap().contains_key(&live_id),
+            "exited session must not be resurrected in program_status"
+        );
+        assert!(store.list_visible().is_empty());
+        while let Ok(notice) = notices.try_recv() {
+            assert!(
+                !matches!(notice, AgentNotice::TurnCompleted { session, .. } if session == live_id),
+                "exited session must not fire TurnCompleted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn program_status_bridge_exits_cleanly_when_session_manager_is_dropped() {
+        use crate::session::manager::SessionManager;
+        use std::time::Duration;
+
+        let manager = SessionManager::new(1 << 16, Default::default());
+        let weak_manager = Arc::downgrade(&manager);
+        let store = Arc::new(AgentSessionStore::new());
+
+        store.start_program_status_bridge(manager.clone());
+        assert_eq!(Arc::weak_count(&store), 1);
+
+        drop(manager);
+        assert!(
+            weak_manager.upgrade().is_none(),
+            "bridge task must not hold a strong Arc<SessionManager>"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while Arc::weak_count(&store) > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "bridge task did not exit after SessionManager was dropped (weak_count={})",
+                Arc::weak_count(&store)
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 }
