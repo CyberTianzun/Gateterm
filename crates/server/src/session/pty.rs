@@ -489,6 +489,8 @@ impl Session {
         cmd.env("GATETERM_HOOK_TOKEN", crate::agent::store::hook_token());
         if hook_port > 0 {
             cmd.env("GATETERM_HOOK_PORT", hook_port.to_string());
+        } else {
+            cmd.env_remove("GATETERM_HOOK_PORT");
         }
 
         let mut child = pty

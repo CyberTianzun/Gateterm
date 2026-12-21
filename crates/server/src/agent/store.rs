@@ -560,12 +560,13 @@ pub enum Sweep {
 ///    `session_stale_secs` 因此只管**没有关联终端**的会话。
 /// 3. **正在等人的一律不扫**。人可能在睡觉。挂起请求自己有超时(`pending_timeout_secs`),
 ///    到点了会把 `pending` 摘掉,那时这条会话才重新进入清理的视野。
-/// 4. 空闲基准取 `max(updated_at, acked_at)` —— 用户刚看过一眼的会话不该因为
-///    「很久没有新事件」被扫掉。
+/// 4. 空闲删除基准取 `max(updated_at, acked_at)` —— 用户刚看过一眼的会话不该因为
+///    「很久没有新事件」被扫掉；但 `Working`/`Thinking`/`Waiting` 的活跃降级只看
+///    `updated_at`,避免终端附着或键盘输入刷新 `acked_at` 导致卡死状态永不降级。
 ///
 /// 注意 `MarkIdle` **不刷新时间戳**。参考实现在这里踩过坑:刷新之后「超时转 idle」
-/// 会不断把删除的时刻往后推,结果那条会话永远删不掉。这里让两个时钟都从同一个
-/// 基准走,`MarkIdle` 只改显示,不续命。
+/// 会不断把删除的时刻往后推,结果那条会话永远删不掉。这里让 `MarkIdle` 只改显示,
+/// 不续命。
 pub fn decide(
     now: u64,
     s: &AgentSession,
@@ -584,11 +585,12 @@ pub fn decide(
     if s.state == AgentState::Done {
         return Some(Sweep::Drop);
     }
-    let age = now.saturating_sub(s.updated_at.max(s.acked_at));
-    if s.session.is_none() && age > session_stale_secs {
+    let idle_age = now.saturating_sub(s.updated_at.max(s.acked_at));
+    if s.session.is_none() && idle_age > session_stale_secs {
         return Some(Sweep::Drop);
     }
-    if age > working_stale_secs
+    let work_age = now.saturating_sub(s.updated_at);
+    if work_age > working_stale_secs
         && matches!(
             s.state,
             AgentState::Working | AgentState::Thinking | AgentState::Waiting
@@ -786,6 +788,9 @@ impl AgentSessionStore {
                     table
                         .tasks
                         .retain(|_, task| !task.expires_at.is_some_and(|exp| ts >= exp));
+                    for task in table.tasks.values_mut() {
+                        task.unread_done = false;
+                    }
                     if table.tasks.is_empty() {
                         remove_empty_table = true;
                     }
@@ -960,7 +965,11 @@ impl AgentSessionStore {
 
         let prev = table.tasks.get(&report.id);
         let next_is_active = is_program_task_active(report.state);
-        let app = if let Some(new_app) = report.app {
+        let incoming_app = report
+            .app
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let app = if let Some(new_app) = incoming_app {
             Some(new_app)
         } else if let Some(prev) = prev {
             if is_program_task_active(prev.state) {
@@ -1495,9 +1504,10 @@ impl AgentSessionStore {
                         return false;
                     }
                     if task.expires_at.is_none() {
-                        let age = now.saturating_sub(task.updated_at.max(task.acked_at));
+                        let work_age = now.saturating_sub(task.updated_at);
+                        let idle_age = now.saturating_sub(task.updated_at.max(task.acked_at));
                         if matches!(task.state, ProgramState::Working | ProgramState::Blocked)
-                            && age > working_stale_secs
+                            && work_age > working_stale_secs
                         {
                             task.state = ProgramState::Idle;
                             task.msg = None;
@@ -1508,7 +1518,7 @@ impl AgentSessionStore {
                         } else if matches!(
                             task.state,
                             ProgramState::Idle | ProgramState::Done | ProgramState::Error
-                        ) && age > session_stale_secs
+                        ) && idle_age > session_stale_secs
                         {
                             changed = true;
                             return false;
@@ -1659,9 +1669,19 @@ impl AgentSessionStore {
         let Some(table) = program_map.get_mut(&session_id) else {
             return Vec::new();
         };
+        let mut cleared_any = false;
         for task in table.tasks.values_mut() {
             task.acked_at = ts;
-            task.unread_done = false;
+            if task.unread_done {
+                task.unread_done = false;
+                cleared_any = true;
+            }
+        }
+        if !cleared_any {
+            if let Some(prev) = table.last_projected.as_mut() {
+                prev.acked_at = ts;
+            }
+            return Vec::new();
         }
         if active_hook_key_in(sessions, session_id).is_some() || table.last_projected.is_none() {
             return Vec::new();
@@ -1670,6 +1690,9 @@ impl AgentSessionStore {
             return Vec::new();
         };
         let winner = &table.tasks[&winner_key];
+        if winner.state != ProgramState::Done {
+            table.last_aggregated_done = false;
+        }
         let rev = self.revision_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let projected = build_projected_session(session_id, winner, progress, rev);
         let mut changed = Vec::new();
@@ -1746,11 +1769,12 @@ impl AgentSessionStore {
                 && s.state == AgentState::Waiting
                 && s.pending.is_none()
             {
-                s.state = if is_interrupt {
-                    AgentState::Idle
+                if is_interrupt {
+                    s.state = AgentState::Idle;
+                    s.progress = None;
                 } else {
-                    AgentState::Working
-                };
+                    s.state = AgentState::Working;
+                }
                 s.detail = None;
                 s.updated_at = ts;
                 session_changed = true;
@@ -3488,5 +3512,371 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[test]
+    fn ack_does_not_delay_working_stale_downgrade_for_hook_and_7501() {
+        use crate::session::osc52::ProgramState;
+
+        // 1) Pure decide(): acked_at must NOT delay working_stale_secs downgrade for active Hook states.
+        for state in [AgentState::Working, AgentState::Thinking, AgentState::Waiting] {
+            let mut s = session(state, 0);
+            s.acked_at = 250;
+            assert_eq!(
+                decide(301, &s, true, 600, 300),
+                Some(Sweep::MarkIdle),
+                "acked_at must not delay MarkIdle for {state:?}"
+            );
+        }
+
+        let store = AgentSessionStore::new();
+        let base = now().saturating_sub(250);
+
+        // Session 1: Hook Working
+        store.apply_hook(
+            "claude-code",
+            "hk-work",
+            Some(1),
+            Update {
+                state: Some(AgentState::Working),
+                detail: Some("running tests".into()),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        // Session 2: Hook Waiting (no pending)
+        store.apply_hook(
+            "claude-code",
+            "hk-wait",
+            Some(2),
+            Update {
+                state: Some(AgentState::Waiting),
+                detail: Some("idle_prompt".into()),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        // Session 3: OSC 7501 Working
+        let mut r3 = osc_report(ProgramState::Working);
+        r3.app = Some("cargo".into());
+        r3.msg = Some("compiling".into());
+        r3.progress = Some(40);
+        store.apply_program_status(3, r3, false);
+
+        // Session 4: OSC 7501 Blocked
+        let mut r4 = osc_report(ProgramState::Blocked);
+        r4.app = Some("terraform".into());
+        r4.kind = Some("permission".into());
+        store.apply_program_status(4, r4, false);
+
+        // Session 5: OSC 7501 resting Done (acked_at MUST still extend session_stale_secs drop)
+        let mut r5 = osc_report(ProgramState::Done);
+        r5.app = Some("make".into());
+        store.apply_program_status(5, r5, false);
+
+        // Backdate updated_at by 250s so subsequent input/attach sets acked_at > updated_at.
+        {
+            let mut sessions = store.sessions.lock().unwrap();
+            for s in sessions.values_mut() {
+                s.updated_at = base;
+            }
+            let mut program_map = store.program_status.lock().unwrap();
+            for table in program_map.values_mut() {
+                for task in table.tasks.values_mut() {
+                    task.updated_at = base;
+                }
+                if let Some(proj) = table.last_projected.as_mut() {
+                    proj.updated_at = base;
+                }
+            }
+        }
+
+        // Ordinary input + attach on every session advances acked_at to now() (>= base + 250).
+        for sid in 1..=5 {
+            store.on_terminal_input(sid, b"x");
+            store.on_session_attached(sid);
+        }
+
+        let acked5 = store
+            .program_status
+            .lock()
+            .unwrap()
+            .get(&5)
+            .unwrap()
+            .tasks
+            .values()
+            .next()
+            .unwrap()
+            .acked_at;
+        assert!(acked5 > base, "attach/input must have advanced acked_at past base");
+
+        // At base + 301, all 4 stuck active sessions (Hook Working/Waiting + 7501 Working/Blocked)
+        // must downgrade to Idle despite recent acked_at.
+        let downgraded = store.sweep_msgs(base + 301, &|_| true, 600, 300);
+        assert_eq!(
+            downgraded.len(),
+            4,
+            "all 4 stuck active sessions must downgrade to Idle, got {downgraded:?}"
+        );
+        for ev in &downgraded {
+            assert!(
+                matches!(
+                    ev,
+                    ServerMsg::AgentEvent {
+                        state: AgentState::Idle,
+                        detail: None,
+                        progress: None,
+                        ..
+                    }
+                ),
+                "expected Idle with cleared detail/progress, got {ev:?}"
+            );
+        }
+
+        // Resting 7501 Done session 5 must NOT drop at base + 601 because acked_at extended session_stale_secs,
+        // and MUST drop once acked_at + 601 is reached.
+        let at_base_601 = store.sweep_msgs(base + 601, &|_| true, 600, 300);
+        assert!(
+            !at_base_601.iter().any(|ev| matches!(
+                ev,
+                ServerMsg::AgentEvent {
+                    agent_session_id,
+                    state: AgentState::Done,
+                    ..
+                } if agent_session_id == "osc7501-5"
+            )),
+            "acked_at must still extend session_stale_secs for resting 7501 session 5"
+        );
+        let at_acked_601 = store.sweep_msgs(acked5 + 601, &|_| true, 600, 300);
+        assert!(
+            at_acked_601.iter().any(|ev| matches!(
+                ev,
+                ServerMsg::AgentEvent {
+                    agent_session_id,
+                    state: AgentState::Done,
+                    ..
+                } if agent_session_id == "osc7501-5"
+            )),
+            "resting 7501 session 5 must drop once acked_at + session_stale_secs elapses"
+        );
+    }
+
+    #[test]
+    fn ctrl_c_interrupt_clears_borrowed_hook_progress() {
+        use crate::session::osc52::ProgramState;
+
+        let store = AgentSessionStore::new();
+
+        // Session 21: Waiting Hook with borrowed 7501 progress=40 -> Ctrl-C flips to Idle and clears progress.
+        store.apply_hook(
+            "claude-code",
+            "hk-wait-ctrlc",
+            Some(21),
+            Update {
+                state: Some(AgentState::Waiting),
+                detail: Some("idle_prompt".into()),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        let mut p21 = osc_report(ProgramState::Working);
+        p21.app = Some("cargo".into());
+        p21.progress = Some(40);
+        store.apply_program_status(21, p21, false);
+        assert_eq!(
+            store.snapshot("claude-code", "hk-wait-ctrlc").unwrap().progress,
+            Some(40)
+        );
+
+        let changed = store.on_terminal_input(21, b"\x03");
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].state, AgentState::Idle);
+        assert_eq!(changed[0].detail, None);
+        assert_eq!(
+            changed[0].progress, None,
+            "Ctrl-C interrupt from Waiting to Idle must clear stale borrowed progress"
+        );
+        assert_eq!(
+            store.snapshot("claude-code", "hk-wait-ctrlc").unwrap().progress,
+            None
+        );
+
+        // Session 22: Waiting Hook with borrowed progress=40 -> Enter flips to Working and keeps progress.
+        store.apply_hook(
+            "claude-code",
+            "hk-wait-enter",
+            Some(22),
+            Update {
+                state: Some(AgentState::Waiting),
+                detail: Some("idle_prompt".into()),
+                ..Default::default()
+            },
+            false,
+            false,
+        );
+        let mut p22 = osc_report(ProgramState::Working);
+        p22.app = Some("cargo".into());
+        p22.progress = Some(40);
+        store.apply_program_status(22, p22, false);
+
+        let enter_changed = store.on_terminal_input(22, b"\r");
+        assert_eq!(enter_changed.len(), 1);
+        assert_eq!(enter_changed[0].state, AgentState::Working);
+        assert_eq!(enter_changed[0].progress, Some(40));
+    }
+
+    #[test]
+    fn ack_program_table_fast_path_and_done_winner_rearm() {
+        use crate::session::osc52::ProgramState;
+
+        let store = AgentSessionStore::new();
+
+        // 1) Fast path (!cleared_any): keystrokes/attach update acked_at in place without bumping revision_seq.
+        let mut w = osc_report(ProgramState::Working);
+        w.app = Some("cargo".into());
+        store.apply_program_status(30, w, false);
+        let rev_before = store
+            .list_visible()
+            .into_iter()
+            .find(|s| s.session == Some(30))
+            .unwrap()
+            .revision;
+        let seq_before = store.revision_seq.load(Ordering::SeqCst);
+
+        assert!(store.on_terminal_input(30, b"a").is_empty());
+        assert!(store.on_session_attached(30).is_empty());
+        assert_eq!(
+            store.revision_seq.load(Ordering::SeqCst),
+            seq_before,
+            "ack without unread_done clear must not bump revision_seq"
+        );
+        let proj = store
+            .list_visible()
+            .into_iter()
+            .find(|s| s.session == Some(30))
+            .unwrap();
+        assert_eq!(proj.revision, rev_before);
+        assert!(proj.acked_at > 0);
+
+        // 2) cleared_any switching winner from Done (unread) to newer Idle resets last_aggregated_done so Done re-arms.
+        let mut done_a = osc_report(ProgramState::Done);
+        done_a.id = "a".into();
+        done_a.app = Some("cargo".into());
+        let out_a = store.apply_program_status(31, done_a, false);
+        assert!(out_a.turn_completed.is_some());
+
+        let mut idle_b = osc_report(ProgramState::Idle);
+        idle_b.id = "b".into();
+        idle_b.app = Some("make".into());
+        let out_b = store.apply_program_status(31, idle_b, false);
+        assert!(out_b.events.is_empty(), "unread Done (priority 2) still beats newer Idle (priority 1)");
+
+        let att_events = store.on_session_attached(31);
+        assert_eq!(att_events.len(), 2, "winner should switch from cargo Done to make Idle: {att_events:?}");
+        assert!(matches!(
+            &att_events[0],
+            ServerMsg::AgentEvent {
+                agent_id,
+                state: AgentState::Done,
+                ..
+            } if agent_id == "cargo"
+        ));
+        assert!(matches!(
+            &att_events[1],
+            ServerMsg::AgentEvent {
+                agent_id,
+                state: AgentState::Idle,
+                unread_done: false,
+                ..
+            } if agent_id == "make"
+        ));
+
+        let mut done_b = osc_report(ProgramState::Done);
+        done_b.id = "b".into();
+        done_b.app = Some("make".into());
+        let out_b_done = store.apply_program_status(31, done_b, false);
+        assert_eq!(
+            out_b_done.turn_completed,
+            Some((31, "make".into(), "osc7501-31".into())),
+            "last_aggregated_done must have been reset when ack switched winner to Idle"
+        );
+    }
+
+    #[test]
+    fn hook_takeover_clears_program_unread_done_and_empty_app_normalizes_to_none() {
+        use crate::session::osc52::ProgramState;
+
+        let store = AgentSessionStore::new();
+
+        // 1) Hook takeover clears unread_done on existing 7501 tasks alongside last_aggregated_done.
+        let mut d = osc_report(ProgramState::Done);
+        d.app = Some("cargo".into());
+        store.apply_program_status(32, d, false);
+        assert!(store.program_status.lock().unwrap()[&32].tasks[""].unread_done);
+
+        store.apply_hook(
+            "claude-code",
+            "hk32",
+            Some(32),
+            Update {
+                state: Some(AgentState::Working),
+                ..Default::default()
+            },
+            true,
+            false,
+        );
+        {
+            let map = store.program_status.lock().unwrap();
+            let table = map.get(&32).unwrap();
+            assert!(!table.last_aggregated_done);
+            assert!(table.tasks.values().all(|t| !t.unread_done));
+        }
+
+        // 2) Direct caller passing Some("") or Some("   ") normalizes to None and inherits active app.
+        let mut w1 = osc_report(ProgramState::Working);
+        w1.app = Some("cargo".into());
+        store.apply_program_status(33, w1, false);
+
+        let mut w_ws = osc_report(ProgramState::Working);
+        w_ws.app = Some("   ".into());
+        assert!(store.apply_program_status(33, w_ws, false).events.is_empty());
+        assert_eq!(
+            store
+                .list_visible()
+                .into_iter()
+                .find(|s| s.session == Some(33))
+                .unwrap()
+                .agent_id,
+            "cargo"
+        );
+
+        let mut w_empty = osc_report(ProgramState::Working);
+        w_empty.app = Some(String::new());
+        assert!(store.apply_program_status(33, w_empty, false).events.is_empty());
+        assert_eq!(
+            store
+                .list_visible()
+                .into_iter()
+                .find(|s| s.session == Some(33))
+                .unwrap()
+                .agent_id,
+            "cargo"
+        );
+
+        let mut w_trimmed = osc_report(ProgramState::Working);
+        w_trimmed.app = Some("  terraform  ".into());
+        store.apply_program_status(33, w_trimmed, false);
+        assert_eq!(
+            store
+                .list_visible()
+                .into_iter()
+                .find(|s| s.session == Some(33))
+                .unwrap()
+                .agent_id,
+            "terraform"
+        );
     }
 }
