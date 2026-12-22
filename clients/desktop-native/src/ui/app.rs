@@ -60,9 +60,10 @@ use crate::client::api::{
 };
 use crate::client::ws::{WsCommand, WsConnectionState, WsEvent, spawn_ws_worker};
 use crate::client::{
-    ChatTranscriptState, MAX_AUTO_OLDER_PAGES, OlderPageStep, apply_agent_event, apply_chat_window,
-    apply_older_page, best_agent_for_session, chat_agent_for_session, has_user_prompt,
-    replace_all_agents,
+    AgentDetailText, AgentNoticeKind, ChatTranscriptState, MAX_AUTO_OLDER_PAGES, OlderPageStep,
+    apply_agent_event, apply_chat_window, apply_older_page, best_agent_for_session,
+    chat_agent_for_session, classify_agent_detail, display_progress, has_user_prompt,
+    is_unread_done, replace_all_agents, should_apply_agent_snapshot,
 };
 use crate::config::{DesktopClientConfig, LOCAL_SERVER_ID, ServerProfile, parse_access_url};
 use crate::gpui_tokio::Tokio;
@@ -101,6 +102,9 @@ pub struct ServerConnection {
     pub sessions: Vec<SessionInfo>,
     pub launchers: Vec<LauncherItem>,
     pub agent_sessions: HashMap<String, AgentSessionInfo>,
+    pub agent_revision: u64,
+    pub agent_refresh_in_flight: bool,
+    pub agent_refresh_again: bool,
     pub transcript_enabled: bool,
     pub pending_requests: Vec<PendingRequestInfo>,
     pub chat_states: HashMap<u64, ChatTranscriptState>,
@@ -121,6 +125,9 @@ impl ServerConnection {
             sessions: Vec::new(),
             launchers: Vec::new(),
             agent_sessions: HashMap::new(),
+            agent_revision: 0,
+            agent_refresh_in_flight: false,
+            agent_refresh_again: false,
             transcript_enabled: true,
             pending_requests: Vec::new(),
             chat_states: HashMap::new(),
@@ -1505,6 +1512,7 @@ impl GatetermWorkbench {
                     conn.server_os = os.clone();
                     conn.win32_input_mode = win32_input_mode;
                     conn.cloud_server_id = cloud_server_id;
+                    conn.agent_revision = conn.agent_revision.wrapping_add(1);
                 }
                 if self.open_path_modal.open && self.open_path_modal.server_id == server_id {
                     self.open_path_modal.server_os = os.clone();
@@ -1705,26 +1713,36 @@ impl GatetermWorkbench {
                 state,
                 pending,
                 detail,
-                ..
+                unread_done,
+                progress,
             } => {
                 let mut need_pending_refresh = pending.is_some();
+                let mut need_agent_refresh = false;
                 if let Some(conn) = self.servers.get_mut(&server_id) {
-                    apply_agent_event(
-                        &mut conn.agent_sessions,
-                        AgentSessionInfo {
-                            agent_id,
-                            agent_session_id,
-                            session,
-                            state,
-                            detail,
-                            cwd: None,
-                            pending,
-                            supports_transcript: true,
-                        },
-                    );
+                    conn.agent_revision = conn.agent_revision.wrapping_add(1);
+                    let ev = AgentSessionInfo {
+                        agent_id,
+                        agent_session_id,
+                        session,
+                        state,
+                        detail,
+                        cwd: None,
+                        pending,
+                        supports_transcript: false,
+                        unread_done,
+                        progress,
+                    };
+                    let is_new_key = !conn.agent_sessions.contains_key(&ev.key());
+                    apply_agent_event(&mut conn.agent_sessions, ev);
+                    if state != AgentState::Done && is_new_key {
+                        need_agent_refresh = true;
+                    }
                     if state != AgentState::Waiting {
                         need_pending_refresh = true;
                     }
+                }
+                if need_agent_refresh {
+                    self.refresh_agent_sessions(&server_id, cx);
                 }
                 if need_pending_refresh {
                     self.refresh_pending_requests(&server_id, cx);
@@ -1748,29 +1766,97 @@ impl GatetermWorkbench {
     }
 
     pub fn refresh_server_aux_data(&mut self, server_id: &str, cx: &mut Context<Self>) {
-        let Some(http) = self.servers.get(server_id).and_then(|s| s.http.clone()) else {
+        let Some((http, expected_rev)) = self
+            .servers
+            .get(server_id)
+            .and_then(|s| s.http.clone().map(|h| (h, s.agent_revision)))
+        else {
             return;
         };
         let srv_id = server_id.to_string();
         let task = Tokio::spawn_result(cx, async move {
             let launchers = http.fetch_launchers().await.unwrap_or_default();
-            let agents = http.fetch_agent_sessions().await.unwrap_or_default();
+            let agents = http.fetch_agent_sessions().await.ok();
             let pending = http.fetch_pending().await.unwrap_or_default();
             Ok((launchers, agents, pending))
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok((launchers, agents_resp, pending)) = task.await {
+            if let Ok((launchers, agents_opt, pending)) = task.await {
                 let _ = this.update(cx, |this, cx| {
+                    let mut refetch_agents = false;
                     if let Some(conn) = this.servers.get_mut(&srv_id) {
                         conn.launchers = launchers;
-                        conn.transcript_enabled = agents_resp.transcript_enabled;
-                        replace_all_agents(&mut conn.agent_sessions, agents_resp.sessions);
+                        if let Some(agents_resp) = agents_opt {
+                            if should_apply_agent_snapshot(expected_rev, conn.agent_revision) {
+                                conn.transcript_enabled = agents_resp.transcript_enabled;
+                                replace_all_agents(
+                                    &mut conn.agent_sessions,
+                                    agents_resp.sessions,
+                                );
+                            } else {
+                                refetch_agents = true;
+                            }
+                        }
                         conn.pending_requests = pending;
                     }
                     cx.notify();
+                    if refetch_agents {
+                        this.refresh_agent_sessions(&srv_id, cx);
+                    }
                 });
             }
+        })
+        .detach();
+    }
+
+    pub fn refresh_agent_sessions(&mut self, server_id: &str, cx: &mut Context<Self>) {
+        let Some(conn) = self.servers.get_mut(server_id) else {
+            return;
+        };
+        if conn.agent_refresh_in_flight {
+            conn.agent_refresh_again = true;
+            return;
+        }
+        let Some(http) = conn.http.clone() else {
+            return;
+        };
+        conn.agent_refresh_in_flight = true;
+        conn.agent_refresh_again = false;
+        let expected_rev = conn.agent_revision;
+        let srv_id = server_id.to_string();
+        let task = Tokio::spawn_result(cx, async move { http.fetch_agent_sessions().await });
+
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let mut refetch = false;
+                if let Some(conn) = this.servers.get_mut(&srv_id) {
+                    conn.agent_refresh_in_flight = false;
+                    let queued = std::mem::take(&mut conn.agent_refresh_again);
+                    match result {
+                        Ok(agents_resp) => {
+                            if should_apply_agent_snapshot(expected_rev, conn.agent_revision) {
+                                conn.transcript_enabled = agents_resp.transcript_enabled;
+                                replace_all_agents(
+                                    &mut conn.agent_sessions,
+                                    agents_resp.sessions,
+                                );
+                                refetch = queued;
+                            } else {
+                                refetch = true;
+                            }
+                        }
+                        Err(_) => {
+                            refetch = queued;
+                        }
+                    }
+                }
+                cx.notify();
+                if refetch {
+                    this.refresh_agent_sessions(&srv_id, cx);
+                }
+            });
         })
         .detach();
     }
@@ -4618,47 +4704,80 @@ impl GatetermWorkbench {
                         .into_any_element()
                 };
 
-                let status_tag: Option<AnyElement> = active_agent.map(|ag| {
-                    let (tag_label, tag_bg, tag_border, tag_fg) = match ag.state {
-                        AgentState::Waiting => (
-                            locale.t("等待确认", "Waiting"),
-                            gpui::Hsla::from(gpui::rgb(0xFFB020)),
-                            gpui::Hsla::from(gpui::rgb(0xFFB020)),
-                            gpui::Hsla::from(gpui::rgb(0x241A00)),
-                        ),
-                        AgentState::Error => (
-                            locale.t("出错", "Error"),
-                            gpui::Hsla::from(gpui::rgb(0xFF6B6B)),
-                            gpui::Hsla::from(gpui::rgb(0xFF6B6B)),
-                            gpui::Hsla::from(gpui::rgb(0x2A0000)),
-                        ),
-                        AgentState::Working => {
-                            let col = gpui::Hsla::from(gpui::rgb(0x4EA1FF));
-                            (
-                                locale.t("工作中", "Working"),
-                                col.opacity(0.20),
-                                col.opacity(0.45),
-                                col,
-                            )
-                        }
-                        AgentState::Thinking => {
-                            let col = gpui::Hsla::from(gpui::rgb(0x9A8CFF));
-                            (
-                                locale.t("思考中", "Thinking"),
-                                col.opacity(0.20),
-                                col.opacity(0.45),
-                                col,
-                            )
-                        }
-                        AgentState::Idle | AgentState::Done => (
-                            locale.t("空闲", "Idle"),
-                            cx.theme().muted_foreground.opacity(0.14),
-                            cx.theme().border,
-                            cx.theme().muted_foreground,
-                        ),
+                let progress_bar: Option<(u8, gpui::Hsla)> = active_agent.as_ref().and_then(|ag| {
+                    let p = display_progress(ag)?;
+                    let accent = match ag.state {
+                        AgentState::Working => gpui::Hsla::from(gpui::rgb(0x4EA1FF)),
+                        AgentState::Thinking => gpui::Hsla::from(gpui::rgb(0x9A8CFF)),
+                        AgentState::Waiting => gpui::Hsla::from(gpui::rgb(0xFFB020)),
+                        AgentState::Error => gpui::Hsla::from(gpui::rgb(0xFF6B6B)),
+                        AgentState::Idle | AgentState::Done => return None,
                     };
-                    div()
+                    Some((p, accent))
+                });
+
+                let status_line: Option<AnyElement> = active_agent.as_ref().map(|ag| {
+                    let unread_done = is_unread_done(ag);
+                    let (base_label, tag_bg, tag_border, tag_fg) = if unread_done {
+                        let col = cx.theme().success;
+                        (
+                            locale.t("已完成", "Done"),
+                            col.opacity(0.16),
+                            col.opacity(0.42),
+                            col,
+                        )
+                    } else {
+                        match ag.state {
+                            AgentState::Waiting => (
+                                if ag.pending.is_some() {
+                                    locale.t("等待确认", "Waiting")
+                                } else {
+                                    locale.t("在终端等待", "Waiting in terminal")
+                                },
+                                gpui::Hsla::from(gpui::rgb(0xFFB020)),
+                                gpui::Hsla::from(gpui::rgb(0xFFB020)),
+                                gpui::Hsla::from(gpui::rgb(0x241A00)),
+                            ),
+                            AgentState::Error => (
+                                locale.t("出错", "Error"),
+                                gpui::Hsla::from(gpui::rgb(0xFF6B6B)),
+                                gpui::Hsla::from(gpui::rgb(0xFF6B6B)),
+                                gpui::Hsla::from(gpui::rgb(0x2A0000)),
+                            ),
+                            AgentState::Working => {
+                                let col = gpui::Hsla::from(gpui::rgb(0x4EA1FF));
+                                (
+                                    locale.t("工作中", "Working"),
+                                    col.opacity(0.20),
+                                    col.opacity(0.45),
+                                    col,
+                                )
+                            }
+                            AgentState::Thinking => {
+                                let col = gpui::Hsla::from(gpui::rgb(0x9A8CFF));
+                                (
+                                    locale.t("思考中", "Thinking"),
+                                    col.opacity(0.20),
+                                    col.opacity(0.45),
+                                    col,
+                                )
+                            }
+                            AgentState::Idle | AgentState::Done => (
+                                locale.t("空闲", "Idle"),
+                                cx.theme().muted_foreground.opacity(0.14),
+                                cx.theme().border,
+                                cx.theme().muted_foreground,
+                            ),
+                        }
+                    };
+                    let tag_text: SharedString = match display_progress(ag) {
+                        Some(p) => SharedString::from(format!("{base_label} {p}%")),
+                        None => SharedString::from(base_label),
+                    };
+                    let pill = h_flex()
                         .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
                         .px_1p5()
                         .py(px(1.0))
                         .rounded(px(4.0))
@@ -4668,7 +4787,48 @@ impl GatetermWorkbench {
                         .text_size(px(10.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(tag_fg)
-                        .child(tag_label)
+                        .children(unread_done.then(|| {
+                            div()
+                                .size(px(5.0))
+                                .rounded(px(2.5))
+                                .flex_shrink_0()
+                                .bg(tag_fg)
+                        }))
+                        .child(tag_text);
+
+                    let detail_text: Option<SharedString> =
+                        classify_agent_detail(ag.detail.as_deref()).map(|d| match d {
+                            AgentDetailText::Notice(AgentNoticeKind::Permission) => {
+                                SharedString::from(locale.t("在等授权", "wants approval"))
+                            }
+                            AgentDetailText::Notice(AgentNoticeKind::Idle) => SharedString::from(
+                                locale.t("闲着等你说话", "idle, waiting on you"),
+                            ),
+                            AgentDetailText::Notice(AgentNoticeKind::Input) => {
+                                SharedString::from(locale.t("需要你的输入", "needs your input"))
+                            }
+                            AgentDetailText::Notice(AgentNoticeKind::Choice) => {
+                                SharedString::from(locale.t("在等你选择", "waiting for a choice"))
+                            }
+                            AgentDetailText::Raw(s) => SharedString::from(s.to_string()),
+                        });
+
+                    h_flex()
+                        .pl_6()
+                        .pt(px(2.0))
+                        .gap_1p5()
+                        .items_center()
+                        .min_w(px(0.0))
+                        .child(pill)
+                        .children(detail_text.map(|dt| {
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(cx.theme().muted_foreground)
+                                .child(dt)
+                        }))
                         .into_any_element()
                 });
 
@@ -4705,6 +4865,8 @@ impl GatetermWorkbench {
                 } else {
                     h_flex()
                         .id(SharedString::from(format!("sess-row-{sid}")))
+                        .relative()
+                        .overflow_hidden()
                         .w_full()
                         .px_2p5()
                         .py_2()
@@ -4763,9 +4925,7 @@ impl GatetermWorkbench {
                                         .text_color(cx.theme().muted_foreground)
                                         .child(sub)
                                 }))
-                                .children(status_tag.map(|tag| {
-                                    h_flex().pl_6().pt(px(2.0)).items_center().child(tag)
-                                })),
+                                .children(status_line),
                         )
                         .child(
                             h_flex()
@@ -4803,6 +4963,21 @@ impl GatetermWorkbench {
                                         })),
                                 ),
                         )
+                        .children(progress_bar.map(|(p, accent)| {
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(2.0))
+                                .bg(cx.theme().muted_foreground.opacity(0.14))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(p as f32 / 100.0))
+                                        .bg(accent),
+                                )
+                        }))
                         .into_any_element()
                 };
 

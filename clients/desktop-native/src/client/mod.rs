@@ -195,15 +195,63 @@ pub fn apply_older_page(
 
 pub type AgentMap = HashMap<String, AgentSessionInfo>;
 
-fn state_priority(state: AgentState) -> u8 {
-    match state {
-        AgentState::Waiting => 5,
-        AgentState::Error => 4,
-        AgentState::Working => 3,
-        AgentState::Thinking => 2,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentNoticeKind {
+    Permission,
+    Idle,
+    Input,
+    Choice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentDetailText<'a> {
+    Notice(AgentNoticeKind),
+    Raw(&'a str),
+}
+
+pub fn normalize_progress(state: AgentState, progress: Option<u8>) -> Option<u8> {
+    if matches!(state, AgentState::Idle | AgentState::Done) {
+        return None;
+    }
+    progress.filter(|&p| p <= 100)
+}
+
+pub fn is_unread_done(info: &AgentSessionInfo) -> bool {
+    info.state == AgentState::Idle && info.unread_done
+}
+
+pub fn display_progress(info: &AgentSessionInfo) -> Option<u8> {
+    normalize_progress(info.state, info.progress)
+}
+
+pub fn agent_priority(info: &AgentSessionInfo) -> u8 {
+    match info.state {
+        AgentState::Waiting => 6,
+        AgentState::Error => 5,
+        AgentState::Working => 4,
+        AgentState::Thinking => 3,
+        AgentState::Idle if info.unread_done => 2,
         AgentState::Idle => 1,
         AgentState::Done => 0,
     }
+}
+
+pub fn classify_agent_detail(detail: Option<&str>) -> Option<AgentDetailText<'_>> {
+    let trimmed = detail?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(match trimmed {
+        "permission_prompt" => AgentDetailText::Notice(AgentNoticeKind::Permission),
+        "idle_prompt" => AgentDetailText::Notice(AgentNoticeKind::Idle),
+        "agent_needs_input" => AgentDetailText::Notice(AgentNoticeKind::Input),
+        "elicitation_dialog" => AgentDetailText::Notice(AgentNoticeKind::Choice),
+        other => AgentDetailText::Raw(other),
+    })
+}
+
+pub fn should_apply_agent_snapshot(expected_rev: u64, current_rev: u64) -> bool {
+    expected_rev == current_rev
 }
 
 pub fn apply_agent_event(map: &mut AgentMap, ev: AgentSessionInfo) {
@@ -216,11 +264,15 @@ pub fn apply_agent_event(map: &mut AgentMap, ev: AgentSessionInfo) {
             .map(|p| p.supports_transcript)
             .unwrap_or(ev.supports_transcript);
         let cwd = ev.cwd.or_else(|| prev.and_then(|p| p.cwd.clone()));
+        let unread_done = ev.unread_done;
+        let progress = normalize_progress(ev.state, ev.progress);
         map.insert(
             key,
             AgentSessionInfo {
                 cwd,
                 supports_transcript,
+                unread_done,
+                progress,
                 ..ev
             },
         );
@@ -229,8 +281,9 @@ pub fn apply_agent_event(map: &mut AgentMap, ev: AgentSessionInfo) {
 
 pub fn replace_all_agents(map: &mut AgentMap, list: Vec<AgentSessionInfo>) {
     map.clear();
-    for s in list {
+    for mut s in list {
         if s.state != AgentState::Done {
+            s.progress = normalize_progress(s.state, s.progress);
             map.insert(s.key(), s);
         }
     }
@@ -239,14 +292,14 @@ pub fn replace_all_agents(map: &mut AgentMap, list: Vec<AgentSessionInfo>) {
 pub fn best_agent_for_session(map: &AgentMap, session_id: u64) -> Option<AgentSessionInfo> {
     map.values()
         .filter(|s| s.session == Some(session_id))
-        .max_by_key(|s| state_priority(s.state))
+        .max_by_key(|s| agent_priority(s))
         .cloned()
 }
 
 pub fn chat_agent_for_session(map: &AgentMap, session_id: u64) -> Option<AgentSessionInfo> {
     map.values()
         .filter(|s| s.session == Some(session_id) && s.supports_transcript)
-        .max_by_key(|s| state_priority(s.state))
+        .max_by_key(|s| agent_priority(s))
         .cloned()
         .or_else(|| best_agent_for_session(map, session_id))
 }
@@ -302,6 +355,8 @@ mod tests {
                 cwd: None,
                 pending: None,
                 supports_transcript: true,
+                unread_done: false,
+                progress: None,
             },
         );
         apply_agent_event(
@@ -315,6 +370,8 @@ mod tests {
                 cwd: None,
                 pending: Some("p1".into()),
                 supports_transcript: true,
+                unread_done: false,
+                progress: None,
             },
         );
         let best = best_agent_for_session(&map, 1).unwrap();
@@ -333,6 +390,8 @@ mod tests {
                 cwd: Some("/repo/project".into()),
                 pending: None,
                 supports_transcript: true,
+                unread_done: false,
+                progress: None,
             },
         );
         apply_agent_event(
@@ -346,10 +405,281 @@ mod tests {
                 cwd: None,
                 pending: None,
                 supports_transcript: true,
+                unread_done: false,
+                progress: None,
             },
         );
         let kept = map.get("codex s2").unwrap();
         assert_eq!(kept.cwd.as_deref(), Some("/repo/project"));
+    }
+
+    fn make_agent(
+        agent_id: &str,
+        agent_session_id: &str,
+        session: Option<u64>,
+        state: AgentState,
+        supports_transcript: bool,
+        unread_done: bool,
+        progress: Option<u8>,
+    ) -> AgentSessionInfo {
+        AgentSessionInfo {
+            agent_id: agent_id.into(),
+            agent_session_id: agent_session_id.into(),
+            session,
+            state,
+            detail: None,
+            cwd: None,
+            pending: None,
+            supports_transcript,
+            unread_done,
+            progress,
+        }
+    }
+
+    #[test]
+    fn apply_agent_event_clears_omitted_unread_done_and_progress_while_preserving_cwd_and_transcript()
+    {
+        let mut map = AgentMap::new();
+        replace_all_agents(
+            &mut map,
+            vec![AgentSessionInfo {
+                cwd: Some("/repo/app".into()),
+                ..make_agent(
+                    "claude-code",
+                    "s1",
+                    Some(1),
+                    AgentState::Working,
+                    true,
+                    false,
+                    Some(65),
+                )
+            }],
+        );
+
+        // Subsequent WS event omits progress while staying Working -> clears progress, keeps cwd & supports_transcript
+        apply_agent_event(
+            &mut map,
+            make_agent(
+                "claude-code",
+                "s1",
+                Some(1),
+                AgentState::Working,
+                false,
+                false,
+                None,
+            ),
+        );
+        let entry = map.get("claude-code s1").unwrap();
+        assert_eq!(entry.progress, None);
+        assert!(!entry.unread_done);
+        assert_eq!(entry.cwd.as_deref(), Some("/repo/app"));
+        assert!(entry.supports_transcript);
+
+        // Transitions to Idle with unread_done=true and stale progress=Some(65) -> clears progress on Idle, keeps unread_done=true
+        apply_agent_event(
+            &mut map,
+            make_agent(
+                "claude-code",
+                "s1",
+                Some(1),
+                AgentState::Idle,
+                false,
+                true,
+                Some(65),
+            ),
+        );
+        let entry = map.get("claude-code s1").unwrap();
+        assert!(entry.unread_done);
+        assert_eq!(entry.progress, None);
+        assert_eq!(entry.cwd.as_deref(), Some("/repo/app"));
+        assert!(entry.supports_transcript);
+
+        // Subsequent Idle event omits unread_done (false) -> clears unread_done, keeps cwd & supports_transcript
+        apply_agent_event(
+            &mut map,
+            make_agent(
+                "claude-code",
+                "s1",
+                Some(1),
+                AgentState::Idle,
+                false,
+                false,
+                None,
+            ),
+        );
+        let entry = map.get("claude-code s1").unwrap();
+        assert!(!entry.unread_done);
+        assert_eq!(entry.progress, None);
+        assert_eq!(entry.cwd.as_deref(), Some("/repo/app"));
+        assert!(entry.supports_transcript);
+    }
+
+    #[test]
+    fn unread_done_ranks_above_plain_idle_and_below_thinking_for_session_and_chat() {
+        assert_eq!(
+            agent_priority(&make_agent("a", "1", Some(1), AgentState::Waiting, true, false, None)),
+            6
+        );
+        assert_eq!(
+            agent_priority(&make_agent("a", "1", Some(1), AgentState::Error, true, false, None)),
+            5
+        );
+        assert_eq!(
+            agent_priority(&make_agent("a", "1", Some(1), AgentState::Working, true, false, None)),
+            4
+        );
+        assert_eq!(
+            agent_priority(&make_agent("a", "1", Some(1), AgentState::Thinking, true, false, None)),
+            3
+        );
+        assert_eq!(
+            agent_priority(&make_agent("a", "1", Some(1), AgentState::Idle, true, true, None)),
+            2
+        );
+        assert_eq!(
+            agent_priority(&make_agent("a", "1", Some(1), AgentState::Idle, true, false, None)),
+            1
+        );
+        assert_eq!(
+            agent_priority(&make_agent("a", "1", Some(1), AgentState::Done, true, true, None)),
+            0
+        );
+
+        let mut map = AgentMap::new();
+        replace_all_agents(
+            &mut map,
+            vec![
+                make_agent("codex", "idle-plain", Some(1), AgentState::Idle, true, false, None),
+                make_agent("claude-code", "idle-unread", Some(1), AgentState::Idle, true, true, None),
+            ],
+        );
+        assert_eq!(best_agent_for_session(&map, 1).unwrap().agent_session_id, "idle-unread");
+        assert_eq!(chat_agent_for_session(&map, 1).unwrap().agent_session_id, "idle-unread");
+
+        apply_agent_event(
+            &mut map,
+            make_agent("gemini", "thinking", Some(1), AgentState::Thinking, true, false, None),
+        );
+        assert_eq!(best_agent_for_session(&map, 1).unwrap().agent_session_id, "thinking");
+        assert_eq!(chat_agent_for_session(&map, 1).unwrap().agent_session_id, "thinking");
+    }
+
+    #[test]
+    fn unseen_osc7501_event_does_not_hijack_chat_agent_from_idle_hook_agent() {
+        let mut map = AgentMap::new();
+        replace_all_agents(
+            &mut map,
+            vec![make_agent(
+                "claude-code",
+                "hook-1",
+                Some(1),
+                AgentState::Idle,
+                true,
+                false,
+                None,
+            )],
+        );
+
+        // Unseen WS AgentEvent for osc7501-1 arrives with supports_transcript: false
+        apply_agent_event(
+            &mut map,
+            make_agent(
+                "cargo",
+                "osc7501-1",
+                Some(1),
+                AgentState::Working,
+                false,
+                false,
+                Some(40),
+            ),
+        );
+
+        assert_eq!(best_agent_for_session(&map, 1).unwrap().agent_session_id, "osc7501-1");
+        assert_eq!(chat_agent_for_session(&map, 1).unwrap().agent_session_id, "hook-1");
+    }
+
+    #[test]
+    fn display_progress_handles_zero_hundred_and_suppresses_idle_and_out_of_range() {
+        assert_eq!(
+            display_progress(&make_agent("cargo", "1", Some(1), AgentState::Working, false, false, Some(0))),
+            Some(0)
+        );
+        assert_eq!(
+            display_progress(&make_agent("cargo", "1", Some(1), AgentState::Working, false, false, Some(100))),
+            Some(100)
+        );
+        assert_eq!(
+            display_progress(&make_agent("cargo", "1", Some(1), AgentState::Waiting, false, false, Some(55))),
+            Some(55)
+        );
+        assert_eq!(
+            display_progress(&make_agent("cargo", "1", Some(1), AgentState::Working, false, false, Some(101))),
+            None
+        );
+        assert_eq!(
+            display_progress(&make_agent("cargo", "1", Some(1), AgentState::Idle, false, true, Some(50))),
+            None
+        );
+        assert_eq!(
+            display_progress(&make_agent("cargo", "1", Some(1), AgentState::Done, false, false, Some(50))),
+            None
+        );
+        assert!(is_unread_done(&make_agent(
+            "cargo",
+            "1",
+            Some(1),
+            AgentState::Idle,
+            false,
+            true,
+            None
+        )));
+        assert!(!is_unread_done(&make_agent(
+            "cargo",
+            "1",
+            Some(1),
+            AgentState::Working,
+            false,
+            true,
+            None
+        )));
+    }
+
+    #[test]
+    fn classify_agent_detail_trims_and_maps_known_notices() {
+        assert_eq!(classify_agent_detail(None), None);
+        assert_eq!(classify_agent_detail(Some("")), None);
+        assert_eq!(classify_agent_detail(Some("   \t\n ")), None);
+        assert_eq!(
+            classify_agent_detail(Some(" permission_prompt ")),
+            Some(AgentDetailText::Notice(AgentNoticeKind::Permission))
+        );
+        assert_eq!(
+            classify_agent_detail(Some("idle_prompt")),
+            Some(AgentDetailText::Notice(AgentNoticeKind::Idle))
+        );
+        assert_eq!(
+            classify_agent_detail(Some("agent_needs_input")),
+            Some(AgentDetailText::Notice(AgentNoticeKind::Input))
+        );
+        assert_eq!(
+            classify_agent_detail(Some("elicitation_dialog")),
+            Some(AgentDetailText::Notice(AgentNoticeKind::Choice))
+        );
+        assert_eq!(
+            classify_agent_detail(Some(" Bash ")),
+            Some(AgentDetailText::Raw("Bash"))
+        );
+        assert_eq!(
+            classify_agent_detail(Some("Compiling crates...")),
+            Some(AgentDetailText::Raw("Compiling crates..."))
+        );
+    }
+
+    #[test]
+    fn should_apply_agent_snapshot_rejects_stale_revision() {
+        assert!(should_apply_agent_snapshot(5, 5));
+        assert!(!should_apply_agent_snapshot(5, 6));
+        assert!(!should_apply_agent_snapshot(6, 5));
     }
 
     #[test]

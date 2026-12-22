@@ -24,6 +24,41 @@ struct LaunchersEnvelope {
     pub launchers: Vec<LauncherItem>,
 }
 
+fn deserialize_lenient_bool<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(matches!(val, Some(Value::Bool(true))))
+}
+
+fn deserialize_lenient_progress<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    let Some(Value::Number(num)) = val else {
+        return Ok(None);
+    };
+    if let Some(u) = num.as_u64() {
+        return Ok((u <= 100).then_some(u as u8));
+    }
+    if let Some(i) = num.as_i64() {
+        return Ok((0..=100).contains(&i).then_some(i as u8));
+    }
+    if let Some(f) = num.as_f64() {
+        if f.is_finite() && (0.0..=100.0).contains(&f) {
+            let rounded = f.round();
+            if (0.0..=100.0).contains(&rounded) {
+                return Ok(Some(rounded as u8));
+            }
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSessionInfo {
     pub agent_id: String,
@@ -39,6 +74,10 @@ pub struct AgentSessionInfo {
     pub pending: Option<String>,
     #[serde(default)]
     pub supports_transcript: bool,
+    #[serde(default, deserialize_with = "deserialize_lenient_bool")]
+    pub unread_done: bool,
+    #[serde(default, deserialize_with = "deserialize_lenient_progress")]
+    pub progress: Option<u8>,
 }
 
 impl AgentSessionInfo {
@@ -1268,6 +1307,47 @@ mod tests {
         )
         .unwrap();
         assert_eq!(without_cwd.cwd, None);
+    }
+
+    #[test]
+    fn agent_session_info_leniently_deserializes_unread_done_and_progress() {
+        let valid: AgentSessionInfo = serde_json::from_str(
+            r#"{"agent_id":"claude-code","agent_session_id":"s1","session":1,"state":"working","unread_done":true,"progress":42}"#,
+        )
+        .unwrap();
+        assert!(valid.unread_done);
+        assert_eq!(valid.progress, Some(42));
+
+        let zero_boundary: AgentSessionInfo = serde_json::from_str(
+            r#"{"agent_id":"cargo","agent_session_id":"osc7501-1","session":1,"state":"working","progress":0}"#,
+        )
+        .unwrap();
+        assert!(!zero_boundary.unread_done);
+        assert_eq!(zero_boundary.progress, Some(0));
+
+        let hundred_boundary: AgentSessionInfo = serde_json::from_str(
+            r#"{"agent_id":"cargo","agent_session_id":"osc7501-1","session":1,"state":"working","progress":100}"#,
+        )
+        .unwrap();
+        assert_eq!(hundred_boundary.progress, Some(100));
+
+        let float_rounded: AgentSessionInfo = serde_json::from_str(
+            r#"{"agent_id":"cargo","agent_session_id":"osc7501-1","session":1,"state":"working","progress":42.6}"#,
+        )
+        .unwrap();
+        assert_eq!(float_rounded.progress, Some(43));
+
+        for raw in [
+            r#"{"agent_id":"a","agent_session_id":"s","session":1,"state":"working","unread_done":"yes","progress":true}"#,
+            r#"{"agent_id":"a","agent_session_id":"s","session":1,"state":"working","unread_done":1,"progress":"50"}"#,
+            r#"{"agent_id":"a","agent_session_id":"s","session":1,"state":"working","unread_done":null,"progress":101}"#,
+            r#"{"agent_id":"a","agent_session_id":"s","session":1,"state":"working","progress":-5}"#,
+            r#"{"agent_id":"a","agent_session_id":"s","session":1,"state":"working","progress":100.5}"#,
+        ] {
+            let parsed: AgentSessionInfo = serde_json::from_str(raw).unwrap();
+            assert!(!parsed.unread_done, "expected false for {raw}");
+            assert_eq!(parsed.progress, None, "expected None for {raw}");
+        }
     }
 
     #[tokio::test]
