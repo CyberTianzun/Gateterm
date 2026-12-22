@@ -27,6 +27,30 @@ enum class AgentState(val wire: String, val priority: Int) {
     }
 }
 
+enum class AgentNoticeKind {
+    Permission,
+    Idle,
+    Input,
+    Choice,
+}
+
+sealed interface AgentDetail {
+    data class Notice(val kind: AgentNoticeKind) : AgentDetail
+    data class Raw(val text: String) : AgentDetail
+}
+
+fun classifyAgentDetail(detail: String?): AgentDetail? {
+    val trimmed = detail?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    return when (trimmed) {
+        "permission_prompt" -> AgentDetail.Notice(AgentNoticeKind.Permission)
+        "idle_prompt" -> AgentDetail.Notice(AgentNoticeKind.Idle)
+        "agent_needs_input" -> AgentDetail.Notice(AgentNoticeKind.Input)
+        "elicitation_dialog" -> AgentDetail.Notice(AgentNoticeKind.Choice)
+        else -> AgentDetail.Raw(trimmed)
+    }
+}
+
 data class AgentSession(
     val agentId: String,
     val agentSessionId: String,
@@ -40,8 +64,31 @@ data class AgentSession(
     val supportsTranscript: Boolean?,
     /** agent 当前工作目录(用于解析相对文件链接)。`agent-event` 不带它,只有 HTTP 快照给 —— 所以可为 null */
     val cwd: String? = null,
+    /** 本轮已完成且用户尚未查看 */
+    val unreadDone: Boolean = false,
+    /** 0..=100 的任务进度百分比（idle/done 时不展示） */
+    val progress: Int? = null,
 ) {
     val key: String get() = "$agentId $agentSessionId"
+
+    val isUnreadDone: Boolean get() = state == AgentState.Idle && unreadDone
+
+    val displayProgress: Int?
+        get() = if (state == AgentState.Idle || state == AgentState.Done) {
+            null
+        } else {
+            progress?.takeIf { it in 0..100 }
+        }
+
+    val effectivePriority: Int
+        get() = when (state) {
+            AgentState.Waiting -> 6
+            AgentState.Error -> 5
+            AgentState.Working -> 4
+            AgentState.Thinking -> 3
+            AgentState.Idle -> if (unreadDone) 2 else 1
+            AgentState.Done -> 0
+        }
 }
 
 data class AgentSnapshot(
@@ -52,7 +99,8 @@ data class AgentSnapshot(
 object AgentSessions {
     /**
      * 把一条 `agent-event` 并进表里。`done` 的直接移除 —— 它已经结束了。
-     * 事件不携带 `supports_transcript` 与 `cwd`,保留快照已经给出的值。
+     * 事件不携带 `supports_transcript` 与 `cwd`,保留快照已经给出的值；
+     * `unread_done` 与 `progress` 始终以最新事件为准（缺省即清零/清空）。
      */
     fun applyEvent(map: Map<String, AgentSession>, ev: AgentSession): Map<String, AgentSession> {
         val next = LinkedHashMap(map)
@@ -63,6 +111,8 @@ object AgentSessions {
             next[ev.key] = ev.copy(
                 supportsTranscript = ev.supportsTranscript ?: prev?.supportsTranscript,
                 cwd = ev.cwd ?: prev?.cwd,
+                unreadDone = ev.unreadDone,
+                progress = ev.displayProgress,
             )
         }
         return next
@@ -70,13 +120,17 @@ object AgentSessions {
 
     fun replaceAll(list: List<AgentSession>): Map<String, AgentSession> {
         val next = LinkedHashMap<String, AgentSession>()
-        for (s in list) if (s.state != AgentState.Done) next[s.key] = s
+        for (s in list) {
+            if (s.state != AgentState.Done) {
+                next[s.key] = s.copy(progress = s.displayProgress)
+            }
+        }
         return next
     }
 
     /** 这个托管会话该显示哪个 agent 的状态:状态优先级最高的那个。 */
     fun forSession(map: Map<String, AgentSession>, sessionId: Long): AgentSession? =
-        map.values.filter { it.session == sessionId }.maxByOrNull { it.state.priority }
+        map.values.filter { it.session == sessionId }.maxByOrNull { it.effectivePriority }
 
     /**
      * 聊天视图该看哪个 agent。一个终端里先后跑过两家 agent 是常事,按状态挑出来的未必能读
@@ -85,12 +139,19 @@ object AgentSessions {
     fun chatAgentFor(map: Map<String, AgentSession>, sessionId: Long): AgentSession? =
         map.values
             .filter { it.session == sessionId && it.supportsTranscript == true }
-            .maxByOrNull { it.state.priority }
+            .maxByOrNull { it.effectivePriority }
             ?: forSession(map, sessionId)
 
     /** 聊天入口既要本会话里有读得了记录的 agent,也要服务端明确允许读。 */
     fun chatAvailable(map: Map<String, AgentSession>, sessionId: Long?, transcriptEnabled: Boolean): Boolean =
         transcriptEnabled && sessionId != null && chatAgentFor(map, sessionId)?.supportsTranscript == true
+
+    private fun parseProgress(raw: Any?): Int? {
+        if (raw is Boolean || raw !is Number) return null
+        val d = raw.toDouble()
+        if (!d.isFinite() || d < 0.0 || d > 100.0) return null
+        return Math.round(d).toInt()
+    }
 
     /** 协议里的一条 agent 会话(快照条目与 `agent-event` 同形)。缺关键字段就丢掉。 */
     fun parseSession(obj: JSONObject): AgentSession? {
@@ -110,6 +171,8 @@ object AgentSessions {
                 null
             },
             cwd = obj.optNullableString("cwd")?.takeIf { it.isNotBlank() },
+            unreadDone = obj.opt("unread_done") == true,
+            progress = parseProgress(obj.opt("progress")),
         )
     }
 

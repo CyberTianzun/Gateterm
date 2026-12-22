@@ -50,8 +50,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import ai.eclosion.gateterm.android.R
 import ai.eclosion.gateterm.android.ui.components.AppBarTitle
-import ai.eclosion.gateterm.android.ui.components.AgentStateTag
+import ai.eclosion.gateterm.android.ui.components.AgentProgressBar
 import ai.eclosion.gateterm.android.ui.components.AgentStatusBadge
+import ai.eclosion.gateterm.android.ui.components.AgentStatusRow
 import ai.eclosion.gateterm.android.agent.AgentSession
 import ai.eclosion.gateterm.android.agent.AgentSessions
 import ai.eclosion.gateterm.android.connection.ConnectionUrl
@@ -311,60 +312,69 @@ private fun SessionRow(
     onKill: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
-    ListItem(
-        headlineContent = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                if (agent != null) AgentStatusBadge(agent)
-                Text(
-                    text = session.name.ifBlank { "#${session.id}" },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        },
-        supportingContent = {
-            val cwdShort = shortCwd(session.cwd)
-            val metaParts = buildList {
-                if (cwdShort != null) add(cwdShort)
-                if (open) add(stringResource(R.string.session_open))
-            }
-            if (metaParts.isNotEmpty() || agent != null) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (metaParts.isNotEmpty()) {
-                        Text(metaParts.joinToString(" · "))
-                    }
-                    if (agent != null) {
-                        AgentStateTag(agent)
-                    }
-                }
-            }
-        },
-        trailingContent = {
-            Box {
-                IconButton(onClick = { menu = true }) {
-                    Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.servers_more))
-                }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.action_edit)) },
-                        onClick = {
-                            menu = false
-                            onRename()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.session_kill)) },
-                        onClick = {
-                            menu = false
-                            onKill()
-                        },
+    Column(modifier = Modifier.fillMaxWidth()) {
+        ListItem(
+            headlineContent = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (agent != null) AgentStatusBadge(agent)
+                    Text(
+                        text = session.name.ifBlank { "#${session.id}" },
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-            }
-        },
-        modifier = Modifier.clickable(onClick = onOpen),
-    )
+            },
+            supportingContent = {
+                val cwdShort = shortCwd(session.cwd)
+                val metaParts = buildList {
+                    if (cwdShort != null) add(cwdShort)
+                    if (open) add(stringResource(R.string.session_open))
+                }
+                if (metaParts.isNotEmpty() || agent != null) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (metaParts.isNotEmpty()) {
+                            Text(
+                                text = metaParts.joinToString(" · "),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (agent != null) {
+                            AgentStatusRow(agent)
+                        }
+                    }
+                }
+            },
+            trailingContent = {
+                Box {
+                    IconButton(onClick = { menu = true }) {
+                        Icon(Icons.Filled.MoreVert, contentDescription = stringResource(R.string.servers_more))
+                    }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.action_edit)) },
+                            onClick = {
+                                menu = false
+                                onRename()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.session_kill)) },
+                            onClick = {
+                                menu = false
+                                onKill()
+                            },
+                        )
+                    }
+                }
+            },
+            modifier = Modifier.clickable(onClick = onOpen),
+        )
+        if (agent != null) {
+            AgentProgressBar(agent)
+        }
+    }
 }

@@ -1,14 +1,23 @@
 package ai.eclosion.gateterm.android.ui.components
 
 import ai.eclosion.gateterm.android.R
+import ai.eclosion.gateterm.android.agent.AgentDetail
+import ai.eclosion.gateterm.android.agent.AgentNoticeKind
 import ai.eclosion.gateterm.android.agent.AgentSession
 import ai.eclosion.gateterm.android.agent.AgentState
+import ai.eclosion.gateterm.android.agent.classifyAgentDetail
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -28,11 +37,13 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -156,66 +167,151 @@ fun AgentStatusBadge(agent: AgentSession, modifier: Modifier = Modifier) {
     AgentBrandIcon(agentId = agent.agentId, modifier = modifier)
 }
 
+@Composable
+fun agentDetailText(agent: AgentSession): String? = when (val classified = classifyAgentDetail(agent.detail)) {
+    null -> null
+    is AgentDetail.Notice -> stringResource(
+        when (classified.kind) {
+            AgentNoticeKind.Permission -> R.string.agent_notice_permission
+            AgentNoticeKind.Idle -> R.string.agent_notice_idle
+            AgentNoticeKind.Input -> R.string.agent_notice_input
+            AgentNoticeKind.Choice -> R.string.agent_notice_choice
+        },
+    )
+    is AgentDetail.Raw -> classified.text
+}
+
 /**
  * Separate compact status tag displaying the agent's runtime state (`Waiting`, `Working`,
- * `Thinking`, `Error`, `Idle`) independently of the agent brand icon.
+ * `Thinking`, `Error`, `Done` (unread), `Idle`) independently of the agent brand icon.
  */
 @Composable
 fun AgentStateTag(agent: AgentSession, modifier: Modifier = Modifier) {
     val colors = MaterialTheme.colorScheme
-    val (background, borderColor, textColor) = when (agent.state) {
-        AgentState.Waiting -> Triple(Color(0xFFFFB020), Color(0xFFFFB020), Color(0xFF241A00))
-        AgentState.Error -> Triple(Color(0xFFFF6B6B), Color(0xFFFF6B6B), Color(0xFF2A0000))
-        AgentState.Working -> Triple(
+    val isUnreadDone = agent.isUnreadDone
+    val (background, borderColor, textColor) = when {
+        isUnreadDone -> Triple(
+            Color(0xFF22C55E).copy(alpha = 0.16f),
+            Color(0xFF22C55E).copy(alpha = 0.42f),
+            if (colors.surface.luminance() < 0.5f) Color(0xFF34D399) else Color(0xFF15803D),
+        )
+        agent.state == AgentState.Waiting -> Triple(Color(0xFFFFB020), Color(0xFFFFB020), Color(0xFF241A00))
+        agent.state == AgentState.Error -> Triple(Color(0xFFFF6B6B), Color(0xFFFF6B6B), Color(0xFF2A0000))
+        agent.state == AgentState.Working -> Triple(
             Color(0xFF4EA1FF).copy(alpha = 0.20f),
             Color(0xFF4EA1FF).copy(alpha = 0.45f),
             Color(0xFF6EB5FF),
         )
-        AgentState.Thinking -> Triple(
+        agent.state == AgentState.Thinking -> Triple(
             Color(0xFF9A8CFF).copy(alpha = 0.20f),
             Color(0xFF9A8CFF).copy(alpha = 0.45f),
             Color(0xFFB8AEFF),
         )
-        AgentState.Idle, AgentState.Done -> Triple(
+        else -> Triple(
             colors.onSurfaceVariant.copy(alpha = 0.14f),
             colors.outlineVariant,
             colors.onSurfaceVariant,
         )
     }
 
-    val stateText = stringResource(when (agent.state) {
-        AgentState.Idle -> R.string.agent_state_idle
-        AgentState.Thinking -> R.string.agent_state_thinking
-        AgentState.Working -> R.string.agent_state_working
-        AgentState.Waiting -> if (agent.pending.isNullOrEmpty()) R.string.agent_state_waiting_terminal else R.string.agent_state_waiting
-        AgentState.Error -> R.string.agent_state_error
-        AgentState.Done -> R.string.agent_state_done
-    })
-    val detail = when (agent.detail) {
-        "permission_prompt" -> stringResource(R.string.agent_notice_permission)
-        "idle_prompt" -> stringResource(R.string.agent_notice_idle)
-        "agent_needs_input" -> stringResource(R.string.agent_notice_input)
-        "elicitation_dialog" -> stringResource(R.string.agent_notice_choice)
-        else -> agent.detail
-    }
-    val fullDesc = if (detail.isNullOrEmpty()) stateText else "$stateText · $detail"
+    val baseLabel = stringResource(
+        when {
+            isUnreadDone -> R.string.agent_state_unread_done
+            agent.state == AgentState.Idle -> R.string.agent_state_idle
+            agent.state == AgentState.Thinking -> R.string.agent_state_thinking
+            agent.state == AgentState.Working -> R.string.agent_state_working
+            agent.state == AgentState.Waiting ->
+                if (agent.pending.isNullOrEmpty()) R.string.agent_state_waiting_terminal else R.string.agent_state_waiting
+            agent.state == AgentState.Error -> R.string.agent_state_error
+            else -> R.string.agent_state_done
+        },
+    )
+    val progress = agent.displayProgress
+    val pillText = if (progress != null) "$baseLabel $progress%" else baseLabel
+    val detail = agentDetailText(agent)
+    val fullDesc = if (detail.isNullOrEmpty()) pillText else "$pillText · $detail"
     val tagShape = RoundedCornerShape(4.dp)
 
-    Box(
+    Row(
         modifier = modifier
             .background(background, tagShape)
             .border(1.dp, borderColor, tagShape)
             .padding(horizontal = 6.dp, vertical = 2.dp)
             .semantics { contentDescription = fullDesc },
-        contentAlignment = Alignment.Center,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
+        if (isUnreadDone) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .background(textColor, CircleShape),
+            )
+        }
         Text(
-            text = stateText,
+            text = pillText,
             color = textColor,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
+            softWrap = false,
         )
+    }
+}
+
+/**
+ * Third-line session status row: unclipped [AgentStateTag] plus optional single-line ellipsized detail.
+ */
+@Composable
+fun AgentStatusRow(agent: AgentSession, modifier: Modifier = Modifier) {
+    val detail = agentDetailText(agent)
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        AgentStateTag(agent = agent)
+        if (!detail.isNullOrEmpty()) {
+            Text(
+                text = detail,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        }
+    }
+}
+
+/**
+ * Subtle 2.dp bottom edge progress bar rendered only when an active agent reports progress.
+ */
+@Composable
+fun AgentProgressBar(agent: AgentSession, modifier: Modifier = Modifier) {
+    val progress = agent.displayProgress ?: return
+    val fillColor = when (agent.state) {
+        AgentState.Working -> Color(0xFF4EA1FF)
+        AgentState.Thinking -> Color(0xFF9A8CFF)
+        AgentState.Waiting -> Color(0xFFFFB020)
+        AgentState.Error -> Color(0xFFFF6B6B)
+        AgentState.Idle, AgentState.Done -> return
+    }
+    val fraction = (progress / 100f).coerceIn(0f, 1f)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(2.dp)
+            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.16f)),
+    ) {
+        if (fraction > 0f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fraction)
+                    .fillMaxHeight()
+                    .background(fillColor),
+            )
+        }
     }
 }
 

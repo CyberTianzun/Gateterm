@@ -108,6 +108,7 @@
 
 
     <string name="agent_state_idle">空闲</string>
+    <string name="agent_state_unread_done">已完成</string>
     <string name="agent_state_thinking">思考中</string>
     <string name="agent_state_working">执行中</string>
     <string name="agent_state_waiting">等你回答</string>
