@@ -230,8 +230,9 @@ export function detailText(detail: string | null | undefined): string | null {
   if (typeof detail !== "string") return null;
   const trimmed = detail.trim();
   if (!trimmed) return null;
-  const key = NOTIFICATION_KEY[trimmed];
-  return key ? t(key) : trimmed;
+  return Object.prototype.hasOwnProperty.call(NOTIFICATION_KEY, trimmed)
+    ? t(NOTIFICATION_KEY[trimmed])
+    : trimmed;
 }
 
 function baseStateLabel(s: AgentSession): string {

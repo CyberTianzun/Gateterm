@@ -415,6 +415,11 @@ test("visual tone, pillStateText, detailText, and stateText format unread_done, 
   const paddedPerm = detailText(" permission_prompt ");
   assert.ok(paddedPerm && !paddedPerm.includes("permission_prompt"));
 
+  assert.equal(detailText("toString"), "toString");
+  assert.equal(detailText("constructor"), "constructor");
+  assert.equal(detailText("valueOf"), "valueOf");
+  assert.equal(detailText("__proto__"), "__proto__");
+
   assert.equal(
     stateText(ev({ state: "working", progress: 0, detail: "  Compiling crates...  " })),
     `${pillStateText(workingZero)} · Compiling crates...`,

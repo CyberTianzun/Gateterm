@@ -594,6 +594,7 @@ body[data-sidebar-position="top"] #session-nav .srow.has-chat .sname,
 body[data-sidebar-position="bottom"] #session-nav .srow.has-chat .sname {
   padding-right: 0;
   max-width: 150px;
+  min-width: 0;
 }
 body[data-sidebar-position="top"] #session-nav .srow .smeta,
 body[data-sidebar-position="bottom"] #session-nav .srow .smeta,
@@ -604,10 +605,12 @@ body[data-sidebar-position="bottom"] #session-nav .srow .sdetail {
 body[data-sidebar-position="top"] #session-nav .srow .sstatus,
 body[data-sidebar-position="bottom"] #session-nav .srow .sstatus {
   margin-top: 0;
+  flex: none;
 }
 body[data-sidebar-position="top"] #session-nav .srow .sacts,
 body[data-sidebar-position="bottom"] #session-nav .srow .sacts {
   position: static;
+  flex: none;
 }
 body[data-sidebar-position="top"] #back-to-list,
 body[data-sidebar-position="top"] #open-file-path,
