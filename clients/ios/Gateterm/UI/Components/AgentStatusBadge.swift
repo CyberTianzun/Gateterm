@@ -189,36 +189,100 @@ struct AgentStatusBadge: View {
 }
 
 /// Separate compact status tag displaying the agent's runtime state (`Waiting`, `Working`,
-/// `Thinking`, `Error`, `Idle`) independently of the agent brand icon.
+/// `Thinking`, `Error`, `Done` (unread), `Idle`) independently of the agent brand icon.
 struct AgentStateTag: View {
+    @Environment(\.colorScheme) private var colorScheme
     let agent: AgentSession
 
-    var body: some View {
-        let (background, borderColor, textColor): (Color, Color, Color) = switch agent.state {
-        case .waiting:
-            (Color(rgb: 0xFFB020), Color(rgb: 0xFFB020), Color(rgb: 0x241A00))
-        case .error:
-            (Color(rgb: 0xFF6B6B), Color(rgb: 0xFF6B6B), Color(rgb: 0x2A0000))
-        case .working:
-            (Color(rgb: 0x4EA1FF).opacity(0.20), Color(rgb: 0x4EA1FF).opacity(0.45), Color(rgb: 0x6EB5FF))
-        case .thinking:
-            (Color(rgb: 0x9A8CFF).opacity(0.20), Color(rgb: 0x9A8CFF).opacity(0.45), Color(rgb: 0xB8AEFF))
-        case .idle, .done:
-            (Color.secondary.opacity(0.14), Color.secondary.opacity(0.30), Color.secondary)
+    private var colors: (background: Color, border: Color, text: Color) {
+        if agent.isUnreadDone {
+            return (
+                Color(rgb: 0x22C55E).opacity(0.16),
+                Color(rgb: 0x22C55E).opacity(0.42),
+                colorScheme == .dark ? Color(rgb: 0x34D399) : Color(rgb: 0x15803D)
+            )
         }
-        let stateText = agentStateText(agent.state, pending: !(agent.pending ?? "").isEmpty)
-        let fullDesc = agentLine(agent)
+        switch agent.state {
+        case .waiting:
+            return (Color(rgb: 0xFFB020), Color(rgb: 0xFFB020), Color(rgb: 0x241A00))
+        case .error:
+            return (Color(rgb: 0xFF6B6B), Color(rgb: 0xFF6B6B), Color(rgb: 0x2A0000))
+        case .working:
+            return (Color(rgb: 0x4EA1FF).opacity(0.20), Color(rgb: 0x4EA1FF).opacity(0.45), Color(rgb: 0x6EB5FF))
+        case .thinking:
+            return (Color(rgb: 0x9A8CFF).opacity(0.20), Color(rgb: 0x9A8CFF).opacity(0.45), Color(rgb: 0xB8AEFF))
+        case .idle, .done:
+            return (Color.secondary.opacity(0.14), Color.secondary.opacity(0.30), Color.secondary)
+        }
+    }
+
+    private var labelText: String {
+        let base = agent.isUnreadDone
+            ? L.t("agent_state_unread_done")
+            : agentStateText(agent.state, pending: !(agent.pending ?? "").isEmpty)
+        if let progress = agent.displayProgress {
+            return "\(base) \(progress)%"
+        }
+        return base
+    }
+
+    var body: some View {
+        let palette = colors
         let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
 
-        Text(stateText)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(textColor)
-            .lineLimit(1)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(background, in: shape)
-            .overlay(shape.stroke(borderColor, lineWidth: 1))
-            .accessibilityElement()
-            .accessibilityLabel(fullDesc)
+        HStack(spacing: 4) {
+            if agent.isUnreadDone {
+                Circle()
+                    .fill(palette.text)
+                    .frame(width: 5, height: 5)
+            }
+            Text(labelText)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(palette.text)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(palette.background, in: shape)
+        .overlay(shape.stroke(palette.border, lineWidth: 1))
+        .accessibilityElement()
+        .accessibilityLabel(agentLine(agent))
+    }
+}
+
+/// Subtle 2pt bottom-edge progress bar rendered only when an active agent reports progress.
+struct AgentProgressBar: View {
+    let agent: AgentSession
+
+    private var fillColor: Color? {
+        switch agent.state {
+        case .working: return Color(rgb: 0x4EA1FF)
+        case .thinking: return Color(rgb: 0x9A8CFF)
+        case .waiting: return Color(rgb: 0xFFB020)
+        case .error: return Color(rgb: 0xFF6B6B)
+        case .idle, .done: return nil
+        }
+    }
+
+    var body: some View {
+        if let progress = agent.displayProgress, let fill = fillColor {
+            let fraction = CGFloat(min(max(progress, 0), 100)) / 100.0
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(Color.secondary.opacity(0.16))
+                    if fraction > 0 {
+                        Rectangle()
+                            .fill(fill)
+                            .frame(width: max(0, geo.size.width * fraction))
+                    }
+                }
+            }
+            .frame(height: 2)
+            .clipShape(Capsule())
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        } else {
+            EmptyView()
+        }
     }
 }

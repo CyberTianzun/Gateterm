@@ -111,13 +111,29 @@ private struct SessionRow: View {
                     Text(meta).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 if let agent {
-                    AgentStateTag(agent: agent)
+                    HStack(spacing: 6) {
+                        AgentStateTag(agent: agent).fixedSize()
+                        if let detail = agentDetailText(agent) {
+                            Text(detail)
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                                .accessibilityHidden(true)
+                        }
+                    }
                 }
             }
             Spacer(minLength: 0)
             if open { Image(systemName: "circle.fill").font(.system(size: 7)).foregroundStyle(Color.accentColor) }
         }
-        .padding(.vertical, 2)
+        .padding(.top, 2)
+        .padding(.bottom, agent?.displayProgress != nil ? 5 : 2)
+        .overlay(alignment: .bottom) {
+            if let agent, agent.displayProgress != nil {
+                AgentProgressBar(agent: agent)
+            }
+        }
         .accessibilityElement(children: .combine)
     }
 
@@ -139,16 +155,26 @@ func shortCwd(_ cwd: String?) -> String? {
     }
 }
 
-func agentLine(_ agent: AgentSession) -> String {
-    let state = agentStateText(agent.state, pending: !(agent.pending ?? "").isEmpty)
-    let detail: String? = switch agent.detail {
-    case "permission_prompt": L.t("agent_notice_permission")
-    case "idle_prompt": L.t("agent_notice_idle")
-    case "agent_needs_input": L.t("agent_notice_input")
-    case "elicitation_dialog": L.t("agent_notice_choice")
-    default: agent.detail
+func agentDetailText(_ agent: AgentSession) -> String? {
+    guard let raw = agent.detail?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+        return nil
     }
-    return (detail ?? "").isEmpty ? state : "\(state) · \(detail!)"
+    switch raw {
+    case "permission_prompt": return L.t("agent_notice_permission")
+    case "idle_prompt": return L.t("agent_notice_idle")
+    case "agent_needs_input": return L.t("agent_notice_input")
+    case "elicitation_dialog": return L.t("agent_notice_choice")
+    default: return raw
+    }
+}
+
+func agentLine(_ agent: AgentSession) -> String {
+    let base = agent.isUnreadDone
+        ? L.t("agent_state_unread_done")
+        : agentStateText(agent.state, pending: !(agent.pending ?? "").isEmpty)
+    let state = agent.displayProgress.map { "\(base) \($0)%" } ?? base
+    guard let detail = agentDetailText(agent) else { return state }
+    return "\(state) · \(detail)"
 }
 
 /// New session: launchers from `GET /api/launchers`, grouped by provider and searchable.

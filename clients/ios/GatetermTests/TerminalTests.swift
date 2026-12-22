@@ -280,6 +280,185 @@ final class AgentAndChatTests: XCTestCase {
         XCTAssertEqual(connectedAgentCounts([(.connected, Array(map.values)), (.reconnecting, Array(map.values))]), [.waiting: 1])
     }
 
+    func testAgentUnreadDoneProgressParsingAndPriority() throws {
+        func parse(_ json: String) throws -> AgentSession {
+            try XCTUnwrap(AgentSessions.parseSession(try XCTUnwrap(JSON(string: json))))
+        }
+
+        // Valid progress edge cases: 0, 100, 42, rounded finite float
+        let zero = try parse(#"{"agent_id":"claude-code","agent_session_id":"p0","session":1,"state":"working","progress":0}"#)
+        XCTAssertEqual(zero.progress, 0)
+        XCTAssertEqual(zero.displayProgress, 0)
+        XCTAssertFalse(zero.unreadDone)
+        XCTAssertFalse(zero.isUnreadDone)
+
+        let full = try parse(#"{"agent_id":"claude-code","agent_session_id":"p100","session":1,"state":"working","progress":100}"#)
+        XCTAssertEqual(full.progress, 100)
+        XCTAssertEqual(full.displayProgress, 100)
+
+        let mid = try parse(#"{"agent_id":"claude-code","agent_session_id":"p42","session":1,"state":"thinking","progress":42}"#)
+        XCTAssertEqual(mid.progress, 42)
+        XCTAssertEqual(mid.displayProgress, 42)
+
+        let rounded = try parse(#"{"agent_id":"claude-code","agent_session_id":"pf","session":1,"state":"working","progress":42.6}"#)
+        XCTAssertEqual(rounded.progress, 43)
+
+        // Reject JSON booleans (NSNumber bridges true/false unless CFBooleanGetTypeID is checked),
+        // out-of-range numbers, strings, null, NaN/Inf, and non-boolean unread_done
+        for bad in [
+            #"{"agent_id":"a","agent_session_id":"b1","state":"working","progress":true}"#,
+            #"{"agent_id":"a","agent_session_id":"b2","state":"working","progress":false}"#,
+            #"{"agent_id":"a","agent_session_id":"b3","state":"working","progress":-1}"#,
+            #"{"agent_id":"a","agent_session_id":"b4","state":"working","progress":101}"#,
+            #"{"agent_id":"a","agent_session_id":"b5","state":"working","progress":"50"}"#,
+            #"{"agent_id":"a","agent_session_id":"b6","state":"working","progress":null}"#,
+        ] {
+            let parsed = try parse(bad)
+            XCTAssertNil(parsed.progress, bad)
+            XCTAssertNil(parsed.displayProgress, bad)
+        }
+        let nanSession = try XCTUnwrap(AgentSessions.parseSession(JSON([
+            "agent_id": "a", "agent_session_id": "nan", "state": "working", "progress": Double.nan,
+        ])))
+        XCTAssertNil(nanSession.progress)
+        let infSession = try XCTUnwrap(AgentSessions.parseSession(JSON([
+            "agent_id": "a", "agent_session_id": "inf", "state": "working", "progress": Double.infinity,
+        ])))
+        XCTAssertNil(infSession.progress)
+
+        let numUnread = try parse(#"{"agent_id":"a","agent_session_id":"u1","state":"idle","unread_done":1}"#)
+        let strUnread = try parse(#"{"agent_id":"a","agent_session_id":"u2","state":"idle","unread_done":"true"}"#)
+        let trueUnread = try parse(#"{"agent_id":"a","agent_session_id":"u3","state":"idle","unread_done":true}"#)
+        let workingUnread = try parse(#"{"agent_id":"a","agent_session_id":"u4","state":"working","unread_done":true}"#)
+        XCTAssertFalse(numUnread.unreadDone)
+        XCTAssertFalse(strUnread.unreadDone)
+        XCTAssertTrue(trueUnread.unreadDone)
+        XCTAssertTrue(trueUnread.isUnreadDone)
+        XCTAssertTrue(workingUnread.unreadDone)
+        XCTAssertFalse(workingUnread.isUnreadDone)
+
+        // displayProgress returns nil on .idle and .done; replaceAll normalizes stored progress
+        let idleWithProgress = try parse(#"{"agent_id":"a","agent_session_id":"ip","session":2,"state":"idle","progress":50}"#)
+        XCTAssertNil(idleWithProgress.displayProgress)
+        let doneWithProgress = AgentSession(agentId: "a", agentSessionId: "dp", session: 2, state: .done, detail: nil, pending: nil, supportsTranscript: nil, progress: 50)
+        XCTAssertNil(doneWithProgress.displayProgress)
+        let normalizedMap = AgentSessions.replaceAll([idleWithProgress, zero])
+        XCTAssertNil(normalizedMap[idleWithProgress.key]?.progress)
+        XCTAssertEqual(normalizedMap[zero.key]?.progress, 0)
+
+        // applyEvent: omitted unread_done / progress on subsequent WS agent-event MUST clear prior values
+        // while preserving supportsTranscript and cwd
+        let snapshot = AgentSessions.parseSnapshot(Data(#"""
+        {"transcript_enabled":true,"sessions":[
+          {"agent_id":"claude-code","agent_session_id":"s1","session":5,"state":"working","progress":65,"supports_transcript":true,"cwd":"/work/repo"}]}
+        """#.utf8))
+        var map = AgentSessions.replaceAll(snapshot.sessions)
+        XCTAssertEqual(map["claude-code s1"]?.progress, 65)
+        XCTAssertEqual(map["claude-code s1"]?.displayProgress, 65)
+
+        guard case let .agentEvent(workingNoProgress) = ControlJson.parse(Data(#"""
+        {"type":"agent-event","agent_id":"claude-code","agent_session_id":"s1","session":5,"state":"working"}
+        """#.utf8)) else { return XCTFail("expected agent-event") }
+        map = AgentSessions.applyEvent(map, workingNoProgress)
+        XCTAssertNil(map["claude-code s1"]?.progress)
+        XCTAssertNil(map["claude-code s1"]?.displayProgress)
+        XCTAssertEqual(map["claude-code s1"]?.supportsTranscript, true)
+        XCTAssertEqual(map["claude-code s1"]?.cwd, "/work/repo")
+
+        guard case let .agentEvent(unreadFinished) = ControlJson.parse(Data(#"""
+        {"type":"agent-event","agent_id":"claude-code","agent_session_id":"s1","session":5,"state":"idle","unread_done":true,"progress":90,"detail":"Build succeeded"}
+        """#.utf8)) else { return XCTFail("expected agent-event") }
+        map = AgentSessions.applyEvent(map, unreadFinished)
+        XCTAssertEqual(map["claude-code s1"]?.unreadDone, true)
+        XCTAssertEqual(map["claude-code s1"]?.isUnreadDone, true)
+        XCTAssertNil(map["claude-code s1"]?.progress)
+        XCTAssertEqual(map["claude-code s1"]?.supportsTranscript, true)
+        XCTAssertEqual(map["claude-code s1"]?.cwd, "/work/repo")
+
+        guard case let .agentEvent(clearedIdle) = ControlJson.parse(Data(#"""
+        {"type":"agent-event","agent_id":"claude-code","agent_session_id":"s1","session":5,"state":"idle"}
+        """#.utf8)) else { return XCTFail("expected agent-event") }
+        map = AgentSessions.applyEvent(map, clearedIdle)
+        XCTAssertEqual(map["claude-code s1"]?.unreadDone, false)
+        XCTAssertEqual(map["claude-code s1"]?.isUnreadDone, false)
+        XCTAssertNil(map["claude-code s1"]?.progress)
+        XCTAssertEqual(map["claude-code s1"]?.supportsTranscript, true)
+        XCTAssertEqual(map["claude-code s1"]?.cwd, "/work/repo")
+
+        // Priority ranking: waiting > error > working > thinking > idle(unread_done) > idle > done
+        let plainIdle = AgentSession(agentId: "claude-code", agentSessionId: "plain-idle", session: 7, state: .idle, detail: nil, pending: nil, supportsTranscript: true)
+        let unreadIdle = AgentSession(agentId: "codex", agentSessionId: "unread-idle", session: 7, state: .idle, detail: nil, pending: nil, supportsTranscript: true, unreadDone: true)
+        let thinking = AgentSession(agentId: "opencode", agentSessionId: "thinking", session: 7, state: .thinking, detail: nil, pending: nil, supportsTranscript: true)
+        let working = AgentSession(agentId: "pi", agentSessionId: "working", session: 7, state: .working, detail: nil, pending: nil, supportsTranscript: true)
+        let error = AgentSession(agentId: "grok", agentSessionId: "error", session: 7, state: .error, detail: nil, pending: nil, supportsTranscript: true)
+        let waiting = AgentSession(agentId: "agy", agentSessionId: "waiting", session: 7, state: .waiting, detail: nil, pending: "q", supportsTranscript: true)
+        let done = AgentSession(agentId: "x", agentSessionId: "done", session: 7, state: .done, detail: nil, pending: nil, supportsTranscript: true)
+
+        XCTAssertEqual(done.effectivePriority, 0)
+        XCTAssertEqual(plainIdle.effectivePriority, 1)
+        XCTAssertEqual(unreadIdle.effectivePriority, 2)
+        XCTAssertEqual(thinking.effectivePriority, 3)
+        XCTAssertEqual(working.effectivePriority, 4)
+        XCTAssertEqual(error.effectivePriority, 5)
+        XCTAssertEqual(waiting.effectivePriority, 6)
+
+        var ranked = AgentSessions.replaceAll([plainIdle, unreadIdle, thinking, working, error, waiting])
+        for expected in [waiting, error, working, thinking, unreadIdle, plainIdle] {
+            XCTAssertEqual(AgentSessions.forSession(ranked, 7)?.agentSessionId, expected.agentSessionId)
+            XCTAssertEqual(AgentSessions.chatAgentFor(ranked, 7)?.agentSessionId, expected.agentSessionId)
+            var finished = expected
+            finished.state = .done
+            ranked = AgentSessions.applyEvent(ranked, finished)
+        }
+        XCTAssertNil(AgentSessions.forSession(ranked, 7))
+        XCTAssertNil(AgentSessions.chatAgentFor(ranked, 7))
+
+        // Unreadable active agent wins forSession; readable unreadIdle beats readable plainIdle in chatAgentFor
+        let unreadableWorking = AgentSession(agentId: "osc", agentSessionId: "osc7501-7", session: 7, state: .working, detail: nil, pending: nil, supportsTranscript: false)
+        let mixed = AgentSessions.replaceAll([plainIdle, unreadIdle, unreadableWorking])
+        XCTAssertEqual(AgentSessions.forSession(mixed, 7)?.agentSessionId, "osc7501-7")
+        XCTAssertEqual(AgentSessions.chatAgentFor(mixed, 7)?.agentSessionId, "unread-idle")
+
+        #if canImport(UIKit)
+        let savedPref = L.pref
+        defer { L.pref = savedPref }
+        L.pref = .en
+
+        func withDetail(_ detail: String?) -> AgentSession {
+            AgentSession(agentId: "claude-code", agentSessionId: "d", session: 1, state: .working, detail: detail, pending: nil, supportsTranscript: true)
+        }
+        XCTAssertNil(agentDetailText(withDetail(nil)))
+        XCTAssertNil(agentDetailText(withDetail("")))
+        XCTAssertNil(agentDetailText(withDetail("   ")))
+        XCTAssertEqual(agentDetailText(withDetail(" permission_prompt ")), "wants approval")
+        XCTAssertEqual(agentDetailText(withDetail("\tidle_prompt\n")), "idle, waiting on you")
+        XCTAssertEqual(agentDetailText(withDetail("agent_needs_input")), "needs your input")
+        XCTAssertEqual(agentDetailText(withDetail("elicitation_dialog")), "waiting for a choice")
+        XCTAssertEqual(agentDetailText(withDetail(" Bash ")), "Bash")
+
+        XCTAssertEqual(agentLine(unreadIdle), "Done")
+        var unreadWithDetail = unreadIdle
+        unreadWithDetail.detail = " Build succeeded "
+        XCTAssertEqual(agentLine(unreadWithDetail), "Done · Build succeeded")
+
+        let workingZeroWithDetail = AgentSession(agentId: "claude-code", agentSessionId: "z", session: 1, state: .working, detail: " Bash ", pending: nil, supportsTranscript: true, progress: 0)
+        XCTAssertEqual(agentLine(workingZeroWithDetail), "Working 0% · Bash")
+
+        let working65Blank = AgentSession(agentId: "claude-code", agentSessionId: "w", session: 1, state: .working, detail: "   ", pending: nil, supportsTranscript: true, progress: 65)
+        XCTAssertEqual(agentLine(working65Blank), "Working 65%")
+
+        let idleIgnoredProgress = AgentSession(agentId: "claude-code", agentSessionId: "i", session: 1, state: .idle, detail: nil, pending: nil, supportsTranscript: true, progress: 80)
+        XCTAssertEqual(agentLine(idleIgnoredProgress), "Idle")
+
+        let waitingPermission = AgentSession(agentId: "claude-code", agentSessionId: "wp", session: 1, state: .waiting, detail: " permission_prompt ", pending: "q", supportsTranscript: true)
+        XCTAssertEqual(agentLine(waitingPermission), "Waiting for you · wants approval")
+
+        L.pref = .zhCN
+        XCTAssertEqual(agentLine(unreadIdle), "已完成")
+        XCTAssertEqual(agentLine(workingZeroWithDetail), "执行中 0% · Bash")
+        #endif
+    }
+
     func testLaunchersDropMalformedEntries() {
         let list = Launchers.sanitize(Data(#"""
         {"launchers":[{"id":"a","name":"zsh","command":["zsh","-l"]},{"id":"b","name":"bad","command":["x",1]},
