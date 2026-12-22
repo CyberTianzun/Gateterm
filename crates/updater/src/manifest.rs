@@ -251,7 +251,10 @@ mod tests {
         );
         targets.insert(
             LINUX_KEY.to_owned(),
-            sample_artifact(ArchiveFormat::TarGz, "gateterm-desktop-web/gateterm-desktop-web"),
+            sample_artifact(
+                ArchiveFormat::TarGz,
+                "gateterm-desktop-web/gateterm-desktop-web",
+            ),
         );
         Manifest {
             schema_version: 1,
@@ -266,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_schema_semver_urls_size_sha256_binary_path_notes_cap_and_macos_fallback() {
+    fn validates_schema_semver_urls_size_sha256_binary_path_notes_cap_and_unsupported_fallback() {
         // Valid newer version with Windows target
         let update = validate_and_select(
             sample_manifest(),
@@ -283,11 +286,10 @@ mod tests {
             "gateterm-desktop-web.exe"
         );
 
-        // Valid newer version with target_key = None (macOS fallback)
-        let mac_update =
-            validate_and_select(sample_manifest(), AppKind::DesktopWeb, "1.0.3", None)
-                .unwrap()
-                .expect("macOS should still receive update notice");
+        // Valid newer version with target_key = None (unsupported platform fallback)
+        let mac_update = validate_and_select(sample_manifest(), AppKind::DesktopWeb, "1.0.3", None)
+            .unwrap()
+            .expect("unsupported platforms should still receive update notice");
         assert!(!mac_update.can_self_apply);
         assert!(mac_update.artifact.is_none());
 
@@ -439,10 +441,9 @@ mod tests {
         notes.push('中'); // 3-byte char spanning bytes 65535..65538
         notes.push_str(&"🚀".repeat(50));
         m.notes = notes;
-        let capped =
-            validate_and_select(m, AppKind::DesktopWeb, "1.0.3", Some(WIN_KEY))
-                .unwrap()
-                .unwrap();
+        let capped = validate_and_select(m, AppKind::DesktopWeb, "1.0.3", Some(WIN_KEY))
+            .unwrap()
+            .unwrap();
         assert!(capped.notes.len() <= 65_536);
         assert_eq!(capped.notes.len(), 65_535);
         assert!(capped.notes.bytes().all(|b| b == b'a'));
@@ -483,9 +484,29 @@ mod tests {
                 Some("desktop-native-x86_64-unknown-linux-gnu")
             );
         }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            assert!(AppKind::supports_self_apply());
+            assert_eq!(
+                AppKind::DesktopNative.target_key().as_deref(),
+                Some("desktop-native-aarch64-apple-darwin")
+            );
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            assert!(AppKind::supports_self_apply());
+            assert_eq!(
+                AppKind::DesktopNative.target_key().as_deref(),
+                Some("desktop-native-x86_64-apple-darwin")
+            );
+        }
         #[cfg(not(any(
             all(windows, target_arch = "x86_64"),
-            all(target_os = "linux", target_arch = "x86_64")
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(
+                target_os = "macos",
+                any(target_arch = "aarch64", target_arch = "x86_64")
+            )
         )))]
         {
             assert!(!AppKind::supports_self_apply());

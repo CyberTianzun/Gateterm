@@ -3,6 +3,8 @@
 pub mod apply;
 pub mod check;
 pub mod download;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod manifest;
 pub mod state;
 pub mod verify;
@@ -47,7 +49,7 @@ impl AppKind {
     }
 
     /// Manifest target key for this application on the current platform, or `None` when
-    /// in-place self-apply is unsupported (e.g. macOS).
+    /// in-place self-apply is unsupported on this OS/architecture.
     pub fn target_key(self) -> Option<String> {
         current_target_key(self)
     }
@@ -62,7 +64,11 @@ impl AppKind {
 pub fn supports_self_apply() -> bool {
     cfg!(any(
         all(windows, target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "x86_64")
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(
+            target_os = "macos",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
     ))
 }
 
@@ -76,9 +82,21 @@ pub fn current_target_key(app: AppKind) -> Option<String> {
     {
         Some(format!("{}-x86_64-unknown-linux-gnu", app.id()))
     }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some(format!("{}-aarch64-apple-darwin", app.id()))
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Some(format!("{}-x86_64-apple-darwin", app.id()))
+    }
     #[cfg(not(any(
         all(windows, target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "x86_64")
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(
+            target_os = "macos",
+            any(target_arch = "aarch64", target_arch = "x86_64")
+        )
     )))]
     {
         let _ = app;

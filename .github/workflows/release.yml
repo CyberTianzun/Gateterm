@@ -11,6 +11,8 @@ on:
     paths:
       - ".github/workflows/release.yml"
       - "scripts/bundle-macos.sh"
+      - "scripts/setup-macos-signing.sh"
+      - "scripts/macos-entitlements.plist"
       - "scripts/bundle-linux.sh"
       - "scripts/bundle-windows.bat"
     tags: ["release-v[0-9]+.[0-9]+.[0-9]+*"]
@@ -135,9 +137,30 @@ jobs:
           cargo build --release --target ${{ matrix.target }} -p gateterm-desktop-web
           cargo build --release --target ${{ matrix.target }} --manifest-path clients/desktop-native/Cargo.toml -p gateterm-desktop-native
 
+      # Developer ID 签名 + 公证:证书导入临时 keychain,变量经 $GITHUB_ENV 传给 bundle-macos.sh。
+      # 正式 tag 必须签名公证(否则 macOS 自动更新会拒绝安装);手动/分支试跑缺凭据时退回 ad-hoc。
+      - name: Set up macOS signing
+        if: matrix.desktop && runner.os == 'macOS'
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          REQUIRE_SIGNING: ${{ github.ref_type == 'tag' }}
+        run: ./scripts/setup-macos-signing.sh
+
       - name: Bundle desktop (macOS)
         if: matrix.desktop && runner.os == 'macOS'
         run: ./scripts/bundle-macos.sh ${{ matrix.target }}
+
+      - name: Clean up macOS signing
+        if: always() && matrix.desktop && runner.os == 'macOS'
+        run: |
+          if [ -n "${MACOS_SIGN_KEYCHAIN:-}" ]; then
+            security delete-keychain "$MACOS_SIGN_KEYCHAIN" || true
+          fi
+          rm -f -- "${APPLE_API_KEY_PATH:-}"
 
       - name: Bundle desktop (Linux)
         if: matrix.desktop && runner.os == 'Linux'
@@ -160,6 +183,9 @@ jobs:
             if [ "$RUNNER_OS" = "macOS" ]; then
               cp target/bundle/gateterm-desktop-web.dmg "dist/gateterm-desktop-web-${VERSION}-${{ matrix.target }}.dmg"
               cp target/bundle/gateterm-desktop-native.dmg "dist/gateterm-desktop-native-${VERSION}-${{ matrix.target }}.dmg"
+              # 自动更新用:已公证 + staple 的 .app(ditto zip),manifest-tool 会把它写进 update-manifest.json
+              cp target/bundle/gateterm-desktop-web.zip "dist/gateterm-desktop-web-${VERSION}-${{ matrix.target }}.zip"
+              cp target/bundle/gateterm-desktop-native.zip "dist/gateterm-desktop-native-${VERSION}-${{ matrix.target }}.zip"
             else
               cp target/bundle/gateterm-desktop-web-linux.tar.gz "dist/gateterm-desktop-web-${VERSION}-${{ matrix.target }}.tar.gz"
               cp target/bundle/gateterm-desktop-native-linux.tar.gz "dist/gateterm-desktop-native-${VERSION}-${{ matrix.target }}.tar.gz"
