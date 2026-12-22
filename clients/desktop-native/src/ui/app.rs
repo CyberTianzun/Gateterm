@@ -63,7 +63,8 @@ use crate::client::{
     AgentDetailText, AgentNoticeKind, ChatTranscriptState, MAX_AUTO_OLDER_PAGES, OlderPageStep,
     apply_agent_event, apply_chat_window, apply_older_page, best_agent_for_session,
     chat_agent_for_session, classify_agent_detail, display_progress, has_user_prompt,
-    is_unread_done, replace_all_agents, should_apply_agent_snapshot,
+    is_unread_done, next_agent_refresh_backoff_ms, replace_all_agents,
+    should_apply_agent_snapshot,
 };
 use crate::config::{DesktopClientConfig, LOCAL_SERVER_ID, ServerProfile, parse_access_url};
 use crate::gpui_tokio::Tokio;
@@ -103,8 +104,10 @@ pub struct ServerConnection {
     pub launchers: Vec<LauncherItem>,
     pub agent_sessions: HashMap<String, AgentSessionInfo>,
     pub agent_revision: u64,
+    pub agent_refresh_epoch: u64,
     pub agent_refresh_in_flight: bool,
     pub agent_refresh_again: bool,
+    pub agent_refresh_mismatch_retries: u8,
     pub transcript_enabled: bool,
     pub pending_requests: Vec<PendingRequestInfo>,
     pub chat_states: HashMap<u64, ChatTranscriptState>,
@@ -126,8 +129,10 @@ impl ServerConnection {
             launchers: Vec::new(),
             agent_sessions: HashMap::new(),
             agent_revision: 0,
+            agent_refresh_epoch: 0,
             agent_refresh_in_flight: false,
             agent_refresh_again: false,
+            agent_refresh_mismatch_retries: 0,
             transcript_enabled: true,
             pending_requests: Vec::new(),
             chat_states: HashMap::new(),
@@ -1513,6 +1518,10 @@ impl GatetermWorkbench {
                     conn.win32_input_mode = win32_input_mode;
                     conn.cloud_server_id = cloud_server_id;
                     conn.agent_revision = conn.agent_revision.wrapping_add(1);
+                    conn.agent_refresh_epoch = conn.agent_refresh_epoch.wrapping_add(1);
+                    conn.agent_refresh_in_flight = false;
+                    conn.agent_refresh_again = false;
+                    conn.agent_refresh_mismatch_retries = 0;
                 }
                 if self.open_path_modal.open && self.open_path_modal.server_id == server_id {
                     self.open_path_modal.server_os = os.clone();
@@ -1766,11 +1775,11 @@ impl GatetermWorkbench {
     }
 
     pub fn refresh_server_aux_data(&mut self, server_id: &str, cx: &mut Context<Self>) {
-        let Some((http, expected_rev)) = self
-            .servers
-            .get(server_id)
-            .and_then(|s| s.http.clone().map(|h| (h, s.agent_revision)))
-        else {
+        let Some((http, expected_rev, expected_epoch)) = self.servers.get(server_id).and_then(|s| {
+            s.http
+                .clone()
+                .map(|h| (h, s.agent_revision, s.agent_refresh_epoch))
+        }) else {
             return;
         };
         let srv_id = server_id.to_string();
@@ -1788,14 +1797,17 @@ impl GatetermWorkbench {
                     if let Some(conn) = this.servers.get_mut(&srv_id) {
                         conn.launchers = launchers;
                         if let Some(agents_resp) = agents_opt {
-                            if should_apply_agent_snapshot(expected_rev, conn.agent_revision) {
-                                conn.transcript_enabled = agents_resp.transcript_enabled;
-                                replace_all_agents(
-                                    &mut conn.agent_sessions,
-                                    agents_resp.sessions,
-                                );
-                            } else {
-                                refetch_agents = true;
+                            if conn.agent_refresh_epoch == expected_epoch {
+                                if should_apply_agent_snapshot(expected_rev, conn.agent_revision) {
+                                    conn.transcript_enabled = agents_resp.transcript_enabled;
+                                    replace_all_agents(
+                                        &mut conn.agent_sessions,
+                                        agents_resp.sessions,
+                                    );
+                                    conn.agent_refresh_mismatch_retries = 0;
+                                } else {
+                                    refetch_agents = true;
+                                }
                             }
                         }
                         conn.pending_requests = pending;
@@ -1814,24 +1826,64 @@ impl GatetermWorkbench {
         let Some(conn) = self.servers.get_mut(server_id) else {
             return;
         };
+        conn.agent_refresh_mismatch_retries = 0;
         if conn.agent_refresh_in_flight {
             conn.agent_refresh_again = true;
             return;
         }
+        self.spawn_agent_sessions_refresh(server_id, None, cx);
+    }
+
+    fn spawn_agent_sessions_refresh(
+        &mut self,
+        server_id: &str,
+        delay_ms: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(conn) = self.servers.get_mut(server_id) else {
+            return;
+        };
         let Some(http) = conn.http.clone() else {
+            conn.agent_refresh_in_flight = false;
             return;
         };
         conn.agent_refresh_in_flight = true;
         conn.agent_refresh_again = false;
-        let expected_rev = conn.agent_revision;
+        let epoch = conn.agent_refresh_epoch;
         let srv_id = server_id.to_string();
+
+        if let Some(ms) = delay_ms {
+            let timer = Tokio::spawn(cx, async move {
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            });
+            cx.spawn(async move |this, cx| {
+                let _ = timer.await;
+                let _ = this.update(cx, |this, cx| {
+                    let Some(conn) = this.servers.get(&srv_id) else {
+                        return;
+                    };
+                    if conn.agent_refresh_epoch != epoch {
+                        return;
+                    }
+                    this.spawn_agent_sessions_refresh(&srv_id, None, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let expected_rev = conn.agent_revision;
         let task = Tokio::spawn_result(cx, async move { http.fetch_agent_sessions().await });
 
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
-                let mut refetch = false;
+                let mut applied = false;
+                let mut next_delay: Option<Option<u64>> = None;
                 if let Some(conn) = this.servers.get_mut(&srv_id) {
+                    if conn.agent_refresh_epoch != epoch {
+                        return;
+                    }
                     conn.agent_refresh_in_flight = false;
                     let queued = std::mem::take(&mut conn.agent_refresh_again);
                     match result {
@@ -1842,19 +1894,31 @@ impl GatetermWorkbench {
                                     &mut conn.agent_sessions,
                                     agents_resp.sessions,
                                 );
-                                refetch = queued;
-                            } else {
-                                refetch = true;
+                                conn.agent_refresh_mismatch_retries = 0;
+                                applied = true;
+                                if queued {
+                                    next_delay = Some(None);
+                                }
+                            } else if let Some(backoff_ms) =
+                                next_agent_refresh_backoff_ms(conn.agent_refresh_mismatch_retries)
+                            {
+                                conn.agent_refresh_mismatch_retries =
+                                    conn.agent_refresh_mismatch_retries.saturating_add(1);
+                                next_delay = Some(Some(backoff_ms));
                             }
                         }
                         Err(_) => {
-                            refetch = queued;
+                            if queued {
+                                next_delay = Some(None);
+                            }
                         }
                     }
                 }
-                cx.notify();
-                if refetch {
-                    this.refresh_agent_sessions(&srv_id, cx);
+                if applied {
+                    cx.notify();
+                }
+                if let Some(delay) = next_delay {
+                    this.spawn_agent_sessions_refresh(&srv_id, delay, cx);
                 }
             });
         })

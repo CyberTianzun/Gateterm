@@ -254,6 +254,17 @@ pub fn should_apply_agent_snapshot(expected_rev: u64, current_rev: u64) -> bool 
     expected_rev == current_rev
 }
 
+pub const MAX_AGENT_SNAPSHOT_MISMATCH_RETRIES: u8 = 4;
+
+/// Exponential backoff delay (ms) before retrying an agent snapshot fetch whose
+/// `agent_revision` changed mid-flight: 250 -> 500 -> 1000 -> 2000 -> None.
+pub fn next_agent_refresh_backoff_ms(mismatch_retries: u8) -> Option<u64> {
+    if mismatch_retries >= MAX_AGENT_SNAPSHOT_MISMATCH_RETRIES {
+        return None;
+    }
+    Some(250u64 << mismatch_retries)
+}
+
 pub fn apply_agent_event(map: &mut AgentMap, ev: AgentSessionInfo) {
     let key = ev.key();
     if ev.state == AgentState::Done {
@@ -680,6 +691,19 @@ mod tests {
         assert!(should_apply_agent_snapshot(5, 5));
         assert!(!should_apply_agent_snapshot(5, 6));
         assert!(!should_apply_agent_snapshot(6, 5));
+    }
+
+    #[test]
+    fn next_agent_refresh_backoff_caps_and_doubles_exponentially() {
+        assert_eq!(next_agent_refresh_backoff_ms(0), Some(250));
+        assert_eq!(next_agent_refresh_backoff_ms(1), Some(500));
+        assert_eq!(next_agent_refresh_backoff_ms(2), Some(1000));
+        assert_eq!(next_agent_refresh_backoff_ms(3), Some(2000));
+        assert_eq!(
+            next_agent_refresh_backoff_ms(MAX_AGENT_SNAPSHOT_MISMATCH_RETRIES),
+            None
+        );
+        assert_eq!(next_agent_refresh_backoff_ms(u8::MAX), None);
     }
 
     #[test]
