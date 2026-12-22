@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Instant;
 
 use gateterm_client_core::manual_path::join_soft_wrapped_path_input;
 use gateterm_client_core::markdown::parse_file_link_target;
@@ -64,7 +65,7 @@ use crate::client::{
     apply_agent_event, apply_chat_window, apply_older_page, best_agent_for_session,
     chat_agent_for_session, classify_agent_detail, display_progress, has_user_prompt,
     is_unread_done, next_agent_refresh_backoff_ms, replace_all_agents,
-    should_apply_agent_snapshot,
+    should_apply_agent_snapshot, should_refresh_agents_on_event,
 };
 use crate::config::{DesktopClientConfig, LOCAL_SERVER_ID, ServerProfile, parse_access_url};
 use crate::gpui_tokio::Tokio;
@@ -103,11 +104,13 @@ pub struct ServerConnection {
     pub sessions: Vec<SessionInfo>,
     pub launchers: Vec<LauncherItem>,
     pub agent_sessions: HashMap<String, AgentSessionInfo>,
+    pub unhydrated_agent_keys: HashSet<String>,
     pub agent_revision: u64,
     pub agent_refresh_epoch: u64,
     pub agent_refresh_in_flight: bool,
     pub agent_refresh_again: bool,
     pub agent_refresh_mismatch_retries: u8,
+    pub agent_refresh_last_exhausted_at: Option<Instant>,
     pub transcript_enabled: bool,
     pub pending_requests: Vec<PendingRequestInfo>,
     pub chat_states: HashMap<u64, ChatTranscriptState>,
@@ -128,11 +131,13 @@ impl ServerConnection {
             sessions: Vec::new(),
             launchers: Vec::new(),
             agent_sessions: HashMap::new(),
+            unhydrated_agent_keys: HashSet::new(),
             agent_revision: 0,
             agent_refresh_epoch: 0,
             agent_refresh_in_flight: false,
             agent_refresh_again: false,
             agent_refresh_mismatch_retries: 0,
+            agent_refresh_last_exhausted_at: None,
             transcript_enabled: true,
             pending_requests: Vec::new(),
             chat_states: HashMap::new(),
@@ -145,6 +150,15 @@ impl ServerConnection {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(WsCommand::Control(msg));
         }
+    }
+
+    pub fn reset_agent_refresh_state(&mut self) {
+        self.agent_refresh_epoch = self.agent_refresh_epoch.wrapping_add(1);
+        self.agent_refresh_in_flight = false;
+        self.agent_refresh_again = false;
+        self.agent_refresh_mismatch_retries = 0;
+        self.agent_refresh_last_exhausted_at = None;
+        self.unhydrated_agent_keys.clear();
     }
 }
 
@@ -1459,6 +1473,7 @@ impl GatetermWorkbench {
             }
             conn._worker_task = None;
             conn.state = WsConnectionState::Disconnected;
+            conn.reset_agent_refresh_state();
             cx.notify();
         }
     }
@@ -1498,12 +1513,14 @@ impl GatetermWorkbench {
             WsEvent::Disconnected => {
                 if let Some(conn) = self.servers.get_mut(&server_id) {
                     conn.state = WsConnectionState::Disconnected;
+                    conn.reset_agent_refresh_state();
                 }
                 cx.notify();
             }
             WsEvent::FatalAuthError(err) => {
                 if let Some(conn) = self.servers.get_mut(&server_id) {
                     conn.state = WsConnectionState::Error(err);
+                    conn.reset_agent_refresh_state();
                 }
                 cx.notify();
             }
@@ -1518,10 +1535,7 @@ impl GatetermWorkbench {
                     conn.win32_input_mode = win32_input_mode;
                     conn.cloud_server_id = cloud_server_id;
                     conn.agent_revision = conn.agent_revision.wrapping_add(1);
-                    conn.agent_refresh_epoch = conn.agent_refresh_epoch.wrapping_add(1);
-                    conn.agent_refresh_in_flight = false;
-                    conn.agent_refresh_again = false;
-                    conn.agent_refresh_mismatch_retries = 0;
+                    conn.reset_agent_refresh_state();
                 }
                 if self.open_path_modal.open && self.open_path_modal.server_id == server_id {
                     self.open_path_modal.server_os = os.clone();
@@ -1725,7 +1739,7 @@ impl GatetermWorkbench {
                 unread_done,
                 progress,
             } => {
-                let mut need_pending_refresh = pending.is_some();
+                let mut need_pending_refresh = pending.as_deref().is_some_and(|p| !p.is_empty());
                 let mut need_agent_refresh = false;
                 if let Some(conn) = self.servers.get_mut(&server_id) {
                     conn.agent_revision = conn.agent_revision.wrapping_add(1);
@@ -1741,10 +1755,26 @@ impl GatetermWorkbench {
                         unread_done,
                         progress,
                     };
-                    let is_new_key = !conn.agent_sessions.contains_key(&ev.key());
+                    let key = ev.key();
+                    let is_new_key = !conn.agent_sessions.contains_key(&key);
                     apply_agent_event(&mut conn.agent_sessions, ev);
-                    if state != AgentState::Done && is_new_key {
-                        need_agent_refresh = true;
+                    if state == AgentState::Done {
+                        conn.unhydrated_agent_keys.remove(&key);
+                    } else {
+                        if is_new_key {
+                            conn.unhydrated_agent_keys.insert(key);
+                        }
+                        let elapsed_ms = conn
+                            .agent_refresh_last_exhausted_at
+                            .map(|t| t.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                        if should_refresh_agents_on_event(
+                            is_new_key,
+                            !conn.unhydrated_agent_keys.is_empty(),
+                            conn.agent_refresh_in_flight,
+                            elapsed_ms,
+                        ) {
+                            need_agent_refresh = true;
+                        }
                     }
                     if state != AgentState::Waiting {
                         need_pending_refresh = true;
@@ -1804,7 +1834,9 @@ impl GatetermWorkbench {
                                         &mut conn.agent_sessions,
                                         agents_resp.sessions,
                                     );
+                                    conn.unhydrated_agent_keys.clear();
                                     conn.agent_refresh_mismatch_retries = 0;
+                                    conn.agent_refresh_last_exhausted_at = None;
                                 } else {
                                     refetch_agents = true;
                                 }
@@ -1827,6 +1859,7 @@ impl GatetermWorkbench {
             return;
         };
         conn.agent_refresh_mismatch_retries = 0;
+        conn.agent_refresh_last_exhausted_at = None;
         if conn.agent_refresh_in_flight {
             conn.agent_refresh_again = true;
             return;
@@ -1894,7 +1927,9 @@ impl GatetermWorkbench {
                                     &mut conn.agent_sessions,
                                     agents_resp.sessions,
                                 );
+                                conn.unhydrated_agent_keys.clear();
                                 conn.agent_refresh_mismatch_retries = 0;
+                                conn.agent_refresh_last_exhausted_at = None;
                                 applied = true;
                                 if queued {
                                     next_delay = Some(None);
@@ -1905,11 +1940,15 @@ impl GatetermWorkbench {
                                 conn.agent_refresh_mismatch_retries =
                                     conn.agent_refresh_mismatch_retries.saturating_add(1);
                                 next_delay = Some(Some(backoff_ms));
+                            } else {
+                                conn.agent_refresh_last_exhausted_at = Some(Instant::now());
                             }
                         }
                         Err(_) => {
                             if queued {
                                 next_delay = Some(None);
+                            } else {
+                                conn.agent_refresh_last_exhausted_at = Some(Instant::now());
                             }
                         }
                     }
@@ -4793,7 +4832,7 @@ impl GatetermWorkbench {
                     } else {
                         match ag.state {
                             AgentState::Waiting => (
-                                if ag.pending.is_some() {
+                                if ag.pending.as_deref().is_some_and(|p| !p.is_empty()) {
                                     locale.t("等待确认", "Waiting")
                                 } else {
                                     locale.t("在终端等待", "Waiting in terminal")
@@ -4840,6 +4879,7 @@ impl GatetermWorkbench {
                     };
                     let pill = h_flex()
                         .flex_shrink_0()
+                        .whitespace_nowrap()
                         .items_center()
                         .gap_1()
                         .px_1p5()

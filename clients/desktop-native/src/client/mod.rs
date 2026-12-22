@@ -256,6 +256,11 @@ pub fn should_apply_agent_snapshot(expected_rev: u64, current_rev: u64) -> bool 
 
 pub const MAX_AGENT_SNAPSHOT_MISMATCH_RETRIES: u8 = 4;
 
+/// Cooldown (ms) before a subsequent WS `AgentEvent` for already-known
+/// unhydrated agent keys re-triggers a snapshot refresh after a transient HTTP
+/// error or exhausted mismatch retries.
+pub const AGENT_REFRESH_RETRY_COOLDOWN_MS: u64 = 5_000;
+
 /// Exponential backoff delay (ms) before retrying an agent snapshot fetch whose
 /// `agent_revision` changed mid-flight: 250 -> 500 -> 1000 -> 2000 -> None.
 pub fn next_agent_refresh_backoff_ms(mismatch_retries: u8) -> Option<u64> {
@@ -263,6 +268,35 @@ pub fn next_agent_refresh_backoff_ms(mismatch_retries: u8) -> Option<u64> {
         return None;
     }
     Some(250u64 << mismatch_retries)
+}
+
+/// Decides whether an incoming non-`Done` WS `AgentEvent` should trigger an
+/// HTTP `GET /api/agents/sessions` snapshot refresh to hydrate metadata
+/// (`supports_transcript`, `cwd`).
+///
+/// - A brand-new unseen agent key always triggers immediately (bypassing any
+///   prior failure/exhaustion cooldown, or coalescing via `agent_refresh_again`
+///   if a refresh is already in flight).
+/// - If any previously seen key is still unhydrated (due to a transient HTTP
+///   error or exhausted revision-mismatch retries) and no refresh is currently
+///   in flight, a subsequent non-`Done` event re-triggers once the cooldown has
+///   elapsed (or immediately when no failure cooldown is active).
+pub fn should_refresh_agents_on_event(
+    is_new_key: bool,
+    has_unhydrated_keys: bool,
+    refresh_in_flight: bool,
+    elapsed_since_last_failure_ms: Option<u64>,
+) -> bool {
+    if is_new_key {
+        return true;
+    }
+    if !has_unhydrated_keys || refresh_in_flight {
+        return false;
+    }
+    match elapsed_since_last_failure_ms {
+        None => true,
+        Some(elapsed_ms) => elapsed_ms >= AGENT_REFRESH_RETRY_COOLDOWN_MS,
+    }
 }
 
 pub fn apply_agent_event(map: &mut AgentMap, ev: AgentSessionInfo) {
@@ -704,6 +738,61 @@ mod tests {
             None
         );
         assert_eq!(next_agent_refresh_backoff_ms(u8::MAX), None);
+    }
+
+    #[test]
+    fn should_refresh_agents_on_event_retries_unhydrated_keys_with_cooldown() {
+        // Brand-new unseen key always triggers immediately (even during cooldown or in-flight)
+        assert!(should_refresh_agents_on_event(true, true, false, None));
+        assert!(should_refresh_agents_on_event(true, true, true, Some(0)));
+        assert!(should_refresh_agents_on_event(
+            true,
+            true,
+            false,
+            Some(AGENT_REFRESH_RETRY_COOLDOWN_MS - 1)
+        ));
+
+        // Fully hydrated sessions never trigger extra refreshes
+        assert!(!should_refresh_agents_on_event(false, false, false, None));
+        assert!(!should_refresh_agents_on_event(
+            false,
+            false,
+            false,
+            Some(AGENT_REFRESH_RETRY_COOLDOWN_MS + 1000)
+        ));
+
+        // Unhydrated keys do not re-trigger while a refresh is already in flight
+        assert!(!should_refresh_agents_on_event(false, true, true, None));
+        assert!(!should_refresh_agents_on_event(
+            false,
+            true,
+            true,
+            Some(AGENT_REFRESH_RETRY_COOLDOWN_MS + 1000)
+        ));
+
+        // Unhydrated keys respect cooldown right after transient error / exhausted retries
+        assert!(!should_refresh_agents_on_event(false, true, false, Some(0)));
+        assert!(!should_refresh_agents_on_event(
+            false,
+            true,
+            false,
+            Some(AGENT_REFRESH_RETRY_COOLDOWN_MS - 1)
+        ));
+
+        // Unhydrated keys re-trigger once cooldown elapses or when no failure timestamp is set
+        assert!(should_refresh_agents_on_event(
+            false,
+            true,
+            false,
+            Some(AGENT_REFRESH_RETRY_COOLDOWN_MS)
+        ));
+        assert!(should_refresh_agents_on_event(
+            false,
+            true,
+            false,
+            Some(AGENT_REFRESH_RETRY_COOLDOWN_MS + 500)
+        ));
+        assert!(should_refresh_agents_on_event(false, true, false, None));
     }
 
     #[test]

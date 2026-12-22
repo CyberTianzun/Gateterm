@@ -275,9 +275,31 @@ test("applyEvent clears omitted unread_done and progress while preserving suppor
   assert.equal(first.cwd, "/repo/octoterm");
   assert.equal(first.title, "Implement Phase 2");
 
-  // Subsequent WS agent-event omits unread_done, progress, supports_transcript, cwd, title
+  // Subsequent WS agent-event omits detail, pending, unread_done, progress, supports_transcript, cwd, title
+  applyEvent(m, ev({ state: "waiting", detail: "Bash", pending: "p-1" }));
+  assert.equal(m.get(keyOf(ev())).detail, "Bash");
+  assert.equal(m.get(keyOf(ev())).pending, "p-1");
+
+  applyEvent(m, {
+    agent_id: "claude-code",
+    agent_session_id: "s1",
+    session: 1,
+    state: "working",
+  });
+  const afterOmitted = m.get(keyOf(ev()));
+  assert.equal(afterOmitted.detail, null);
+  assert.equal(afterOmitted.pending, null);
+  assert.equal(afterOmitted.unread_done, false);
+  assert.equal(afterOmitted.progress, null);
+  assert.equal(afterOmitted.supports_transcript, true);
+  assert.equal(afterOmitted.cwd, "/repo/octoterm");
+  assert.equal(afterOmitted.title, "Implement Phase 2");
+
+  // Subsequent WS agent-event with explicit detail clears unread_done and progress
   applyEvent(m, ev({ state: "working", detail: "Linking" }));
   const afterWorking = m.get(keyOf(ev()));
+  assert.equal(afterWorking.detail, "Linking");
+  assert.equal(afterWorking.pending, null);
   assert.equal(afterWorking.unread_done, false);
   assert.equal(afterWorking.progress, null);
   assert.equal(afterWorking.supports_transcript, true);

@@ -852,6 +852,7 @@ body[data-sidebar-position="bottom"] #update-status {
   display: inline-flex;
   align-items: center;
   flex: none;
+  white-space: nowrap;
   padding: 1px 6px;
   border-radius: 4px;
   font-size: 11px;

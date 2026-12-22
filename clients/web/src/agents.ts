@@ -75,10 +75,12 @@ export function applyEvent(map: AgentMap, ev: AgentSession): AgentMap {
   }
   const prev = map.get(key);
   // agent-event 不携带 supports_transcript/title/cwd(保留 HTTP 快照值);
-  // 但 unread_done 与 progress 在省略时代表 false / null,绝不能沿用旧值。
+  // 但 detail/pending/unread_done/progress 在省略时代表 null / false,绝不能沿用旧值。
   const next: AgentSession = {
     ...prev,
     ...ev,
+    detail: ev.detail ?? null,
+    pending: ev.pending ?? null,
     unread_done: ev.unread_done === true,
     progress: ev.state === "idle" ? null : normalizeProgress(ev.progress),
   };
@@ -101,6 +103,8 @@ export function replaceAll(map: AgentMap, list: AgentSession[]): AgentMap {
     if (s.state === "done") continue;
     map.set(keyOf(s), {
       ...s,
+      detail: s.detail ?? null,
+      pending: s.pending ?? null,
       unread_done: s.unread_done === true,
       progress: s.state === "idle" ? null : normalizeProgress(s.progress),
     });
