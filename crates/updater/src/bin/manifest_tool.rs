@@ -63,6 +63,40 @@ const DESKTOP_TARGETS: &[DesktopTargetSpec] = &[
         format: ArchiveFormat::TarGz,
         binary_path: "gateterm-desktop-native/gateterm-desktop-native",
     },
+    // macOS replaces the whole notarized `.app` bundle; `binary_path` names the bundle
+    // directory at the root of the `ditto -c -k --keepParent` zip.
+    DesktopTargetSpec {
+        target_key: "desktop-web-aarch64-apple-darwin",
+        app_prefix: "gateterm-desktop-web",
+        arch_suffix: "aarch64-apple-darwin",
+        ext: "zip",
+        format: ArchiveFormat::Zip,
+        binary_path: "Gateterm Desktop Web.app",
+    },
+    DesktopTargetSpec {
+        target_key: "desktop-native-aarch64-apple-darwin",
+        app_prefix: "gateterm-desktop-native",
+        arch_suffix: "aarch64-apple-darwin",
+        ext: "zip",
+        format: ArchiveFormat::Zip,
+        binary_path: "Gateterm.app",
+    },
+    DesktopTargetSpec {
+        target_key: "desktop-web-x86_64-apple-darwin",
+        app_prefix: "gateterm-desktop-web",
+        arch_suffix: "x86_64-apple-darwin",
+        ext: "zip",
+        format: ArchiveFormat::Zip,
+        binary_path: "Gateterm Desktop Web.app",
+    },
+    DesktopTargetSpec {
+        target_key: "desktop-native-x86_64-apple-darwin",
+        app_prefix: "gateterm-desktop-native",
+        arch_suffix: "x86_64-apple-darwin",
+        ext: "zip",
+        format: ArchiveFormat::Zip,
+        binary_path: "Gateterm.app",
+    },
 ];
 
 #[derive(Debug, Parser)]
@@ -79,7 +113,7 @@ struct Cli {
 enum Commands {
     /// Generate a fresh Ed25519 keypair for CI secrets and compile-time embedding.
     GenerateKey,
-    /// Scan dist/ for Windows/Linux desktop archives, emit update-manifest.json, and sign it.
+    /// Scan dist/ for Windows/Linux/macOS desktop archives, emit update-manifest.json, and sign it.
     BuildAndSign {
         #[arg(long)]
         dist: PathBuf,

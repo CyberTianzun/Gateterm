@@ -40,10 +40,8 @@ fn parse_generated_keys(stdout: &str) -> (String, String) {
     )
 }
 
-fn expected_archive_specs(
-    version: &str,
-) -> [(&'static str, String, ArchiveFormat, &'static str); 4] {
-    [
+fn expected_archive_specs(version: &str) -> Vec<(&'static str, String, ArchiveFormat, &'static str)> {
+    vec![
         (
             "desktop-web-x86_64-pc-windows-msvc",
             format!("gateterm-desktop-web-v{version}-x86_64-pc-windows-msvc.zip"),
@@ -68,13 +66,37 @@ fn expected_archive_specs(
             ArchiveFormat::TarGz,
             "gateterm-desktop-native/gateterm-desktop-native",
         ),
+        (
+            "desktop-web-aarch64-apple-darwin",
+            format!("gateterm-desktop-web-v{version}-aarch64-apple-darwin.zip"),
+            ArchiveFormat::Zip,
+            "Gateterm Desktop Web.app",
+        ),
+        (
+            "desktop-native-aarch64-apple-darwin",
+            format!("gateterm-desktop-native-v{version}-aarch64-apple-darwin.zip"),
+            ArchiveFormat::Zip,
+            "Gateterm.app",
+        ),
+        (
+            "desktop-web-x86_64-apple-darwin",
+            format!("gateterm-desktop-web-v{version}-x86_64-apple-darwin.zip"),
+            ArchiveFormat::Zip,
+            "Gateterm Desktop Web.app",
+        ),
+        (
+            "desktop-native-x86_64-apple-darwin",
+            format!("gateterm-desktop-native-v{version}-x86_64-apple-darwin.zip"),
+            ArchiveFormat::Zip,
+            "Gateterm.app",
+        ),
     ]
 }
 
-fn write_four_archives(dist_dir: &Path, version: &str) -> Vec<(String, Vec<u8>)> {
+fn write_desktop_archives(dist_dir: &Path, version: &str) -> Vec<(String, Vec<u8>)> {
     fs::create_dir_all(dist_dir).unwrap();
     let specs = expected_archive_specs(version);
-    let mut created = Vec::with_capacity(4);
+    let mut created = Vec::with_capacity(specs.len());
     for (idx, (_, filename, _, _)) in specs.iter().enumerate() {
         let content = format!("archive-payload-{idx}-{filename}-data").into_bytes();
         fs::write(dist_dir.join(filename), &content).unwrap();
@@ -101,7 +123,7 @@ fn assert_valid_utc_rfc3339(pub_date: &str) {
 }
 
 #[test]
-fn manifest_tool_generates_keys_builds_signs_and_verifies_four_desktop_targets() {
+fn manifest_tool_generates_keys_builds_signs_and_verifies_all_desktop_targets() {
     let bin = manifest_tool_bin();
     let tmp = tempfile::tempdir().unwrap();
     let dist_dir = tmp.path().join("dist");
@@ -120,8 +142,8 @@ fn manifest_tool_generates_keys_builds_signs_and_verifies_four_desktop_targets()
     assert!(!priv_b64.is_empty());
     assert!(!pub_b64.is_empty());
 
-    // 2. Create temp dist/ with all 4 Windows/Linux desktop-web & desktop-native archives + notes.md
-    let archives = write_four_archives(&dist_dir, "1.0.4");
+    // 2. Create temp dist/ with all Windows/Linux/macOS desktop-web & desktop-native archives + notes.md
+    let archives = write_desktop_archives(&dist_dir, "1.0.4");
     let notes_content = "## What's Changed\n- Sparkle self-update\n- 性能优化\n";
     fs::write(&notes_path, notes_content).unwrap();
 
@@ -259,10 +281,10 @@ fn manifest_tool_generates_keys_builds_signs_and_verifies_four_desktop_targets()
         "verify must fail with wrong public key"
     );
 
-    // 8. Missing one of the 4 archives -> build-and-sign exits non-zero
+    // 8. Missing any one of the archives -> build-and-sign exits non-zero
     for (_, missing_name, _, _) in specs {
         let missing_dir = tmp.path().join(format!("dist-missing-{missing_name}"));
-        write_four_archives(&missing_dir, "1.0.4");
+        write_desktop_archives(&missing_dir, "1.0.4");
         fs::remove_file(missing_dir.join(&missing_name)).unwrap();
         let out_m = tmp.path().join("m.json");
         let out_s = tmp.path().join("m.json.sig");
@@ -302,7 +324,7 @@ fn build_and_sign_and_verify_reject_missing_key_prerelease_and_invalid_schema() 
     let dist_dir = tmp.path().join("dist");
     let notes_path = tmp.path().join("notes.md");
     fs::write(&notes_path, "Release notes").unwrap();
-    write_four_archives(&dist_dir, "1.0.4");
+    write_desktop_archives(&dist_dir, "1.0.4");
 
     let (priv_b64, pub_b64) = generate_keypair();
     let out_m = tmp.path().join("out.json");
@@ -358,7 +380,7 @@ fn build_and_sign_and_verify_reject_missing_key_prerelease_and_invalid_schema() 
 
     // Prerelease version in build-and-sign -> fail
     let prerelease_dist = tmp.path().join("dist-rc");
-    write_four_archives(&prerelease_dist, "1.0.4-rc.1");
+    write_desktop_archives(&prerelease_dist, "1.0.4-rc.1");
     let prerelease_build = Command::new(&bin)
         .args([
             "build-and-sign",
@@ -496,7 +518,7 @@ fn build_and_sign_truncates_oversized_notes_on_utf8_boundary_and_enforces_256kib
     let bin = manifest_tool_bin();
     let tmp = tempfile::tempdir().unwrap();
     let dist_dir = tmp.path().join("dist");
-    write_four_archives(&dist_dir, "1.0.4");
+    write_desktop_archives(&dist_dir, "1.0.4");
     let (priv_b64, pub_b64) = generate_keypair();
 
     // 1. > 64 KiB notes spanning a multi-byte UTF-8 boundary is truncated cleanly to <= 65536 bytes.

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Hardened Runtime 例外项(公证要求开启 Hardened Runtime)。
+  Gateterm 宿主 PTY 里的 shell / agent:macOS 的 TCC 把子进程的麦克风、摄像头、
+  AppleEvents 访问记在"负责进程"(也就是 Gateterm)头上。开启 Hardened Runtime 后
+  没有对应 entitlement 会被直接拒绝,这里保持和 ad-hoc 签名时代一样的能力。
+  对应的用途说明写在 bundle-macos.sh 生成的 Info.plist 里。
+-->
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.device.audio-input</key>
+    <true/>
+    <key>com.apple.security.device.camera</key>
+    <true/>
+    <key>com.apple.security.automation.apple-events</key>
+    <true/>
+</dict>
+</plist>

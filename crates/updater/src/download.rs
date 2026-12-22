@@ -34,6 +34,9 @@ pub struct DownloadProgress {
 }
 
 /// Verified, extracted update artifact staged in a temporary cache directory.
+///
+/// `binary_path` is the staged executable on Windows/Linux and the staged `.app` bundle
+/// directory on macOS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StagedUpdate {
     pub staging_dir: PathBuf,
@@ -98,7 +101,22 @@ pub fn updates_cache_dir() -> anyhow::Result<PathBuf> {
 
 /// Resolves symlinks on `target_exe` via `std::fs::canonicalize` and verifies its parent
 /// directory is writable by creating and deleting a unique probe file.
+///
+/// On macOS the whole `.app` bundle is replaced, so this instead checks that `target_exe` lives
+/// in a non-translocated bundle whose parent directory is writable.
 pub fn preflight_writable(target_exe: &Path) -> Result<PathBuf, DownloadError> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::preflight_bundle_writable(target_exe)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        preflight_parent_writable(target_exe)
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn preflight_parent_writable(target_exe: &Path) -> Result<PathBuf, DownloadError> {
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
     let canonical =
@@ -239,6 +257,56 @@ pub async fn download_and_stage(
 
     if *cancel.borrow() {
         return Err(DownloadError::Cancelled);
+    }
+
+    #[cfg(target_os = "macos")]
+    if crate::macos::is_app_bundle_name(&artifact.binary_path) {
+        if artifact.format != ArchiveFormat::Zip {
+            return Err(DownloadError::Other(anyhow::anyhow!(
+                "macOS app bundle updates must use a zip archive"
+            )));
+        }
+        let archive_for_extract = archive_path.clone();
+        let bundle_dir = staging_dir.join("bundle");
+        let app_name = artifact.binary_path.clone();
+        let staged_bundle = tokio::task::spawn_blocking(move || {
+            crate::macos::extract_app_bundle(
+                &archive_for_extract,
+                &app_name,
+                &bundle_dir,
+                MAX_BINARY_BYTES,
+            )
+        })
+        .await
+        .context("bundle extraction task panicked")??;
+
+        // Verify the Developer ID signature against the running app now, before the caller
+        // starts shutting anything down; `spawn_apply_helper` checks again right before use.
+        let verify_bundle = staged_bundle.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let exe = std::fs::canonicalize(
+                std::env::current_exe().context("cannot locate current executable")?,
+            )
+            .context("cannot resolve current executable")?;
+            let current = crate::macos::bundle_root_for_exe(&exe)
+                .context("the running app is not inside a .app bundle")?;
+            let exe_name = exe
+                .file_name()
+                .context("current executable has no file name")?;
+            crate::macos::verify_staged_bundle(&verify_bundle, &current, exe_name)
+        })
+        .await
+        .context("bundle verification task panicked")??;
+
+        if *cancel.borrow() {
+            return Err(DownloadError::Cancelled);
+        }
+        let _ = std::fs::remove_file(&archive_path);
+        guard.keep = true;
+        return Ok(StagedUpdate {
+            staging_dir,
+            binary_path: staged_bundle,
+        });
     }
 
     let staged_name = if artifact.binary_path.ends_with(".exe") {
@@ -679,7 +747,7 @@ fn sanitize_segment(raw: &str) -> String {
     }
 }
 
-fn random_u64() -> u64 {
+pub(crate) fn random_u64() -> u64 {
     let mut bytes = [0u8; 8];
     OsRng.fill_bytes(&mut bytes);
     u64::from_le_bytes(bytes)
@@ -1412,9 +1480,9 @@ mod tests {
             let _ = stall_release_tx.send(());
             match &err {
                 DownloadError::Other(inner) => assert!(
-                    inner
-                        .chain()
-                        .any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_timeout())),
+                    inner.chain().any(|c| c
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|e| e.is_timeout())),
                     "expected reqwest read timeout error, got {inner:#}"
                 ),
                 other => panic!("expected DownloadError::Other(timeout), got {other:?}"),
@@ -1696,7 +1764,7 @@ mod tests {
         let exe_path = dir.path().join("gateterm.exe");
         std::fs::write(&exe_path, b"exe").unwrap();
 
-        let canonical = preflight_writable(&exe_path).unwrap();
+        let canonical = preflight_parent_writable(&exe_path).unwrap();
         assert_eq!(canonical, std::fs::canonicalize(&exe_path).unwrap());
         // Probe file must have been cleaned up
         let remaining: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
@@ -1707,15 +1775,41 @@ mod tests {
             let link_dir = tempfile::tempdir().unwrap();
             let link_path = link_dir.path().join("gateterm-link");
             std::os::unix::fs::symlink(&exe_path, &link_path).unwrap();
-            let resolved = preflight_writable(&link_path).unwrap();
+            let resolved = preflight_parent_writable(&link_path).unwrap();
             assert_eq!(resolved, canonical);
         }
 
         let missing = dir.path().join("nonexistent-subdir").join("gateterm.exe");
-        let err = preflight_writable(&missing).unwrap_err();
+        let err = preflight_parent_writable(&missing).unwrap_err();
         assert!(matches!(err, DownloadError::NotWritable { .. }));
 
         let cache = updates_cache_dir().unwrap();
         assert_eq!(cache.file_name().and_then(|s| s.to_str()), Some("updates"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_preflight_requires_writable_app_bundle_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let loose = dir.path().join("gateterm");
+        std::fs::write(&loose, b"exe").unwrap();
+        assert!(matches!(
+            preflight_writable(&loose).unwrap_err(),
+            DownloadError::NotWritable { .. }
+        ));
+
+        let exe = dir.path().join("Gateterm.app/Contents/MacOS/gateterm");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"exe").unwrap();
+        assert_eq!(
+            preflight_writable(&exe).unwrap(),
+            std::fs::canonicalize(&exe).unwrap()
+        );
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("write-probe"))
+            .count();
+        assert_eq!(leftovers, 0);
     }
 }

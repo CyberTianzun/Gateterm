@@ -53,7 +53,7 @@ pub struct ApplyRequest {
 /// Errors specific to detached self-update apply dispatch.
 #[derive(Debug, thiserror::Error)]
 pub enum ApplyError {
-    #[error("self-update apply is not supported on macOS")]
+    #[error("self-update apply is not supported on this platform")]
     UnsupportedPlatform,
 }
 
@@ -226,7 +226,8 @@ fn try_run_from_args_os<I: IntoIterator<Item = OsString>>(args: I) -> Option<i32
 }
 
 /// Spawns the detached staged `--apply-update` helper to replace `target_exe` after the current
-/// process exits. Returns [`ApplyError::UnsupportedPlatform`] on macOS.
+/// process exits. On macOS `staged.binary_path` is the staged `.app` bundle: its Developer ID
+/// signature is verified first, and the helper replaces the whole bundle containing `target_exe`.
 pub fn spawn_apply_helper(
     staged: &StagedUpdate,
     target_exe: &Path,
@@ -234,8 +235,34 @@ pub fn spawn_apply_helper(
 ) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let _ = (staged, target_exe, cache_root);
-        Err(ApplyError::UnsupportedPlatform.into())
+        let canonical = std::fs::canonicalize(target_exe).with_context(|| {
+            format!(
+                "failed to resolve target executable path {}",
+                target_exe.display()
+            )
+        })?;
+        let current_bundle = crate::macos::bundle_root_for_exe(&canonical)
+            .with_context(|| format!("{} is not inside a .app bundle", canonical.display()))?;
+        let exe_name = canonical
+            .file_name()
+            .context("target executable has no file name")?;
+        crate::macos::verify_staged_bundle(&staged.binary_path, &current_bundle, exe_name)?;
+        let helper = staged.binary_path.join("Contents/MacOS").join(exe_name);
+        let req = ApplyRequest {
+            parent_pid: std::process::id(),
+            backup_exe: crate::macos::backup_bundle_path(&current_bundle)?,
+            target_exe: current_bundle,
+            source_bin: staged.binary_path.clone(),
+            error_log: error_log_path(cache_root),
+            relaunch: true,
+        };
+        std::fs::create_dir_all(cache_root).with_context(|| {
+            format!(
+                "failed to create updater cache directory {}",
+                cache_root.display()
+            )
+        })?;
+        crate::macos::spawn_detached(&helper, &build_apply_os_args(&req))
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
@@ -321,8 +348,64 @@ fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
 /// Runs the full `--apply-update` flow: waits for `req.parent_pid`, replaces `req.target_exe`
 /// atomically via a same-directory `.update-new` file with backup rollback on failure, logs
 /// diagnostics to `req.error_log` on failure, and relaunches `req.target_exe` when `req.relaunch`
-/// is true.
+/// is true. On macOS `req.target_exe` / `req.source_bin` are `.app` bundle directories.
 pub fn run_apply(req: &ApplyRequest) -> i32 {
+    #[cfg(target_os = "macos")]
+    {
+        run_apply_bundle(req)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        run_apply_in_place(req)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_apply_bundle(req: &ApplyRequest) -> i32 {
+    let _ = std::fs::remove_file(&req.error_log);
+
+    if let Err(err) = wait_for_parent_exit(req.parent_pid) {
+        let msg = format!(
+            "failed waiting for parent process {}: {err:#}",
+            req.parent_pid
+        );
+        let _ = write_error_log(&req.error_log, &msg);
+        return 1;
+    }
+
+    match crate::macos::swap_bundle(&req.target_exe, &req.source_bin, &req.backup_exe) {
+        Ok(()) => {
+            if req.relaunch
+                && let Err(err) = crate::macos::relaunch_bundle(&req.target_exe)
+            {
+                let msg = format!(
+                    "updated {}, but failed to relaunch: {err:#}",
+                    req.target_exe.display()
+                );
+                let _ = write_error_log(&req.error_log, &msg);
+                return 1;
+            }
+            0
+        }
+        Err(failure) => {
+            let mut msg = format!("{:#}", failure.err);
+            if req.relaunch
+                && failure.can_relaunch
+                && let Err(relaunch_err) = crate::macos::relaunch_bundle(&req.target_exe)
+            {
+                msg.push_str(&format!(
+                    "\nfailed to relaunch {}: {relaunch_err:#}",
+                    req.target_exe.display()
+                ));
+            }
+            let _ = write_error_log(&req.error_log, &msg);
+            1
+        }
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn run_apply_in_place(req: &ApplyRequest) -> i32 {
     let _ = std::fs::remove_file(&req.error_log);
 
     if let Err(err) = wait_for_parent_exit(req.parent_pid) {
@@ -375,6 +458,8 @@ pub fn run_apply(req: &ApplyRequest) -> i32 {
 /// `cache_root`, and consumes `last-apply-error.txt` returning `Some(message)` if a previous
 /// update rolled back with an error.
 pub fn cleanup_after_start(current_exe: &Path, cache_root: &Path) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    crate::macos::cleanup_bundle_leftovers(current_exe);
     let _ = std::fs::remove_file(backup_path_for(current_exe));
     if let Ok(temp_new) = temp_new_path_for(current_exe) {
         let _ = std::fs::remove_file(temp_new);
@@ -707,16 +792,14 @@ fn wait_for_parent_exit_platform(pid: u32) -> anyhow::Result<()> {
     }
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn wait_for_parent_exit_platform(pid: u32) -> anyhow::Result<()> {
+    crate::macos::wait_for_pid_exit(pid)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn wait_for_parent_exit_platform(_pid: u32) -> anyhow::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        Err(ApplyError::UnsupportedPlatform.into())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        anyhow::bail!("self-update apply is not supported on this platform")
-    }
+    Err(ApplyError::UnsupportedPlatform.into())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -738,8 +821,7 @@ fn relaunch_target(target_exe: &Path) -> anyhow::Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = target_exe;
-        Err(ApplyError::UnsupportedPlatform.into())
+        crate::macos::relaunch_bundle(target_exe)
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
@@ -893,7 +975,7 @@ mod tests {
             relaunch: false,
         };
 
-        assert_eq!(run_apply(&req), 0);
+        assert_eq!(run_apply_in_place(&req), 0);
         assert_eq!(std::fs::read(&target_exe).unwrap(), b"new-v2");
         assert_eq!(std::fs::read(&backup_exe).unwrap(), b"old-v1");
         assert!(!error_log.exists());
@@ -1166,16 +1248,23 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_spawn_apply_helper_returns_unsupported_platform() {
+    fn macos_spawn_apply_helper_requires_bundle_and_signed_update() {
         let dir = tempfile::tempdir().unwrap();
         let staged = StagedUpdate {
             staging_dir: dir.path().to_path_buf(),
-            binary_path: dir.path().join("staged-bin"),
+            binary_path: dir.path().join("Staged.app"),
         };
-        let err = spawn_apply_helper(&staged, &dir.path().join("app"), dir.path()).unwrap_err();
-        assert!(matches!(
-            err.downcast_ref::<ApplyError>(),
-            Some(ApplyError::UnsupportedPlatform)
-        ));
+        // Target outside of a .app bundle is rejected before anything is spawned.
+        let loose_exe = dir.path().join("app");
+        std::fs::write(&loose_exe, b"old").unwrap();
+        let err = spawn_apply_helper(&staged, &loose_exe, dir.path()).unwrap_err();
+        assert!(format!("{err:#}").contains(".app bundle"), "{err:#}");
+
+        // Target inside a bundle, but staged bundle is missing / unsigned.
+        let exe = dir.path().join("Installed.app/Contents/MacOS/app");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"old").unwrap();
+        assert!(spawn_apply_helper(&staged, &exe, dir.path()).is_err());
+        assert!(!dir.path().join(ERROR_LOG_FILENAME).exists());
     }
 }
