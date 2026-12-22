@@ -68,6 +68,7 @@ const zh = {
 
   /* ---------- agent 集成 ---------- */
   "agent.state.idle": "空闲",
+  "agent.state.unreadDone": "已完成",
   "agent.state.thinking": "思考中",
   "agent.state.working": "执行中",
   "agent.state.waiting": "等你回答",
@@ -414,6 +415,7 @@ const en: Record<MsgKey, string> = {
 
   /* ---------- agent integration ---------- */
   "agent.state.idle": "Idle",
+  "agent.state.unreadDone": "Done",
   "agent.state.thinking": "Thinking",
   "agent.state.working": "Working",
   "agent.state.waiting": "Waiting for you",

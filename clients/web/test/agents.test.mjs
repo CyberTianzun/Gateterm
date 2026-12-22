@@ -13,6 +13,8 @@ const {
   applyEvent, replaceAll, forSession, waitingList, keyOf, answerPending, fetchAgentSessions,
   describeToolInput, secondsLeft, stateText, fetchPending,
   parseChoice, buildChoiceAnswer, chatAvailable, sessionTooltip,
+  chatAgentFor, normalizeProgress, isUnreadDone, displayProgress,
+  agentPriority, agentVisualTone, detailText, pillStateText,
 } = await import("./.agents.build.mjs");
 
 const ev = (over = {}) => ({
@@ -251,4 +253,178 @@ test("sessionTooltip resolves matching full title on multi-agent terminals even 
   applyEvent(m, ev({ agent_id: "claude-code", agent_session_id: "new", session: 1, state: "working", title: "Fix WebSocket reconnect sizing bug across tabs" }));
   assert.equal(forSession(m, 1).agent_id, "antigravity");
   assert.equal(sessionTooltip("Fix WebSocket reconnect sizing…", m, 1), "Fix WebSocket reconnect sizing bug across tabs");
+});
+
+test("applyEvent clears omitted unread_done and progress while preserving supports_transcript, cwd, and title", () => {
+  const m = new Map();
+  applyEvent(
+    m,
+    ev({
+      state: "working",
+      unread_done: true,
+      progress: 65,
+      supports_transcript: true,
+      cwd: "/repo/octoterm",
+      title: "Implement Phase 2",
+    }),
+  );
+  const first = m.get(keyOf(ev()));
+  assert.equal(first.unread_done, true);
+  assert.equal(first.progress, 65);
+  assert.equal(first.supports_transcript, true);
+  assert.equal(first.cwd, "/repo/octoterm");
+  assert.equal(first.title, "Implement Phase 2");
+
+  // Subsequent WS agent-event omits unread_done, progress, supports_transcript, cwd, title
+  applyEvent(m, ev({ state: "working", detail: "Linking" }));
+  const afterWorking = m.get(keyOf(ev()));
+  assert.equal(afterWorking.unread_done, false);
+  assert.equal(afterWorking.progress, null);
+  assert.equal(afterWorking.supports_transcript, true);
+  assert.equal(afterWorking.cwd, "/repo/octoterm");
+  assert.equal(afterWorking.title, "Implement Phase 2");
+
+  // Transitioning idle(unread_done) -> idle(omitted unread_done) clears unread_done, and idle suppresses progress
+  applyEvent(m, ev({ state: "idle", unread_done: true, progress: 50 }));
+  const unreadIdle = m.get(keyOf(ev()));
+  assert.equal(unreadIdle.unread_done, true);
+  assert.equal(unreadIdle.progress, null);
+  assert.equal(unreadIdle.supports_transcript, true);
+  assert.equal(unreadIdle.cwd, "/repo/octoterm");
+  assert.equal(unreadIdle.title, "Implement Phase 2");
+
+  applyEvent(m, ev({ state: "idle" }));
+  const readIdle = m.get(keyOf(ev()));
+  assert.equal(readIdle.unread_done, false);
+  assert.equal(readIdle.progress, null);
+  assert.equal(readIdle.supports_transcript, true);
+  assert.equal(readIdle.cwd, "/repo/octoterm");
+  assert.equal(readIdle.title, "Implement Phase 2");
+
+  // replaceAll also normalizes unread_done and progress
+  replaceAll(m, [
+    ev({ agent_session_id: "r1", state: "working", progress: 42.6 }),
+    ev({ agent_session_id: "r2", state: "idle", unread_done: true, progress: 80 }),
+    ev({ agent_session_id: "r3", state: "working", progress: "50", unread_done: "true" }),
+  ]);
+  assert.equal(m.get(keyOf(ev({ agent_session_id: "r1" }))).progress, 43);
+  assert.equal(m.get(keyOf(ev({ agent_session_id: "r1" }))).unread_done, false);
+  assert.equal(m.get(keyOf(ev({ agent_session_id: "r2" }))).progress, null);
+  assert.equal(m.get(keyOf(ev({ agent_session_id: "r2" }))).unread_done, true);
+  assert.equal(m.get(keyOf(ev({ agent_session_id: "r3" }))).progress, null);
+  assert.equal(m.get(keyOf(ev({ agent_session_id: "r3" }))).unread_done, false);
+});
+
+test("normalizeProgress and displayProgress handle 0, 100, malformed values, and idle suppression", () => {
+  assert.equal(normalizeProgress(0), 0);
+  assert.equal(normalizeProgress(100), 100);
+  assert.equal(normalizeProgress(42.6), 43);
+  assert.equal(Object.is(normalizeProgress(-0), 0), true);
+
+  for (const bad of [-1, 101, NaN, Infinity, -Infinity, true, false, "50", null, undefined, {}]) {
+    assert.equal(normalizeProgress(bad), null, `expected null for ${String(bad)}`);
+  }
+
+  assert.equal(displayProgress(ev({ state: "working", progress: 0 })), 0);
+  assert.equal(displayProgress(ev({ state: "working", progress: 100 })), 100);
+  assert.equal(displayProgress(ev({ state: "thinking", progress: 25 })), 25);
+  assert.equal(displayProgress(ev({ state: "waiting", pending: "p1", progress: 75 })), 75);
+  assert.equal(displayProgress(ev({ state: "error", progress: 40 })), 40);
+  assert.equal(displayProgress(ev({ state: "idle", progress: 50 })), null);
+  assert.equal(displayProgress(ev({ state: "idle", unread_done: true, progress: 50 })), null);
+  assert.equal(displayProgress(ev({ state: "done", progress: 50 })), null);
+});
+
+test("forSession and chatAgentFor rank idle+unread_done above plain idle and below active states", () => {
+  assert.equal(agentPriority(ev({ state: "waiting" })), 6);
+  assert.equal(agentPriority(ev({ state: "error" })), 5);
+  assert.equal(agentPriority(ev({ state: "working" })), 4);
+  assert.equal(agentPriority(ev({ state: "thinking" })), 3);
+  assert.equal(agentPriority(ev({ state: "idle", unread_done: true })), 2);
+  assert.equal(agentPriority(ev({ state: "idle", unread_done: false })), 1);
+  assert.equal(agentPriority(ev({ state: "done" })), 0);
+
+  // idle+unread_done beats plain idle in both insertion orders
+  for (const order of [
+    [
+      ev({ agent_session_id: "plain", state: "idle", unread_done: false }),
+      ev({ agent_session_id: "unread", state: "idle", unread_done: true }),
+    ],
+    [
+      ev({ agent_session_id: "unread", state: "idle", unread_done: true }),
+      ev({ agent_session_id: "plain", state: "idle", unread_done: false }),
+    ],
+  ]) {
+    const m = new Map();
+    for (const item of order) applyEvent(m, item);
+    assert.equal(forSession(m, 1).agent_session_id, "unread");
+  }
+
+  // active states beat idle+unread_done
+  for (const activeState of ["thinking", "working", "error", "waiting"]) {
+    const m = new Map();
+    applyEvent(m, ev({ agent_session_id: "unread", state: "idle", unread_done: true }));
+    applyEvent(m, ev({ agent_session_id: "active", state: activeState }));
+    assert.equal(forSession(m, 1).agent_session_id, "active");
+  }
+
+  // chatAgentFor ranks readable idle+unread_done above readable plain idle and below readable active
+  const cm1 = new Map();
+  applyEvent(cm1, ev({ agent_session_id: "plain", state: "idle", supports_transcript: true }));
+  applyEvent(cm1, ev({ agent_session_id: "unread", state: "idle", unread_done: true, supports_transcript: true }));
+  assert.equal(chatAgentFor(cm1, 1).agent_session_id, "unread");
+
+  const cm2 = new Map();
+  applyEvent(cm2, ev({ agent_session_id: "unread", state: "idle", unread_done: true, supports_transcript: true }));
+  applyEvent(cm2, ev({ agent_session_id: "think", state: "thinking", supports_transcript: true }));
+  assert.equal(chatAgentFor(cm2, 1).agent_session_id, "think");
+
+  // readable agent still outranks unreadable active agent
+  const cm3 = new Map();
+  applyEvent(cm3, ev({ agent_session_id: "osc", state: "working", supports_transcript: false }));
+  applyEvent(cm3, ev({ agent_session_id: "claude", state: "idle", unread_done: true, supports_transcript: true }));
+  assert.equal(chatAgentFor(cm3, 1).agent_session_id, "claude");
+});
+
+test("visual tone, pillStateText, detailText, and stateText format unread_done, 0% progress, and padded details", () => {
+  const unread = ev({ state: "idle", unread_done: true });
+  const plainIdle = ev({ state: "idle", unread_done: false });
+  const workingZero = ev({ state: "working", progress: 0 });
+  const workingFull = ev({ state: "working", progress: 100 });
+
+  assert.equal(isUnreadDone(unread), true);
+  assert.equal(isUnreadDone(plainIdle), false);
+  assert.equal(isUnreadDone(ev({ state: "working", unread_done: true })), false);
+  assert.equal(isUnreadDone(ev({ state: "done", unread_done: true })), false);
+
+  assert.equal(agentVisualTone(unread), "unread-done");
+  assert.equal(agentVisualTone(plainIdle), "idle");
+  assert.equal(agentVisualTone(ev({ state: "working", unread_done: true })), "working");
+
+  assert.notEqual(pillStateText(unread), pillStateText(plainIdle));
+  assert.match(pillStateText(workingZero), / 0%$/);
+  assert.match(pillStateText(workingFull), / 100%$/);
+  assert.equal(pillStateText(ev({ state: "idle", progress: 50 })).includes("50%"), false);
+
+  assert.equal(detailText("  Compiling crates...  "), "Compiling crates...");
+  assert.equal(detailText("   "), null);
+  assert.equal(detailText(""), null);
+  assert.equal(detailText(null), null);
+  assert.equal(detailText(undefined), null);
+
+  const paddedPerm = detailText(" permission_prompt ");
+  assert.ok(paddedPerm && !paddedPerm.includes("permission_prompt"));
+
+  assert.equal(
+    stateText(ev({ state: "working", progress: 0, detail: "  Compiling crates...  " })),
+    `${pillStateText(workingZero)} · Compiling crates...`,
+  );
+  assert.equal(
+    stateText(ev({ state: "idle", unread_done: true, detail: "Build succeeded" })),
+    `${pillStateText(unread)} · Build succeeded`,
+  );
+  assert.equal(
+    stateText(ev({ state: "idle", unread_done: true, detail: "   " })),
+    pillStateText(unread),
+  );
 });

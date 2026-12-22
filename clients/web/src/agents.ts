@@ -17,6 +17,8 @@ import { type MsgKey, t } from "./i18n";
 
 export type AgentState = "idle" | "thinking" | "working" | "waiting" | "done" | "error";
 
+export type AgentVisualTone = AgentState | "unread-done";
+
 export interface AgentSession {
   agent_id: string;
   agent_session_id: string;
@@ -26,6 +28,10 @@ export interface AgentSession {
   detail: string | null;
   /** 有值 = 正在等人回答,值是回答时要带的自然键 */
   pending: string | null;
+  /** 后台完成了一轮输出且尚未被用户查看 */
+  unread_done?: boolean;
+  /** 0..=100 进度百分比(来自 OSC 7501 或适配器上报) */
+  progress?: number | null;
   /** 这家 agent 的对话记录能不能读(聊天视图靠它) */
   supports_transcript?: boolean;
   /** 完整 agent 会话标题(用于悬停提示) */
@@ -40,6 +46,21 @@ export function keyOf(s: { agent_id: string; agent_session_id: string }): string
   return `${s.agent_id} ${s.agent_session_id}`;
 }
 
+export function normalizeProgress(raw: unknown): number | null {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0 || raw > 100) return null;
+  const rounded = Math.round(raw);
+  return rounded === 0 ? 0 : rounded;
+}
+
+export function isUnreadDone(s: AgentSession): boolean {
+  return s.state === "idle" && s.unread_done === true;
+}
+
+export function displayProgress(s: AgentSession): number | null {
+  if (s.state === "idle" || s.state === "done") return null;
+  return normalizeProgress(s.progress);
+}
+
 /**
  * 把一条 `agent-event` 并进表里。
  *
@@ -47,15 +68,43 @@ export function keyOf(s: { agent_id: string; agent_session_id: string }): string
  * 服务端的清理也会把它扫掉,这里先一步只是为了界面即时。
  */
 export function applyEvent(map: AgentMap, ev: AgentSession): AgentMap {
-  if (ev.state === "done") map.delete(keyOf(ev));
-  // agent-event 不携带格式能力;保留 HTTP 快照已经给出的 supports_transcript。
-  else map.set(keyOf(ev), { ...map.get(keyOf(ev)), ...ev });
+  const key = keyOf(ev);
+  if (ev.state === "done") {
+    map.delete(key);
+    return map;
+  }
+  const prev = map.get(key);
+  // agent-event 不携带 supports_transcript/title/cwd(保留 HTTP 快照值);
+  // 但 unread_done 与 progress 在省略时代表 false / null,绝不能沿用旧值。
+  const next: AgentSession = {
+    ...prev,
+    ...ev,
+    unread_done: ev.unread_done === true,
+    progress: ev.state === "idle" ? null : normalizeProgress(ev.progress),
+  };
+  if (ev.supports_transcript === undefined && prev?.supports_transcript !== undefined) {
+    next.supports_transcript = prev.supports_transcript;
+  }
+  if (ev.title === undefined && prev?.title !== undefined) {
+    next.title = prev.title;
+  }
+  if (ev.cwd === undefined && prev?.cwd !== undefined) {
+    next.cwd = prev.cwd;
+  }
+  map.set(key, next);
   return map;
 }
 
 export function replaceAll(map: AgentMap, list: AgentSession[]): AgentMap {
   map.clear();
-  for (const s of list) if (s.state !== "done") map.set(keyOf(s), s);
+  for (const s of list) {
+    if (s.state === "done") continue;
+    map.set(keyOf(s), {
+      ...s,
+      unread_done: s.unread_done === true,
+      progress: s.state === "idle" ? null : normalizeProgress(s.progress),
+    });
+  }
   return map;
 }
 
@@ -66,20 +115,29 @@ export function replaceAll(map: AgentMap, list: AgentSession[]): AgentMap {
  * `waiting` 永远排第一 —— 它是唯一需要用户**动手**的状态。
  */
 const PRIORITY: Record<AgentState, number> = {
-  waiting: 5,
-  error: 4,
-  working: 3,
-  thinking: 2,
+  waiting: 6,
+  error: 5,
+  working: 4,
+  thinking: 3,
   idle: 1,
   done: 0,
 };
+
+export function agentPriority(s: AgentSession): number {
+  if (isUnreadDone(s)) return 2;
+  return PRIORITY[s.state];
+}
+
+export function agentVisualTone(s: AgentSession): AgentVisualTone {
+  return isUnreadDone(s) ? "unread-done" : s.state;
+}
 
 /** 这个托管会话该显示哪个 agent 的状态。没有 agent 就返回 null。 */
 export function forSession(map: AgentMap, sessionId: number): AgentSession | null {
   let best: AgentSession | null = null;
   for (const s of map.values()) {
     if (s.session !== sessionId) continue;
-    if (!best || PRIORITY[s.state] > PRIORITY[best.state]) best = s;
+    if (!best || agentPriority(s) > agentPriority(best)) best = s;
   }
   return best;
 }
@@ -124,7 +182,7 @@ export function chatAgentFor(map: AgentMap, sessionId: number): AgentSession | n
   let readable: AgentSession | null = null;
   for (const s of map.values()) {
     if (s.session !== sessionId || !s.supports_transcript) continue;
-    if (!readable || PRIORITY[s.state] > PRIORITY[readable.state]) readable = s;
+    if (!readable || agentPriority(s) > agentPriority(readable)) readable = s;
   }
   return readable ?? forSession(map, sessionId);
 }
@@ -168,10 +226,24 @@ const NOTIFICATION_KEY: Record<string, MsgKey> = {
   elicitation_dialog: "agent.notice.choice",
 };
 
-function detailText(detail: string | null): string | null {
-  if (!detail) return null;
-  const key = NOTIFICATION_KEY[detail];
-  return key ? t(key) : detail;
+export function detailText(detail: string | null | undefined): string | null {
+  if (typeof detail !== "string") return null;
+  const trimmed = detail.trim();
+  if (!trimmed) return null;
+  const key = NOTIFICATION_KEY[trimmed];
+  return key ? t(key) : trimmed;
+}
+
+function baseStateLabel(s: AgentSession): string {
+  if (isUnreadDone(s)) return t("agent.state.unreadDone");
+  const key = s.state === "waiting" && !s.pending ? "agent.state.waitingTerminal" : STATE_KEY[s.state];
+  return t(key);
+}
+
+export function pillStateText(s: AgentSession): string {
+  const name = baseStateLabel(s);
+  const progress = displayProgress(s);
+  return progress !== null ? `${name} ${progress}%` : name;
 }
 
 /**
@@ -182,10 +254,9 @@ function detailText(detail: string | null): string | null {
  * 醒目的「等你回答」,而用户点遍界面也找不到能回答的地方。
  */
 export function stateText(s: AgentSession): string {
-  const key = s.state === "waiting" && !s.pending ? "agent.state.waitingTerminal" : STATE_KEY[s.state];
-  const name = t(key);
+  const pill = pillStateText(s);
   const detail = detailText(s.detail);
-  return detail ? `${name} · ${detail}` : name;
+  return detail ? `${pill} · ${detail}` : pill;
 }
 
 /* ---------- HTTP ---------- */

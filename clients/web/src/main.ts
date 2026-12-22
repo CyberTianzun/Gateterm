@@ -66,12 +66,17 @@ import {
   type AgentMap,
   type AgentSession,
   type PendingDetail,
+  agentVisualTone,
   answerPending,
   type ChoiceQuestion,
   buildChoiceAnswer,
   describeToolInput,
+  detailText,
+  displayProgress,
   fetchPending,
+  isUnreadDone,
   parseChoice,
+  pillStateText,
   secondsLeft,
   applyEvent,
   fetchAgentSessions,
@@ -445,7 +450,7 @@ function renderSidebar() {
     if (agent) {
       snameEl.prepend(agentBrandIcon(agent));
       sstatusEl.hidden = false;
-      sstatusEl.appendChild(agentStatusTag(agent));
+      appendAgentStatus(sstatusEl, row, agent);
     }
     const smeta = row.querySelector<HTMLElement>(".smeta")!;
     const cwdShort = shortCwd(s.cwd);
@@ -1348,31 +1353,44 @@ function agentBrandIcon(a: AgentSession): HTMLElement {
   return createAgentBrandIcon(a.agent_id);
 }
 
-function shortStateLabel(a: AgentSession): string {
-  switch (a.state) {
-    case "waiting":
-      return t(a.pending ? "agent.state.waiting" : "agent.state.waitingTerminal");
-    case "working":
-      return t("agent.state.working");
-    case "thinking":
-      return t("agent.state.thinking");
-    case "error":
-      return t("agent.state.error");
-    case "done":
-      return t("agent.state.done");
-    default:
-      return t("agent.state.idle");
-  }
-}
-
 function agentStatusTag(a: AgentSession): HTMLElement {
   const tag = document.createElement("span");
-  tag.className = `atag a-${a.state}`;
-  tag.textContent = shortStateLabel(a);
+  tag.className = `atag a-${agentVisualTone(a)}`;
+  if (isUnreadDone(a)) {
+    const dot = document.createElement("span");
+    dot.className = "atag-dot";
+    dot.setAttribute("aria-hidden", "true");
+    tag.appendChild(dot);
+  }
+  tag.append(document.createTextNode(pillStateText(a)));
   const full = stateText(a);
   tag.title = full;
   tag.setAttribute("aria-label", full);
   return tag;
+}
+
+function appendAgentStatus(container: HTMLElement, host: HTMLElement, a: AgentSession): void {
+  const full = stateText(a);
+  container.appendChild(agentStatusTag(a));
+  const detail = detailText(a.detail);
+  if (detail) {
+    const detailEl = document.createElement("span");
+    detailEl.className = "sdetail";
+    detailEl.textContent = detail;
+    detailEl.title = full;
+    container.appendChild(detailEl);
+  }
+  const progress = displayProgress(a);
+  if (progress !== null) {
+    const prog = document.createElement("div");
+    prog.className = "sprog";
+    prog.setAttribute("aria-hidden", "true");
+    const fill = document.createElement("div");
+    fill.className = `sprog-fill a-${agentVisualTone(a)}`;
+    fill.style.width = `${progress}%`;
+    prog.appendChild(fill);
+    host.appendChild(prog);
+  }
 }
 
 /**
@@ -1422,8 +1440,8 @@ function renderSessionList() {
     if (agent) {
       const statusRow = document.createElement("div");
       statusRow.className = "scard-status";
-      statusRow.appendChild(agentStatusTag(agent));
       card.append(head, meta, statusRow, open);
+      appendAgentStatus(statusRow, card, agent);
     } else {
       card.append(head, meta, open);
     }
