@@ -94,6 +94,8 @@ cat > "$WEB_APP/Contents/Info.plist" <<PLIST
     <string>$WEB_VERSION</string>
     <key>CFBundleVersion</key>
     <string>$WEB_VERSION</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>2026 © ECLOSION LLC, WA</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
     <key>LSUIElement</key>
@@ -142,6 +144,8 @@ cat > "$NATIVE_APP/Contents/Info.plist" <<PLIST
     <string>$NATIVE_VERSION</string>
     <key>CFBundleVersion</key>
     <string>$NATIVE_VERSION</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>2026 © ECLOSION LLC, WA</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>

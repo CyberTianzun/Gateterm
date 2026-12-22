@@ -49,6 +49,7 @@ targets:
         # Keep in sync with [workspace.package] version / version_code in the root Cargo.toml.
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSHumanReadableCopyright: "2026 © ECLOSION LLC, WA"
         CFBundleDevelopmentRegion: zh-Hans
         CFBundleLocalizations: [zh-Hans, en]
         LSRequiresIPhoneOS: true

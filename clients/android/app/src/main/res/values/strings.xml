@@ -325,6 +325,7 @@
     <string name="about_title">关于</string>
     <string name="about_version">版本：v%1$s (%2$d)</string>
     <string name="about_description">跨平台终端与 AI Agent 工作台：会话常驻、多端无损续接、原生支持 Coding Agent。</string>
+    <string name="about_copyright">2026 © ECLOSION LLC, WA</string>
     <string name="about_close">确定</string>
     <string name="about_open_google_play">在 Google Play 中查看更新</string>
     <string name="privacy_policy">隐私政策</string>

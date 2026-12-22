@@ -274,6 +274,7 @@ fn draw_general(ui: &mut egui::Ui, view: &mut View, locale: Locale) -> Outcome {
     if !view.update_status_line.is_empty() {
         ui.small(view.update_status_line.as_str());
     }
+    ui.small("2026 © ECLOSION LLC, WA");
 
     // 「重新生成」也算改动:token 已经不是保存时那个了。
     if edited || outcome == Outcome::RegenerateToken {

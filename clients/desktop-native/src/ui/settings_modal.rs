@@ -377,6 +377,12 @@ fn render_appearance_updates(
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(SharedString::from(status_text)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("2026 © ECLOSION LLC, WA"),
                         ),
                 )
                 .child(

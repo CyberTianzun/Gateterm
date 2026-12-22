@@ -3,6 +3,7 @@
 enum AndroidStrings {
     static let zh: [String: String] = [
         "about_close": "确定",
+        "about_copyright": "2026 © ECLOSION LLC, WA",
         "about_description": "跨平台终端与 AI Agent 工作台：会话常驻、多端无损续接、原生支持 Coding Agent。",
         "about_open_google_play": "在 Google Play 中查看更新",
         "about_title": "关于",
@@ -407,6 +408,7 @@ enum AndroidStrings {
     ]
     static let en: [String: String] = [
         "about_close": "OK",
+        "about_copyright": "2026 © ECLOSION LLC, WA",
         "about_description": "Cross-platform terminal and AI Agent workbench: persistent sessions, seamless resume, native agent awareness.",
         "about_open_google_play": "Check for updates on Google Play",
         "about_title": "About",

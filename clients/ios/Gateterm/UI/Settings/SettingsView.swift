@@ -105,6 +105,8 @@ struct SettingsView: View {
                             Label(L.t("ios_open_app_store"), systemImage: "arrow.up.right.square")
                         }
                     }
+                } footer: {
+                    Text(L.t("about_copyright"))
                 }
             }
             .navigationTitle(L.t("settings_title"))

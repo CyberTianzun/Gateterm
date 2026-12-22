@@ -891,6 +891,7 @@ export function mountSettings(host: SettingsHost): { open: () => void } {
     const updateVal = el("span", "about-val", t("settings.about.loading"));
     const protoVal = el("span", "about-val about-mono", `v${PROTO_VERSION}`);
     const licenseVal = el("span", "about-val", "MIT");
+    const copyrightVal = el("span", "about-val", "2026 © ECLOSION LLC, WA");
 
     const linksBox = el("div", "about-links");
     linksBox.append(
@@ -906,6 +907,7 @@ export function mountSettings(host: SettingsHost): { open: () => void } {
       infoRow(t("settings.about.updateStatus"), updateVal, updateHint),
       infoRow(t("settings.about.protocol"), protoVal),
       infoRow(t("settings.about.license"), licenseVal),
+      infoRow(t("settings.about.copyright"), copyrightVal),
       infoRow(t("settings.about.links"), linksBox),
     );
 
