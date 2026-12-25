@@ -4,14 +4,17 @@
 
 **跨平台终端与 AI Agent 工作台：会话常驻、多端无损续接、原生支持 Coding Agent。**
 
-<sub>纯 Rust 服务端与协议核心 · GPU 原生桌面端 (`clients/desktop-native`) · Web 端 (`clients/web`) · Android 原生客户端 (`clients/android`)</sub>
+<sub>纯 Rust 服务端与协议核心 · GPU 原生桌面端 (`clients/desktop-native`) · Web 端 (`clients/web`) · Android 原生客户端 (`clients/android`) · iOS 原生客户端 (`clients/ios`)</sub>
 
 <br />
 
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange)](#)
 [![Desktop](https://img.shields.io/badge/Desktop-GPUI%20%2B%20Alacritty-3FDD8C)](clients/desktop-native)
-[![Clients](https://img.shields.io/badge/Clients-Desktop%20%C2%B7%20Web%20%C2%B7%20Android-blue)](#)
+[![Clients](https://img.shields.io/badge/Clients-Desktop%20%C2%B7%20Web%20%C2%B7%20Android%20%C2%B7%20iOS-blue)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE.md)
+
+<a href="https://apps.apple.com/app/id6850612974"><img src="docs/assets/app-store-badge-zh.svg" alt="在 App Store 下载" height="52" align="middle" /></a>&nbsp;&nbsp;
+<a href="https://play.google.com/store/apps/details?id=ai.eclosion.gateterm.android"><img src="https://play.google.com/intl/zh-cn/badges/static/images/badges/zh-cn_badge_web_generic.png" alt="在 Google Play 下载" width="174" align="middle" /></a>
 
 <sub>[English](README.md) · 简体中文</sub>
 
@@ -30,7 +33,7 @@
 - **极致轻量与常驻** — 单一静态二进制守护进程托管会话；关掉桌面窗口、刷新浏览器或切走手机 App，后台任务与 Agent 照常运行。
 - **原生 GPU 桌面工作台 (`clients/desktop-native`)** — 基于 Rust、`gpui` 与 `alacritty_terminal` 构建：沉浸式虚拟标题栏、内置本地服务端自动拉起、多远程节点管理、N 叉等分分屏与终端内回滚搜索。
 - **AI Coding Agent 深度感知** — 原生支持 Claude Code、Codex、OpenCode、GitHub Copilot、pi、Grok 与 Antigravity CLI：实时状态图标、远程工具调用权限审批、结构化对话视图（Chat View）以及宿主机历史会话检索与一键恢复。
-- **全平台随时接管** — 在电脑上用原生 GPU 桌面端或浏览器开跑任务，出门用 Android 原生客户端或 Gateterm Cloud 推送随时查看状态、审批工具调用。
+- **全平台随时接管** — 在电脑上用原生 GPU 桌面端或浏览器开跑任务，出门用 Android / iOS 原生客户端或 Gateterm Cloud 推送随时查看状态、审批工具调用。
 
 ## Release 构建产物与界面预览
 
@@ -42,6 +45,8 @@
 | **`gateterm-desktop-web`** | Windows (`x86_64` `.zip`)<br/>macOS (`aarch64`, `x86_64` `.dmg`) | 轻量系统托盘宿主 + 原生设置窗口（局域网扫码配对、AI 钩子一键安装、Cloud 登录） + 内嵌 Web 端 | 偏好使用浏览器作为终端界面，或希望以极小桌面开销将电脑作为后台宿主供手机/平板扫码连接 |
 | **`gateterm-server`** | Linux (`x86_64`, `aarch64`)<br/>Windows (`x86_64`)<br/>macOS (`aarch64`, `x86_64`) | 纯命令行单一静态二进制守护进程（已内嵌完整 `clients/web` 前端） | Linux 桌面、远程服务器、云开发机与 NAS：既可直接用浏览器打开，也可作为远程节点接入 `gateterm-desktop-native` 或 `gateterm-android` |
 | **`gateterm-android`** | Android (`arm64-v8a` `.apk`) | Jetpack Compose 原生客户端，支持二维码扫码配对、多服务器切换与 Agent 自适应双行快捷键栏 | 出门在外随时查看 Agent 进度、一键审批工具调用（`允许` / `拒绝`）或在手机上接管终端会话 |
+
+移动端也可以直接从应用商店安装：[App Store](https://apps.apple.com/app/id6850612974)（iPhone 与 iPad，iOS 17 及以上）和 [Google Play](https://play.google.com/store/apps/details?id=ai.eclosion.gateterm.android)。
 
 ### 1. 原生 GPU 桌面工作台 (`gateterm-desktop-native`)
 
@@ -131,9 +136,13 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 Windows 使用 `gradlew.bat`。安装后可通过桌面端设置中的二维码扫码配对，或从剪贴板导入访问链接。
 
+### iOS 客户端 (`clients/ios`)
+
+需要 Xcode 26 和 XcodeGen，构建与测试步骤见 [`clients/ios/README.md`](clients/ios/README.md)。
+
 ## 路线图
 
-1. **更多终端能力、更多客户端**：持续完善 GPU 桌面端（`clients/desktop-native`）、Web 与 Android 客户端，并把同一套协议带到 iOS 等平台；
+1. **更多终端能力、更多客户端**：持续完善 GPU 桌面端（`clients/desktop-native`）、Web、Android 与 iOS 客户端，并把同一套协议带到更多平台；
 2. **Agent 集成**：持续扩展各客户端与受支持 Agent 的实时状态、远程审批、结构化聊天与会话恢复能力；
 3. **不做文件管理**：文件管理基本不可能加——那是会话里 shell 自己的事。
 

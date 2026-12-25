@@ -4,18 +4,17 @@
 
 **A cross-platform terminal & AI Agent workbench: persistent sessions, seamless resume, native agent awareness.**
 
-<sub>Pure Rust server & protocol · GPU Desktop (`clients/desktop-native`) · Web (`clients/web`) · Native Android (`clients/android`)</sub>
+<sub>Pure Rust server & protocol · GPU Desktop (`clients/desktop-native`) · Web (`clients/web`) · Native Android (`clients/android`) · Native iOS (`clients/ios`)</sub>
 
 <br />
 
 [![Rust](https://img.shields.io/badge/Rust-2024%20Edition-orange)](#)
 [![Desktop](https://img.shields.io/badge/Desktop-GPUI%20%2B%20Alacritty-3FDD8C)](clients/desktop-native)
-[![Clients](https://img.shields.io/badge/Clients-Desktop%20%C2%B7%20Web%20%C2%B7%20Android-blue)](#)
+[![Clients](https://img.shields.io/badge/Clients-Desktop%20%C2%B7%20Web%20%C2%B7%20Android%20%C2%B7%20iOS-blue)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE.md)
 
-<a href="https://play.google.com/store/apps/details?id=ai.eclosion.gateterm.android&pli=1">
-  <img src="https://play.google.com/intl/en_us/badges/static/images/badges/en_badge_web_generic.png" alt="Get it on Google Play" width="200" />
-</a>
+<a href="https://apps.apple.com/app/id6850612974"><img src="docs/assets/app-store-badge-en.svg" alt="Download on the App Store" height="52" align="middle" /></a>
+<a href="https://play.google.com/store/apps/details?id=ai.eclosion.gateterm.android"><img src="https://play.google.com/intl/en_us/badges/static/images/badges/en_badge_web_generic.png" alt="Get it on Google Play" width="200" align="middle" /></a>
 
 <sub>English · [简体中文](README-cnzh.md)</sub>
 
@@ -34,7 +33,7 @@
 - **Memory-frugal & persistent** — A tiny single-binary daemon hosts your sessions. Quit the desktop app, close the browser tab, or switch away on your phone — your shells and coding agents keep running.
 - **Native GPU Desktop Workbench (`clients/desktop-native`)** — Built with Rust, `gpui`, and `alacritty_terminal`: integrated virtual title bar, embedded local server out of the box, multi-server remote connections, N-ary equal split panes, and in-terminal scrollback search.
 - **Agent-aware** — First-class integration with Claude Code, Codex, OpenCode, GitHub Copilot, pi, Grok, and Antigravity CLI: live status badges, remote tool permission approval, Structured Chat View, and past session browsing & resume.
-- **Take over from any device** — Start an agent in the desktop workbench or browser on your workstation, then check its progress or approve a tool call from the native Android client or Gateterm Cloud notifications.
+- **Take over from any device** — Start an agent in the desktop workbench or browser on your workstation, then check its progress or approve a tool call from the native Android or iOS client or Gateterm Cloud notifications.
 
 ## Release builds & screenshots
 
@@ -46,6 +45,8 @@ Each [GitHub Release](../../releases) publishes four prebuilt packages so you ca
 | **`gateterm-desktop-web`** | Windows (`x86_64` `.zip`)<br/>macOS (`aarch64`, `x86_64` `.dmg`) | Lightweight system-tray server host + native settings window (LAN QR pairing, AI hook installer, Cloud sign-in) + embedded Web UI | Browser-first workflows or turning a Windows/macOS workstation into a background host for Web and Android clients |
 | **`gateterm-server`** | Linux (`x86_64`, `aarch64`)<br/>Windows (`x86_64`)<br/>macOS (`aarch64`, `x86_64`) | Headless single-binary daemon with the Web client (`clients/web`) compiled in | Linux desktops, remote servers, cloud devboxes, and NAS — access directly in any browser or connect from `gateterm-desktop-native` / `gateterm-android` |
 | **`gateterm-android`** | Android (`arm64-v8a` `.apk`) | Native Jetpack Compose client with QR pairing, multi-server connections, and agent-adaptive shortcut bar | Monitoring coding agents on the go, approving tool calls (`Allow` / `Deny`), and resuming terminal sessions from your phone |
+
+The mobile clients are also in the stores: [App Store](https://apps.apple.com/app/id6850612974) (iPhone & iPad, iOS 17+) and [Google Play](https://play.google.com/store/apps/details?id=ai.eclosion.gateterm.android).
 
 ### 1. Native GPU Desktop Workbench (`gateterm-desktop-native`)
 
@@ -135,9 +136,13 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 
 Use `gradlew.bat` on Windows. Scan the QR code from Desktop Settings or paste the server access URL to connect.
 
+### iOS client (`clients/ios`)
+
+Requires Xcode 26 and XcodeGen. See [`clients/ios/README.md`](clients/ios/README.md) (Chinese) for build and test steps.
+
 ## Roadmap
 
-1. **More terminal capability, more clients.** Deepen core terminal features across the GPU Desktop client (`clients/desktop-native`), Web, and Android, and bring the same protocol to iOS and other platforms.
+1. **More terminal capability, more clients.** Deepen core terminal features across the GPU Desktop client (`clients/desktop-native`), Web, Android, and iOS, and bring the same protocol to other platforms.
 2. **Agent integration.** Extend live status, remote approval, chat, and session resume across clients and supported agents.
 3. **No file manager.** File management is very unlikely to ever be added — that's what the shell in your session is for.
 
