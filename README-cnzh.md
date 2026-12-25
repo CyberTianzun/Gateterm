@@ -13,7 +13,7 @@
 [![Clients](https://img.shields.io/badge/Clients-Desktop%20%C2%B7%20Web%20%C2%B7%20Android%20%C2%B7%20iOS-blue)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE.md)
 
-<a href="https://apps.apple.com/app/id6850612974"><img src="docs/assets/app-store-badge-zh.svg" alt="在 App Store 下载" height="52" align="middle" /></a>&nbsp;&nbsp;
+<a href="https://apps.apple.com/app/id6850612974"><img src="docs/assets/app-store-badge-zh.svg" alt="在 App Store 下载" width="142" align="middle" /></a>&nbsp;&nbsp;
 <a href="https://play.google.com/store/apps/details?id=ai.eclosion.gateterm.android"><img src="https://play.google.com/intl/zh-cn/badges/static/images/badges/zh-cn_badge_web_generic.png" alt="在 Google Play 下载" width="174" align="middle" /></a>
 
 <sub>[English](README.md) · 简体中文</sub>
