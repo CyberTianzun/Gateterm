@@ -1,5 +1,6 @@
 //! `gateterm-desktop-web cli ...` headless short-circuit & Supervisor discovery lifecycle tests.
 
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -23,20 +24,47 @@ fn run_cli(args: &[&str], config_dir: &Path, instances_dir: &Path) -> Output {
         .env_remove("GATETERM_URL")
         .env_remove("GATETERM_TOKEN")
         .env_remove("GATETERM_SERVER_ID");
+    #[cfg(unix)]
+    command.env("HOME", config_dir);
 
     let mut child = command.spawn().expect("failed to spawn gateterm-desktop-web");
+    let mut child_stdout = child.stdout.take().expect("stdout piped");
+    let mut child_stderr = child.stderr.take().expect("stderr piped");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stdout.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stderr.read_to_end(&mut buf);
+        buf
+    });
+
     let deadline = Instant::now() + Duration::from_secs(15);
-    while child.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
             panic!(
                 "desktop-web cli {args:?} did not exit within 15s; it may have entered GUI startup"
             );
         }
         std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let stdout = stdout_reader.join().expect("stdout reader panicked");
+    let stderr = stderr_reader.join().expect("stderr reader panicked");
+    Output {
+        status,
+        stdout,
+        stderr,
     }
-    child.wait_with_output().unwrap()
 }
 
 #[test]

@@ -224,7 +224,7 @@ async fn gateterm_server_cli_full_tool_flow_via_url_and_auto_discovery() {
     );
 
     // 7. list-pending-approvals & answer-approval
-    let http_client = reqwest::Client::new();
+    let http_client = reqwest::Client::builder().no_proxy().build().unwrap();
     let hook_task = tokio::spawn({
         let http_client = http_client.clone();
         async move {

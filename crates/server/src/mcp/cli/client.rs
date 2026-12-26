@@ -42,7 +42,7 @@ pub struct McpHttpClient {
 impl McpHttpClient {
     pub fn new(target: ResolvedTarget, timeout_secs: u64) -> anyhow::Result<Self> {
         let mut builder = reqwest::Client::builder();
-        if target.is_loopback {
+        if target.bypass_proxy {
             builder = builder.no_proxy();
         }
         let http = builder.build()?;
@@ -242,7 +242,11 @@ impl McpHttpClient {
             })
             .unwrap_or_default();
 
-        let structured = result.get("structuredContent").cloned().unwrap_or(result);
+        let structured = result
+            .get("structuredContent")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or(result);
 
         Ok(ToolCallOutput {
             is_error,
@@ -419,7 +423,7 @@ mod tests {
             status_url: format!("{base_url}/api/mcp/status"),
             base_url,
             token: token.to_string(),
-            is_loopback: true,
+            bypass_proxy: true,
         }
     }
 
@@ -428,6 +432,10 @@ mod tests {
         assert_eq!(
             McpHttpClient::effective_timeout(30, None),
             Duration::from_secs(30)
+        );
+        assert_eq!(
+            McpHttpClient::effective_timeout(5, Some(0)),
+            Duration::from_secs(5)
         );
         assert_eq!(
             McpHttpClient::effective_timeout(5, Some(15_000)),
@@ -680,5 +688,41 @@ mod tests {
             "502 error leaked token: {err_502}"
         );
         server_502.abort();
+
+        // E. Mock MCP tool response with explicit `"structuredContent": null` falls back to full result object.
+        let listener_null = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_null = listener_null.local_addr().unwrap();
+        let app_null = Router::new().route(
+            "/mcp",
+            any(|| async {
+                axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "content": [{ "type": "text", "text": "plain fallback" }],
+                        "structuredContent": null,
+                        "isError": false
+                    }
+                }))
+            }),
+        );
+        let server_null = tokio::spawn(async move {
+            let _ = axum::serve(listener_null, app_null).await;
+        });
+
+        let client_null = McpHttpClient::new(target_for(addr_null, "tok-null"), 10).unwrap();
+        let out_null = client_null
+            .call_tool("custom_tool", json!({}), None)
+            .await
+            .unwrap();
+        assert!(!out_null.is_error);
+        assert_eq!(out_null.text, "plain fallback");
+        assert!(
+            out_null.structured.is_object(),
+            "expected full result object fallback when structuredContent is null, got: {}",
+            out_null.structured
+        );
+        assert_eq!(out_null.structured["content"][0]["text"], "plain fallback");
+        server_null.abort();
     }
 }

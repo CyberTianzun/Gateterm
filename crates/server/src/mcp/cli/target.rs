@@ -23,7 +23,7 @@ pub struct ResolvedTarget {
     pub mcp_url: String,
     pub status_url: String,
     pub token: String,
-    pub is_loopback: bool,
+    pub bypass_proxy: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,11 +105,16 @@ fn normalize_base_path(path: &str) -> String {
 pub fn parse_target_url(raw: &str) -> Result<ParsedUrl, TargetError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(TargetError::Usage("target URL must not be empty".into()));
+        return Err(TargetError::Usage(
+            "target URL must not be empty (e.g. http://127.0.0.1:7683)".into(),
+        ));
     }
 
-    let mut url = reqwest::Url::parse(trimmed)
-        .map_err(|err| TargetError::Usage(format!("invalid target URL: {err}")))?;
+    let mut url = reqwest::Url::parse(trimmed).map_err(|err| {
+        TargetError::Usage(format!(
+            "invalid target URL: {err} (expected a full URL, e.g. http://127.0.0.1:7683)"
+        ))
+    })?;
 
     match url.scheme() {
         "http" | "https" => {}
@@ -135,7 +140,8 @@ pub fn parse_target_url(raw: &str) -> Result<ParsedUrl, TargetError> {
     let is_loopback = is_loopback_host(host);
 
     let frag_token = url.fragment().and_then(|frag| {
-        let synthetic = format!("http://dummy.invalid/?{frag}");
+        let escaped = frag.replace('#', "%23");
+        let synthetic = format!("http://dummy.invalid/?{escaped}");
         reqwest::Url::parse(&synthetic).ok().and_then(|u| {
             u.query_pairs()
                 .filter(|(k, _)| k == "token")
@@ -200,7 +206,7 @@ fn local_loopback_target(port: u16, token: &str) -> ResolvedTarget {
         status_url: format!("{base_url}/api/mcp/status"),
         base_url,
         token: token.to_string(),
-        is_loopback: true,
+        bypass_proxy: true,
     }
 }
 
@@ -246,7 +252,7 @@ fn resolve_from_url(
         mcp_url: parsed.mcp_url,
         status_url: parsed.status_url,
         token,
-        is_loopback: parsed.is_loopback,
+        bypass_proxy: parsed.is_loopback,
     })
 }
 
@@ -281,7 +287,9 @@ fn resolve_from_instance(
         mcp_url: parsed.mcp_url,
         status_url: parsed.status_url,
         token: token.to_string(),
-        is_loopback: parsed.is_loopback,
+        // Locally discovered instances always run on this machine (even when bound to a
+        // specific LAN IP); never route local Bearer tokens through the system HTTP proxy.
+        bypass_proxy: true,
     })
 }
 
@@ -376,9 +384,15 @@ pub fn resolve_target(
                         if let Some(token) = cli_token.or(env_token).or(config_token) {
                             return Ok(local_loopback_target(port, token));
                         }
-                        return Err(TargetError::Runtime(format!(
+                        let mut msg = format!(
                             "no live local gateterm instance found on port {port} and no token is available; pass --token, set GATETERM_TOKEN, or configure token in config.toml"
-                        )));
+                        );
+                        if !live_instances.is_empty() {
+                            let all: Vec<&InstanceRecord> = live_instances.iter().collect();
+                            msg.push_str("; running instances:");
+                            msg.push_str(&format_candidates(&all));
+                        }
+                        return Err(TargetError::Runtime(msg));
                     }
                 }
                 let mut msg = String::from("no live local gateterm instance matched the requested selector");
@@ -500,11 +514,29 @@ mod tests {
             parse_target_url("https://term.example.com/#token=%20%20").unwrap();
         assert_eq!(blank_frag.embedded_token, None);
 
-        // Missing scheme and unsupported scheme rejected with TargetError::Usage.
-        assert!(matches!(
-            parse_target_url("127.0.0.1:7683"),
-            Err(TargetError::Usage(_))
-        ));
+        // Unencoded '#' inside fragment does not truncate subsequent '#token=...' or token value.
+        let hash_before =
+            parse_target_url("http://127.0.0.1:7683/#title=foo#bar&token=after-hash").unwrap();
+        assert_eq!(hash_before.embedded_token.as_deref(), Some("after-hash"));
+        let hash_in_tok =
+            parse_target_url("http://127.0.0.1:7683/#token=a#b&title=Mac").unwrap();
+        assert_eq!(hash_in_tok.embedded_token.as_deref(), Some("a#b"));
+
+        // Empty, missing-scheme, and unsupported-scheme URLs rejected with TargetError::Usage
+        // and include a concrete example without echoing raw input.
+        match parse_target_url("   ").unwrap_err() {
+            TargetError::Usage(msg) => {
+                assert!(msg.contains("http://127.0.0.1:7683"), "missing example: {msg}");
+            }
+            other => panic!("expected Usage error, got {other:?}"),
+        }
+        match parse_target_url("127.0.0.1:7683/#token=raw-secret").unwrap_err() {
+            TargetError::Usage(msg) => {
+                assert!(msg.contains("http://127.0.0.1:7683"), "missing example: {msg}");
+                assert!(!msg.contains("raw-secret"), "leaked raw URL secret: {msg}");
+            }
+            other => panic!("expected Usage error, got {other:?}"),
+        }
         assert!(matches!(
             parse_target_url("ftp://host:7683"),
             Err(TargetError::Usage(_))
@@ -603,7 +635,7 @@ mod tests {
         .unwrap();
         assert_eq!(resolved.base_url, "http://127.0.0.1:17683");
         assert_eq!(resolved.token, "local-tok");
-        assert!(resolved.is_loopback);
+        assert!(resolved.bypass_proxy);
 
         // Explicit --token "override" with --port 17683 -> resolves token == "override".
         let overridden = resolve_target(
@@ -786,7 +818,7 @@ mod tests {
         assert_eq!(fallback.mcp_url, "http://127.0.0.1:8888/mcp");
         assert_eq!(fallback.status_url, "http://127.0.0.1:8888/api/mcp/status");
         assert_eq!(fallback.token, "cfg-tok");
-        assert!(fallback.is_loopback);
+        assert!(fallback.bypass_proxy);
 
         // 4d: Zero live instances + no token -> Runtime error with startup guidance.
         let no_inst = resolve_target(
@@ -864,7 +896,29 @@ mod tests {
         .unwrap();
         assert_eq!(port_fallback.base_url, "http://127.0.0.1:19999");
         assert_eq!(port_fallback.token, "cfg-tok");
-        assert!(port_fallback.is_loopback);
+        assert!(port_fallback.bypass_proxy);
+
+        // --port with 0 live matches and no token includes running candidate list without leaking tokens.
+        let port_miss_err = resolve_target(
+            &TargetInputs {
+                port: Some(19999),
+                ..Default::default()
+            },
+            &TargetEnv::default(),
+            &two,
+            None,
+        )
+        .unwrap_err();
+        match port_miss_err {
+            TargetError::Runtime(msg) => {
+                assert!(msg.contains("19999"), "missing requested port: {msg}");
+                assert!(msg.contains("Build-Mac"), "missing candidate Build-Mac: {msg}");
+                assert!(msg.contains("Dev-Win"), "missing candidate Dev-Win: {msg}");
+                assert!(!msg.contains("secret-tok-a"), "leaked token a: {msg}");
+                assert!(!msg.contains("secret-tok-b"), "leaked token b: {msg}");
+            }
+            other => panic!("expected Runtime error, got {other:?}"),
+        }
 
         // Step 3: GATETERM_URL with embedded token when no CLI flags are given.
         let env_url = resolve_target(
@@ -881,7 +935,49 @@ mod tests {
         assert_eq!(env_url.base_url, "https://remote.example.com/sub");
         assert_eq!(env_url.mcp_url, "https://remote.example.com/sub/mcp");
         assert_eq!(env_url.token, "url-tok");
-        assert!(!env_url.is_loopback);
+        assert!(!env_url.bypass_proxy);
+    }
+
+    #[test]
+    fn discovered_lan_ip_instance_always_bypasses_system_proxy() {
+        let mut lan_inst = mk_instance(
+            "lan11111000000000000000000000001",
+            7683,
+            InstanceKind::Server,
+            "lan-bound-box",
+            "lan-secret-tok",
+            3003,
+        );
+        lan_inst.url = "http://192.168.1.10:7683".to_string();
+        lan_inst.listen = "192.168.1.10:7683".to_string();
+
+        let resolved = resolve_target(
+            &TargetInputs::default(),
+            &TargetEnv::default(),
+            &[lan_inst],
+            None,
+        )
+        .unwrap();
+        assert_eq!(resolved.base_url, "http://192.168.1.10:7683");
+        assert_eq!(resolved.mcp_url, "http://192.168.1.10:7683/mcp");
+        assert_eq!(resolved.token, "lan-secret-tok");
+        assert!(
+            resolved.bypass_proxy,
+            "locally discovered LAN-bound instance must bypass system proxy"
+        );
+
+        // Explicit remote --url to the same non-loopback IP still respects system proxy.
+        let remote = resolve_target(
+            &TargetInputs {
+                url: Some("http://192.168.1.10:7683/#token=remote-tok".into()),
+                ..Default::default()
+            },
+            &TargetEnv::default(),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(!remote.bypass_proxy);
     }
 
     #[test]

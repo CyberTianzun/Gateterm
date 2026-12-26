@@ -119,6 +119,8 @@ gateterm-desktop-web cli --help
 gateterm-desktop-web cli list-sessions
 ```
 
+> **Windows 提示**：`gateterm-desktop-web` 与 `gateterm-desktop-native` 属于 GUI 子系统程序，在交互式 `cmd.exe` 中执行后会立刻返回提示符，如需同步等待输出请重定向/管道输出，或改用 `gateterm-server cli`。
+
 启动后点击托盘图标里的 **打开 Web 客户端** 即可在浏览器中使用终端，在 **托盘设置 → AI 集成** 管理 Agent 钩子，并在 **Web 设置 → 扫码连接** 为手机端扫码配对。
 
 ### 方式二：独立守护进程 (`gateterm-server`)

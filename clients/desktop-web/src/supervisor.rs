@@ -274,7 +274,10 @@ impl Supervisor {
             ) {
                 Ok(reg) => Some(reg),
                 Err(err) => {
-                    tracing::warn!(error = %err, "failed to register local gateterm instance");
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "failed to register local gateterm instance"
+                    );
                     None
                 }
             },

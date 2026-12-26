@@ -68,7 +68,10 @@ impl InstanceRegistration {
         match Self::register_in(dir, kind, instance_id, listen, token, name) {
             Ok(reg) => Some(reg),
             Err(err) => {
-                tracing::warn!(error = %err, "failed to register local gateterm instance");
+                tracing::warn!(
+                    error = %format!("{err:#}"),
+                    "failed to register local gateterm instance"
+                );
                 None
             }
         }
@@ -117,7 +120,7 @@ impl InstanceRegistration {
         if let Err(err) = write_record_atomic(dir, &self.path, &guard) {
             tracing::warn!(
                 path = %self.path.display(),
-                error = %err,
+                error = %format!("{err:#}"),
                 "failed to update local instance discovery name"
             );
         }
@@ -377,6 +380,7 @@ mod tests {
         assert_eq!(rec.version, DISCOVERY_VERSION);
         assert_eq!(rec.instance_id, "inst-a");
         assert_eq!(rec.pid, std::process::id());
+        assert!(rec.pid_started_at > 0, "expected non-zero pid_started_at");
         assert_eq!(rec.kind, InstanceKind::Server);
         assert_eq!(rec.url, "http://127.0.0.1:7683");
         assert_eq!(rec.listen, "0.0.0.0:7683");

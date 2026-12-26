@@ -27,12 +27,13 @@ pub mod target;
         GATETERM_SERVER_ID      Auto-selects the matching local host instance inside a Gateterm PTY\n  \
         GATETERM_INSTANCES_DIR  Override local instance discovery directory\n\n\
         Examples:\n  \
-          gateterm cli instances\n  \
-          gateterm cli status\n  \
-          gateterm cli list-sessions\n  \
-          gateterm cli read-session 1\n  \
-          gateterm cli send-input 1 --text \"git status\" --enter --wait-ms 2000\n  \
-          gateterm cli --url http://192.168.1.10:7683/#token=<TOK> ls"
+          <binary> cli instances\n  \
+          <binary> cli status\n  \
+          <binary> cli list-sessions\n  \
+          <binary> cli read-session 1\n  \
+          <binary> cli send-input 1 --text \"git status\" --enter --wait-ms 2000\n  \
+          <binary> cli --url http://192.168.1.10:7683/#token=<TOK> ls\n\n\
+        Windows note: desktop GUI binaries return to the cmd.exe prompt immediately unless stdout is piped/redirected or run via `gateterm-server cli`."
 )]
 pub struct CliArgs {
     /// Target Gateterm URL (http(s)/ws(s), optional /mcp or /ws suffix, optional #token= or ?token=).
@@ -575,7 +576,8 @@ fn attach_parent_console_if_needed() {
     use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
     use windows_sys::Win32::System::Console::{
-        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+        AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE,
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
     };
 
     fn has_attached_handle(std_handle: u32) -> bool {
@@ -590,9 +592,14 @@ fn attach_parent_console_if_needed() {
     }
 
     if !has_attached_handle(STD_OUTPUT_HANDLE) && !has_attached_handle(STD_ERROR_HANDLE) {
-        // SAFETY: Best-effort attach to parent console when GUI binary has no redirected stdio.
+        // SAFETY: Capture any piped stdin handle before AttachConsole(ATTACH_PARENT_PROCESS),
+        // which can otherwise overwrite STD_INPUT_HANDLE with the parent console handle.
         unsafe {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            let orig_in = GetStdHandle(STD_INPUT_HANDLE);
+            let has_in = has_attached_handle(STD_INPUT_HANDLE);
+            if AttachConsole(ATTACH_PARENT_PROCESS) != 0 && has_in {
+                let _ = SetStdHandle(STD_INPUT_HANDLE, orig_in);
+            }
         }
     }
 }
@@ -1240,5 +1247,7 @@ mod tests {
         assert!(rendered.contains("Usage: gateterm-desktop-web cli"));
         assert!(rendered.contains("GATETERM_URL"));
         assert!(rendered.contains("GATETERM_SERVER_ID"));
+        assert!(rendered.contains("<binary> cli status"));
+        assert!(rendered.contains("cmd.exe"));
     }
 }

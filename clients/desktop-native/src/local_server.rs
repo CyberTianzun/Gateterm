@@ -73,19 +73,25 @@ impl LocalServerSupervisor {
             gateterm_server::agent::store::default_hook_token_path().as_deref(),
         );
         let cfg = ServerConfig::load(None).unwrap_or_default();
+        let sup = Self::from_config(cfg);
+        gateterm_server::cloud::notifier::spawn(
+            sup.manager.clone(),
+            sup.agent_sessions.clone(),
+            sup.cloud.clone(),
+        );
+        sup
+    }
+
+    pub fn from_config(cfg: ServerConfig) -> Self {
         let window_size = cfg.window_size;
-        let manager = SessionManager::with_clipboard(DEFAULT_BUFFER_CAP, window_size, cfg.clipboard);
+        let manager =
+            SessionManager::with_clipboard(DEFAULT_BUFFER_CAP, window_size, cfg.clipboard);
         if cfg.clipboard.host_watch {
             gateterm_server::clipboard::start_host_watch(manager.clone());
         }
         let agent_sessions = Arc::new(gateterm_server::agent::store::AgentSessionStore::new());
         let cloud = gateterm_server::cloud::creds::SharedCreds::new(
             gateterm_cloud_client::credentials::default_path(),
-        );
-        gateterm_server::cloud::notifier::spawn(
-            manager.clone(),
-            agent_sessions.clone(),
-            cloud.clone(),
         );
         Self {
             manager,
@@ -272,7 +278,10 @@ impl LocalServerSupervisor {
             ) {
                 Ok(reg) => Some(reg),
                 Err(err) => {
-                    tracing::warn!(error = %err, "failed to register local gateterm instance");
+                    tracing::warn!(
+                        error = %format!("{err:#}"),
+                        "failed to register local gateterm instance"
+                    );
                     None
                 }
             },

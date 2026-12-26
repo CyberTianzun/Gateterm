@@ -1,10 +1,12 @@
 //! `gateterm-desktop-native cli ...` headless short-circuit & LocalServerSupervisor discovery lifecycle tests.
 
+use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use gateterm_desktop_native::local_server::LocalServerSupervisor;
+use gateterm_server::config::Config as ServerConfig;
 use gateterm_server::mcp::discovery::{
     INSTANCES_DIR_ENV, InstanceKind, discover_live_instances_in,
 };
@@ -22,22 +24,49 @@ fn run_cli(args: &[&str], config_dir: &Path, instances_dir: &Path) -> Output {
         .env_remove("GATETERM_URL")
         .env_remove("GATETERM_TOKEN")
         .env_remove("GATETERM_SERVER_ID");
+    #[cfg(unix)]
+    command.env("HOME", config_dir);
 
     let mut child = command
         .spawn()
         .expect("failed to spawn gateterm-desktop-native");
+    let mut child_stdout = child.stdout.take().expect("stdout piped");
+    let mut child_stderr = child.stderr.take().expect("stderr piped");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stdout.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = child_stderr.read_to_end(&mut buf);
+        buf
+    });
+
     let deadline = Instant::now() + Duration::from_secs(15);
-    while child.try_wait().unwrap().is_none() {
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
             panic!(
                 "desktop-native cli {args:?} did not exit within 15s; it may have entered GUI startup"
             );
         }
         std::thread::sleep(Duration::from_millis(20));
+    };
+
+    let stdout = stdout_reader.join().expect("stdout reader panicked");
+    let stderr = stderr_reader.join().expect("stderr reader panicked");
+    Output {
+        status,
+        stdout,
+        stderr,
     }
-    child.wait_with_output().unwrap()
 }
 
 #[test]
@@ -81,7 +110,12 @@ async fn local_server_supervisor_discovery_lifecycle_rebind_title_and_cli_e2e() 
     let config_dir = tempfile::tempdir().unwrap();
     let instances_dir = tempfile::tempdir().unwrap();
 
-    let mut sup = LocalServerSupervisor::from_system_config()
+    let mut cfg = ServerConfig::default();
+    cfg.mcp.enabled = true;
+    cfg.mcp.name = None;
+    cfg.clipboard.host_watch = false;
+    cfg.agents.transcript_enabled = false;
+    let mut sup = LocalServerSupervisor::from_config(cfg)
         .with_instances_dir(instances_dir.path().to_path_buf());
     let expected_id = sup.manager().instance_id().to_string();
 

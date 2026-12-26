@@ -119,6 +119,8 @@ gateterm-desktop-web cli --help
 gateterm-desktop-web cli list-sessions
 ```
 
+> **Windows note:** Because `gateterm-desktop-web` and `gateterm-desktop-native` are GUI-subsystem executables, an interactive `cmd.exe` prompt returns immediately unless stdout is piped/redirected (or use `gateterm-server cli`).
+
 From the tray icon, click **Open web client** to launch the Web terminal in your browser, manage AI Agent hooks under **Tray Settings → Agents**, and pair mobile devices under **Web Settings → Mobile QR**.
 
 ### Option 2: Standalone Daemon (`gateterm-server`)
