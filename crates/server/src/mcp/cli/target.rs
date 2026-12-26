@@ -321,10 +321,8 @@ pub fn resolve_target(
     live_instances: &[InstanceRecord],
     config: Option<&Config>,
 ) -> Result<ResolvedTarget, TargetError> {
-    let cli_url = non_empty(inputs.url.as_deref());
     let cli_token = non_empty(inputs.token.as_deref());
     let cli_port = inputs.port;
-    let cli_instance = non_empty(inputs.instance.as_deref());
 
     let env_url = non_empty(env.url.as_deref());
     let env_token = non_empty(env.token.as_deref());
@@ -332,14 +330,25 @@ pub fn resolve_target(
     let config_token = config.and_then(|c| non_empty(c.token.as_deref()));
 
     // Step 1: Explicit CLI --url (mutually exclusive with --port / --instance).
-    if let Some(raw_url) = cli_url {
-        if cli_port.is_some() || cli_instance.is_some() {
+    if let Some(raw_url) = inputs.url.as_deref() {
+        if cli_port.is_some() || inputs.instance.is_some() {
             return Err(TargetError::Usage(
                 "--url cannot be combined with --port or --instance".into(),
             ));
         }
         return resolve_from_url(raw_url, cli_token, env_token, live_instances);
     }
+
+    let cli_instance = match inputs.instance.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(TargetError::Usage("--instance must not be empty".into()));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
 
     // Step 2: Explicit CLI --instance and/or --port (overrides GATETERM_URL).
     if cli_instance.is_some() || cli_port.is_some() {
@@ -873,5 +882,88 @@ mod tests {
         assert_eq!(env_url.mcp_url, "https://remote.example.com/sub/mcp");
         assert_eq!(env_url.token, "url-tok");
         assert!(!env_url.is_loopback);
+    }
+
+    #[test]
+    fn resolve_target_rejects_blank_cli_url_and_instance_with_usage_error() {
+        let live = vec![mk_instance(
+            "aaaa1111bbbb2222cccc3333dddd4444",
+            7683,
+            InstanceKind::Server,
+            "local-srv",
+            "local-tok",
+            1234,
+        )];
+        let env = TargetEnv {
+            url: Some("https://remote.example.com#token=remote-tok".into()),
+            token: Some("remote-tok".into()),
+            server_id: None,
+        };
+
+        // Blank --url must fail with Usage rather than falling through to env or discovery.
+        for blank in ["", "   "] {
+            let err = resolve_target(
+                &TargetInputs {
+                    url: Some(blank.into()),
+                    ..Default::default()
+                },
+                &env,
+                &live,
+                None,
+            )
+            .unwrap_err();
+            assert!(matches!(err, TargetError::Usage(_)), "blank --url {blank:?} got {err:?}");
+        }
+
+        // Blank --url combined with --port or --instance triggers conflict Usage error.
+        let conflict_port = resolve_target(
+            &TargetInputs {
+                url: Some("   ".into()),
+                port: Some(7683),
+                ..Default::default()
+            },
+            &env,
+            &live,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(conflict_port, TargetError::Usage(ref msg) if msg.contains("--url cannot be combined")),
+            "expected conflict Usage error, got {conflict_port:?}"
+        );
+
+        let conflict_inst = resolve_target(
+            &TargetInputs {
+                url: Some("http://127.0.0.1:7683".into()),
+                instance: Some("   ".into()),
+                ..Default::default()
+            },
+            &env,
+            &live,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(conflict_inst, TargetError::Usage(ref msg) if msg.contains("--url cannot be combined")),
+            "expected conflict Usage error, got {conflict_inst:?}"
+        );
+
+        // Blank --instance must fail with Usage rather than falling through.
+        for blank in ["", "   "] {
+            let err = resolve_target(
+                &TargetInputs {
+                    instance: Some(blank.into()),
+                    ..Default::default()
+                },
+                &env,
+                &live,
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, TargetError::Usage(ref msg) if msg.contains("--instance")),
+                "blank --instance {blank:?} got {err:?}"
+            );
+        }
     }
 }
