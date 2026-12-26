@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::app::{bearer_ok, AppState};
 use crate::config::normalize_mcp_text;
 
+pub mod cli;
 pub mod discovery;
 pub mod http;
 pub mod protocol;
