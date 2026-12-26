@@ -31,6 +31,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: gateterm_server::agent::cli::AgentsCmd,
     },
+    /// 通过 MCP 控制本机或远端 Gateterm 会话
+    Cli(gateterm_server::mcp::cli::CliArgs),
 }
 
 #[derive(Parser)]
@@ -85,6 +87,10 @@ fn main() -> anyhow::Result<()> {
         Some(Cmd::Cloud { cmd }) => std::process::exit(gateterm_server::cloud::cli::run(cmd, args.config)),
         Some(Cmd::Agents { cmd }) => {
             std::process::exit(gateterm_server::agent::cli::run(cmd, args.config, args.port))
+        }
+        Some(Cmd::Cli(mut cli_args)) => {
+            cli_args.apply_top_level_fallbacks(args.config, args.port, args.token);
+            std::process::exit(gateterm_server::mcp::cli::run(cli_args));
         }
         None => tokio::runtime::Runtime::new()?.block_on(run_server(args)),
     }
@@ -192,6 +198,13 @@ async fn run_server(args: Args) -> anyhow::Result<()> {
         files,
         preview_tickets,
     };
+    let _discovery = gateterm_server::mcp::discovery::InstanceRegistration::register(
+        gateterm_server::mcp::discovery::InstanceKind::Server,
+        state.manager.instance_id().to_string(),
+        listen,
+        state.token.clone(),
+        gateterm_server::mcp::ServerIdentity::from_state(&state).name,
+    );
     gateterm_server::cloud::notifier::spawn(state.manager.clone(), state.agent_sessions.clone(), state.cloud.clone());
     gateterm_server::agent::history::start_index(&state, false);
     gateterm_server::update::start_daily_checks(env!("CARGO_PKG_VERSION"), |result| {
@@ -206,7 +219,34 @@ async fn run_server(args: Args) -> anyhow::Result<()> {
             Err(e) => tracing::debug!(error = %e, "检查更新失败"),
         }
     });
-    serve(listener, state).await
+    tokio::select! {
+        res = serve(listener, state) => res,
+        () = shutdown_signal() => Ok(()),
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
 }
 
 /// `purge-hooks` 子命令。逐家清,一家失败不影响其他家(局部失败原则),有失败则退出码 1。
@@ -236,4 +276,16 @@ fn purge_hooks() -> i32 {
         }
     }
     i32::from(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::Args;
+
+    #[test]
+    fn clap_command_debug_assert() {
+        Args::command().debug_assert();
+    }
 }
