@@ -35,6 +35,9 @@ fn main() -> Result<()> {
         let code = args.next().map_or(0, |url| gateterm_server::agent::hook_cli::run(&url));
         std::process::exit(code);
     }
+    if let Some(code) = gateterm_server::mcp::cli::try_run_from_env() {
+        std::process::exit(code);
+    }
     if let Some(code) = gateterm_updater::apply::try_run_from_env() {
         std::process::exit(code);
     }

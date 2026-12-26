@@ -7,6 +7,7 @@
 //! 自己断开。
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,6 +15,8 @@ use anyhow::{ensure, Context, Result};
 use gateterm_server::app::{serve, AppState};
 use gateterm_server::config::{ClipboardConfig, LauncherSpec, WindowSize};
 use gateterm_server::launcher::LauncherProvider;
+use gateterm_server::mcp::discovery::{InstanceKind, InstanceRegistration};
+use gateterm_server::mcp::ServerIdentity;
 use gateterm_server::session::manager::SessionManager;
 use tokio::net::TcpListener;
 
@@ -25,6 +28,7 @@ struct Running {
     listen: SocketAddr,
     token: String,
     join: tokio::task::JoinHandle<()>,
+    discovery: Option<InstanceRegistration>,
 }
 
 pub struct Supervisor {
@@ -44,6 +48,8 @@ pub struct Supervisor {
     mcp: gateterm_server::config::McpConfig,
     /// `[files]` 配置。重建 HTTP 层时原样带过去。
     files: gateterm_server::config::FilesConfig,
+    /// 可选的本地实例发现目录覆盖(主要供测试隔离使用;`None` 时走默认发现目录)。
+    instances_dir: Option<PathBuf>,
     running: Option<Running>,
 }
 
@@ -87,6 +93,7 @@ impl Supervisor {
             web_title: gateterm_server::config::SharedWebTitle::new(web_title),
             mcp,
             files: Default::default(),
+            instances_dir: None,
             running: None,
         }
     }
@@ -96,12 +103,24 @@ impl Supervisor {
         self
     }
 
+    pub fn with_instances_dir(mut self, dir: PathBuf) -> Self {
+        self.instances_dir = Some(dir);
+        self
+    }
+
+    fn resolved_name(&self) -> String {
+        ServerIdentity::resolve_name(self.mcp.name.as_deref(), self.web_title.get().as_deref())
+    }
+
     pub fn web_title(&self) -> Option<String> {
         self.web_title.get()
     }
 
     pub fn set_web_title(&self, title: Option<String>) {
         self.web_title.set(title);
+        if let Some(discovery) = self.running.as_ref().and_then(|r| r.discovery.as_ref()) {
+            discovery.update_name(self.resolved_name());
+        }
     }
 
     pub fn manager(&self) -> &Arc<SessionManager> {
@@ -242,7 +261,32 @@ impl Supervisor {
                 tracing::warn!("{w}");
             }
         });
-        self.running = Some(Running { listen: actual, token, join });
+        let instance_id = self.manager.instance_id().to_string();
+        let name = self.resolved_name();
+        let discovery = match self.instances_dir.clone() {
+            Some(dir) => match InstanceRegistration::register_in(
+                dir,
+                InstanceKind::DesktopWeb,
+                instance_id,
+                actual,
+                token.clone(),
+                name,
+            ) {
+                Ok(reg) => Some(reg),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to register local gateterm instance");
+                    None
+                }
+            },
+            None => InstanceRegistration::register(
+                InstanceKind::DesktopWeb,
+                instance_id,
+                actual,
+                token.clone(),
+                name,
+            ),
+        };
+        self.running = Some(Running { listen: actual, token, join, discovery });
         Ok(actual)
     }
 
