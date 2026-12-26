@@ -124,6 +124,7 @@ impl InstanceRegistration {
     }
 
     pub fn disarm(&self) {
+        let _guard = self.record.lock().unwrap_or_else(|e| e.into_inner());
         self.armed.store(false, Ordering::Release);
     }
 
@@ -558,5 +559,67 @@ mod tests {
         );
 
         drop((g_high, g_low_b, g_low_a));
+    }
+
+    #[test]
+    fn disarm_fences_in_flight_writes_and_blocks_subsequent_update_name() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("instances");
+        let old_reg = Arc::new(
+            InstanceRegistration::register_in(
+                dir.clone(),
+                InstanceKind::DesktopWeb,
+                "same-id".into(),
+                "127.0.0.1:7683".parse().unwrap(),
+                "tok-old".into(),
+                "old-name".into(),
+            )
+            .unwrap(),
+        );
+
+        // Hold `record` mutex to model an in-flight `update_name()` write; `disarm()` must block until released.
+        let in_flight_lock = old_reg.record.lock().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let reg_for_thread = Arc::clone(&old_reg);
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            reg_for_thread.disarm();
+            done_tx.send(()).unwrap();
+        });
+
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "disarm() must wait for any in-flight record write to finish"
+        );
+        drop(in_flight_lock);
+        done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        handle.join().unwrap();
+
+        // Rebind at the same `<instance_id>.json` path; late `update_name()` / drop on old guard must not clobber it.
+        let new_reg = InstanceRegistration::register_in(
+            dir.clone(),
+            InstanceKind::DesktopWeb,
+            "same-id".into(),
+            "127.0.0.1:17684".parse().unwrap(),
+            "tok-new".into(),
+            "rebound-name".into(),
+        )
+        .unwrap();
+
+        old_reg.update_name("stale-name".into());
+        drop(old_reg);
+
+        let rec: InstanceRecord =
+            serde_json::from_str(&fs::read_to_string(new_reg.path()).unwrap()).unwrap();
+        assert_eq!(rec.port, 17684);
+        assert_eq!(rec.token, "tok-new");
+        assert_eq!(rec.name, "rebound-name");
+
+        drop(new_reg);
     }
 }
