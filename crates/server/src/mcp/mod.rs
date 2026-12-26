@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::app::{bearer_ok, AppState};
 use crate::config::normalize_mcp_text;
 
+pub mod discovery;
 pub mod http;
 pub mod protocol;
 pub mod service;
@@ -39,13 +40,18 @@ pub struct ServerIdentity {
 }
 
 impl ServerIdentity {
+    /// Resolves server display name (`[mcp].name` -> `web_title` -> OS hostname -> `"gateterm"`).
+    pub fn resolve_name(mcp_name: Option<&str>, web_title: Option<&str>) -> String {
+        normalize_mcp_text(mcp_name, 64)
+            .or_else(|| normalize_mcp_text(web_title, 64))
+            .or_else(cached_hostname)
+            .unwrap_or_else(|| "gateterm".to_string())
+    }
+
     /// Resolves server identity from runtime `AppState` (`[mcp].name` -> `web_title` -> OS hostname -> `"gateterm"`).
     pub fn from_state(state: &AppState) -> Self {
         let hostname = cached_hostname();
-        let name = normalize_mcp_text(state.mcp.name.as_deref(), 64)
-            .or_else(|| normalize_mcp_text(state.web_title.get().as_deref(), 64))
-            .or_else(|| hostname.clone())
-            .unwrap_or_else(|| "gateterm".to_string());
+        let name = Self::resolve_name(state.mcp.name.as_deref(), state.web_title.get().as_deref());
         let port = (state.listen_port > 0).then_some(state.listen_port);
         let description = normalize_mcp_text(state.mcp.description.as_deref(), 256);
         Self {
