@@ -77,7 +77,7 @@ Starts an embedded local `gateterm-server` automatically on launch, renders term
 | **Structured Chat View (`Chat View`)** | Switch any active agent session between its terminal screen and a structured message stream · Terminal-styled Markdown rendering, `Thinking` / `ToolUse` / `ToolResult` blocks, user-message filter & jump-to-message, and auto-loading back to the last user prompt |
 | **Remote File, Image & HTML Viewer** | Read-only modal/sheet previewer across Web, Android, iOS, and Desktop Native · Triggered by Chat View Markdown links/images, terminal OSC 8 `file://` links, or the **Open File Path** modal · Views images (with zoom), Markdown docs, line-numbered code (`#L10-L20`), and sandboxed HTML reports (`/preview/{ticket}/*`) |
 | **Agent Session History & Resume** | Browse host-side Claude Code, Codex, OpenCode, GitHub Copilot, pi, Grok, and Antigravity records (including sessions started outside Gateterm) · Filter by agent or workspace, search titles/directories, preview transcripts, and resume in one click |
-| **Streamable HTTP MCP & Session API** | Built-in stateless `/mcp` endpoint (plus `/api/sessions/*` REST API) so external coding agents or AI assistants can inspect screens, send input/keys, spawn sessions, and handle pending approvals · Ready-to-copy presets in **Settings → MCP** (generic JSON, Claude Code, Codex, `curl`) |
+| **Streamable HTTP MCP, Built-in CLI & Session API** | Built-in stateless `/mcp` endpoint (plus `/api/sessions/*` REST API) and an embedded `<binary> cli` interface (`gateterm-server` / `gateterm-desktop-web` / `gateterm-desktop-native`) with zero-arg local instance discovery and `--url` / `--token` remote access so coding agents or scripts can inspect screens, send input/keys, spawn sessions, and handle pending approvals · Run `<binary> cli --help` or copy presets in **Settings → MCP** (generic JSON, Claude Code, Codex, `curl`) |
 | **Smart Launchers** | Clicking **+** opens a filterable menu grouped by provider: default shells, custom `config.toml` entries, macOS **iTerm2** profiles, and **Windows Terminal** profiles |
 | **Mobile Clients (`clients/android`, `clients/ios`)** | Native Android app (Kotlin + Jetpack Compose, on [Google Play](https://play.google.com/store/apps/details?id=ai.eclosion.gateterm.android) & GitHub Releases) and native iOS / iPadOS app (`clients/ios`, SwiftUI + UIKit, on the [App Store](https://apps.apple.com/app/id6850612974)) with QR pairing, touch-first gestures, agent-adaptive shortcut bars, Chat View Markdown, and remote file/image/HTML previews |
 | **GPU Desktop Workbench (`clients/desktop-native`) *(In Development)*** | Experimental Rust + `gpui` / `gpui-kit` + `alacritty_terminal` desktop client with embedded local server, multi-server remote connections, N-ary equal split panes, and in-terminal scrollback search |
@@ -113,6 +113,10 @@ The easiest way to get started on Windows, macOS, or Linux is to download `gatet
 
 ```sh
 cargo run --release -p gateterm-desktop-web
+
+# Drive the running local instance from any terminal (zero-arg local discovery):
+gateterm-desktop-web cli --help
+gateterm-desktop-web cli list-sessions
 ```
 
 From the tray icon, click **Open web client** to launch the Web terminal in your browser, manage AI Agent hooks under **Tray Settings → Agents**, and pair mobile devices under **Web Settings → Mobile QR**.
@@ -128,6 +132,11 @@ cargo run --release -p gateterm-server
 
 # Manage host AI Agent hooks interactively from the CLI:
 gateterm-server agents setup
+
+# Control local (auto-discovered) or remote Gateterm instances via the built-in CLI:
+gateterm-server cli --help
+gateterm-server cli list-sessions
+gateterm-server cli --url http://host:7683 --token <token> status
 ```
 
 ### Option 3: Native GPU Desktop Workbench (`clients/desktop-native`) — In Development
@@ -139,6 +148,9 @@ gateterm-server agents setup
 ```sh
 cd clients/desktop-native
 GATETERM_SKIP_WEB_BUILD=1 cargo run --release
+
+# Built-in headless CLI (zero-arg local discovery, or --url / --token for remote hosts):
+gateterm-desktop-native cli --help
 ```
 
 ### Mobile clients (`clients/android` & `clients/ios`)

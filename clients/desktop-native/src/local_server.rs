@@ -5,6 +5,7 @@
 //! push notifier and Agent transcript indexer just like `clients/desktop-web`.
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,6 +13,8 @@ use anyhow::{Context, Result, ensure};
 use gateterm_server::app::{AppState, serve};
 use gateterm_server::config::{AgentsConfig, Config as ServerConfig, FilesConfig, McpConfig};
 use gateterm_server::launcher::LauncherProvider;
+use gateterm_server::mcp::ServerIdentity;
+use gateterm_server::mcp::discovery::{InstanceKind, InstanceRegistration};
 use gateterm_server::session::manager::SessionManager;
 use tokio::net::TcpListener;
 
@@ -48,6 +51,7 @@ struct RunningListener {
     listen: SocketAddr,
     token: String,
     join: tokio::task::JoinHandle<()>,
+    discovery: Option<InstanceRegistration>,
 }
 
 pub struct LocalServerSupervisor {
@@ -59,6 +63,7 @@ pub struct LocalServerSupervisor {
     web_title: gateterm_server::config::SharedWebTitle,
     mcp: McpConfig,
     files: FilesConfig,
+    instances_dir: Option<PathBuf>,
     running: Option<RunningListener>,
 }
 
@@ -91,8 +96,18 @@ impl LocalServerSupervisor {
             web_title: gateterm_server::config::SharedWebTitle::new(cfg.web_title),
             mcp: cfg.mcp,
             files: cfg.files,
+            instances_dir: None,
             running: None,
         }
+    }
+
+    pub fn with_instances_dir(mut self, dir: PathBuf) -> Self {
+        self.instances_dir = Some(dir);
+        self
+    }
+
+    fn resolved_name(&self) -> String {
+        ServerIdentity::resolve_name(self.mcp.name.as_deref(), self.web_title.get().as_deref())
     }
 
     pub async fn start(listen_str: &str, token: String) -> Result<Self> {
@@ -126,6 +141,9 @@ impl LocalServerSupervisor {
 
     pub fn set_web_title(&self, title: Option<String>) {
         self.web_title.set(title);
+        if let Some(discovery) = self.running.as_ref().and_then(|r| r.discovery.as_ref()) {
+            discovery.update_name(self.resolved_name());
+        }
     }
 
     pub fn agents_install_enabled(&self) -> bool {
@@ -241,10 +259,36 @@ impl LocalServerSupervisor {
                 tracing::warn!("{w}");
             }
         });
+        let instance_id = self.manager.instance_id().to_string();
+        let name = self.resolved_name();
+        let discovery = match self.instances_dir.clone() {
+            Some(dir) => match InstanceRegistration::register_in(
+                dir,
+                InstanceKind::DesktopNative,
+                instance_id,
+                actual,
+                token.clone(),
+                name,
+            ) {
+                Ok(reg) => Some(reg),
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to register local gateterm instance");
+                    None
+                }
+            },
+            None => InstanceRegistration::register(
+                InstanceKind::DesktopNative,
+                instance_id,
+                actual,
+                token.clone(),
+                name,
+            ),
+        };
         self.running = Some(RunningListener {
             listen: actual,
             token,
             join,
+            discovery,
         });
         Ok(actual)
     }

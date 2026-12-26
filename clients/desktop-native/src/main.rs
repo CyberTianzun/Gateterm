@@ -30,6 +30,9 @@ fn main() {
             std::process::exit(code);
         }
     }
+    if let Some(code) = gateterm_server::mcp::cli::try_run_from_env() {
+        std::process::exit(code);
+    }
     if let Some(code) = gateterm_updater::apply::try_run_from_env() {
         std::process::exit(code);
     }

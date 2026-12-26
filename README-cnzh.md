@@ -77,7 +77,7 @@
 | **结构化对话视图 (`Chat View`)** | 随时将运行 Agent 的会话在「终端画面」与「结构化消息流」间切换 · 终端风 Markdown 渲染、独立展示 `Thinking` / `ToolUse` / `ToolResult`、仅看用户消息筛选与跳转、自动回溯加载至最近一条用户提问 |
 | **远程文件、图片与 HTML 查看器** | Web、Android、iOS 与 Desktop Native 四端统一的只读模态查看器 · 支持点击 Chat View Markdown 链接/图片、终端 OSC 8 `file://` 链接或通过「打开文件路径」快捷键直达 · 支持图片缩放、Markdown 文档、带行号代码定位（`#L10-L20`）与沙箱隔离的 HTML 报告预览（`/preview/{ticket}/*`） |
 | **Agent 历史会话与恢复** | 检索宿主机已有的 Claude Code、Codex、OpenCode、GitHub Copilot、pi、Grok 与 Antigravity 记录（含在 Gateterm 之外启动的对话） · 按 Agent 与工作目录筛选、搜索标题/路径、预览对话并一键在原目录恢复 |
-| **Streamable HTTP MCP 与会话 API** | 内置无状态 `/mcp` 端点（及 `/api/sessions/*` REST API），让外部 Coding Agent 或 AI 助手读屏、发送文本/按键、新建会话与处理待审批请求 · **设置 → MCP** 一键复制通用 JSON、Claude Code、Codex 与 `curl` 预设 |
+| **Streamable HTTP MCP、内置 CLI 与会话 API** | 内置无状态 `/mcp` 端点（及 `/api/sessions/*` REST API）与内嵌 `<binary> cli` 命令行（`gateterm-server` / `gateterm-desktop-web` / `gateterm-desktop-native`），支持零参数本机实例自动发现以及 `--url` / `--token` 远程控制，方便 Coding Agent 或脚本读屏、发送文本/按键、新建会话与处理待审批请求 · 执行 `<binary> cli --help` 或在 **设置 → MCP** 一键复制通用 JSON、Claude Code、Codex 与 `curl` 预设 |
 | **智能启动菜单 (`Launchers`)** | 点击 **+** 打开按来源分组的可筛选菜单 · 自动发现系统默认 Shell、`config.toml` 自定义项、macOS **iTerm2** Profile 与 **Windows Terminal** 配置 |
 | **移动端客户端 (`clients/android`, `clients/ios`)** | Android 原生客户端（Kotlin + Jetpack Compose，上架 [Google Play](https://play.google.com/store/apps/details?id=ai.eclosion.gateterm.android) 与 GitHub Releases）及 iOS / iPadOS 原生客户端（`clients/ios`，SwiftUI + UIKit，上架 [App Store](https://apps.apple.com/app/id6850612974)），支持扫码配对、触控优先终端手势、Agent 自适应快捷键栏、Chat View Markdown 与远程文件/图片/HTML 预览 |
 | **原生 GPU 桌面工作台 (`clients/desktop-native`) *（开发中）*** | 实验性 Rust + `gpui` / `gpui-kit` + `alacritty_terminal` 桌面客户端，内置本地服务端、多远程服务器连接、N 叉等分分屏与终端内回滚搜索 |
@@ -113,6 +113,10 @@
 
 ```sh
 cargo run --release -p gateterm-desktop-web
+
+# 在任意终端中直接操控运行中的本机实例（零参数自动发现）：
+gateterm-desktop-web cli --help
+gateterm-desktop-web cli list-sessions
 ```
 
 启动后点击托盘图标里的 **打开 Web 客户端** 即可在浏览器中使用终端，在 **托盘设置 → AI 集成** 管理 Agent 钩子，并在 **Web 设置 → 扫码连接** 为手机端扫码配对。
@@ -128,6 +132,11 @@ cargo run --release -p gateterm-server
 
 # 通过命令行交互式管理本机 AI Agent 钩子：
 gateterm-server agents setup
+
+# 使用内置 CLI 操控本机（自动发现）或远程 Gateterm 实例：
+gateterm-server cli --help
+gateterm-server cli list-sessions
+gateterm-server cli --url http://host:7683 --token <token> status
 ```
 
 ### 方式三：原生 GPU 桌面工作台 (`clients/desktop-native`) — 开发中
@@ -139,6 +148,9 @@ gateterm-server agents setup
 ```sh
 cd clients/desktop-native
 GATETERM_SKIP_WEB_BUILD=1 cargo run --release
+
+# 内置无头 CLI（零参数本机自动发现，或通过 --url / --token 访问远程实例）：
+gateterm-desktop-native cli --help
 ```
 
 ### 移动端客户端 (`clients/android` 与 `clients/ios`)
